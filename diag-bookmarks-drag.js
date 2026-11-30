@@ -51,7 +51,8 @@ app.whenReady().then(async () => {
 
   const fails = [];
   const exp = (c, m) => { if (!c) fails.push(m); };
-  exp(info.region === 'drag', '收藏夹栏应是拖拽区，实际 ' + info.region);
+  // 收藏夹栏是 overflow-x 滚动容器，必须是 no-drag，否则水平滚动条被吞掉。
+  exp(info.region === 'no-drag', '收藏夹栏应为 no-drag 以保留滚动条，实际 ' + info.region);
   exp(info.userSelect === 'none', '收藏夹栏应禁止文本选择，实际 ' + info.userSelect);
   exp(info.hit === 'bookmarks-bar', '右侧空白应命中 bookmarks-bar，实际 ' + info.hit);
   exp(info.bookmarkRegion === 'no-drag', '收藏项应可点击（no-drag），实际 ' + info.bookmarkRegion);
@@ -65,7 +66,7 @@ app.whenReady().then(async () => {
     fails.forEach(f => console.error('  X ' + f));
     process.exitCode = 1;
   } else {
-    console.log('全部通过：收藏夹栏空白区可拖窗口，且不再产生整页蓝色选区。');
+    console.log('全部通过：收藏夹栏滚动条可用，且不再产生整页蓝色选区。');
   }
   app.quit();
 }).catch(e => { console.error(e && e.stack); app.quit(); });

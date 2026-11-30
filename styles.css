@@ -569,8 +569,9 @@ body.full-transparent .toolbar .icon {
   overflow-x: auto;
   min-height: 38px;
   max-height: 38px;
-  /* 无边框窗口：标签栏空白区也可拖拽移动窗口 */
-  -webkit-app-region: drag;
+  /* 这里必须是 no-drag：drag 区会吞掉原生滚动条的鼠标事件，
+     标签一多就出现「水平滚动条拖不动」。窗口拖拽由工具栏/无框顶部热区承担。 */
+  -webkit-app-region: no-drag;
 }
 
 .tab-bar .tab,
@@ -587,8 +588,9 @@ body.full-transparent .toolbar .icon {
   -webkit-user-select: none;
   user-select: none;
 }
+/* 收藏夹栏同样是 overflow-x 滚动容器，改为 no-drag 以保留其水平滚动条。 */
 #bookmarks-bar {
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
 }
 #bookmarks-bar .bookmark,
 #bookmarks-bar button,

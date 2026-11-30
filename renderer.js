@@ -89,6 +89,25 @@ newTabBtn.title = '新建标签页';
 newTabBtn.addEventListener('click', () => createTab(homeUrl()));
 tabBar.appendChild(newTabBtn);
 
+/**
+ * 标签栏/收藏夹栏溢出时，竖向滚轮映射为横向滚动（和 Chrome 标签栏一致）。
+ * 两处容器都是 overflow-x: auto + no-drag，原生滚动条已可拖动；
+ * 这里补滚轮是「不用精确抓滚动条」的快捷方式，触控板的横向手势仍交给原生。
+ */
+function wireHorizontalWheel(el) {
+  if (!el || el.dataset.hWheelHooked) return;
+  el.dataset.hWheelHooked = '1';
+  el.addEventListener('wheel', (event) => {
+    if (el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    const before = el.scrollLeft;
+    el.scrollLeft += event.deltaY;
+    if (el.scrollLeft !== before) event.preventDefault();
+  }, { passive: false });
+}
+wireHorizontalWheel(tabBar);
+wireHorizontalWheel(document.getElementById('bookmarks-bar'));
+
 // ---------- 工具函数 ----------
 /**
  * 切换按钮里的图标 symbol。工具栏统一用 <svg class="icon"><use href="#i-xxx">，
@@ -217,6 +236,10 @@ function setActiveTab(id) {
     const te = document.getElementById('tab-' + t.id);
     if (te) te.classList.toggle('active', isActive);
   });
+  // 标签多到显示不全时，切到视野外的标签要自动滚动到可见位置（block:'nearest'
+  // 避免连带滚动页面），否则用户看不到当前标签是哪一个。
+  const activeEl = document.getElementById('tab-' + id);
+  if (activeEl) activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   const t = activeTab();
   if (!t) return;
   urlInput.value = t.url;
