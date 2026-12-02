@@ -161,13 +161,20 @@ app.whenReady().then(async () => {
       const s = getComputedStyle(document.querySelector(sel));
       return { bg: s.backgroundColor, img: s.backgroundImage };
     };
-    return { urlbar: read('.url-bar'), go: read('#go') };
+    return { urlbar: read('.url-bar'), go: read('#go'),
+             tab: read('.tab-bar .tab'), active: read('.tab-bar .tab.active') };
   })()`);
   log.push(['地址栏计算样式', JSON.stringify(shell)]);
   exp(clearBg(shell.urlbar.bg) && shell.urlbar.img === 'none',
     '完全透明时 .url-bar 背景应为透明，实际 ' + JSON.stringify(shell.urlbar));
   exp(clearBg(shell.go.bg) && shell.go.img === 'none',
     '完全透明时 #go 按钮背景应为透明，实际 ' + JSON.stringify(shell.go));
+  // 标签栏容器已透明，但标签块自身还带 --tab-bg / --tab-active-bg，
+  // 不清掉就会在桌面上留下一排不透明色块。
+  exp(clearBg(shell.tab.bg) && shell.tab.img === 'none',
+    '完全透明时标签块 .tab 背景应为透明，实际 ' + JSON.stringify(shell.tab));
+  exp(clearBg(shell.active.bg) && shell.active.img === 'none',
+    '完全透明时选中标签 .tab.active 背景应为透明，实际 ' + JSON.stringify(shell.active));
 
   // ---- 核心回归：完全透明档位下，「透明模式」那一项不得自己翻成「退出透明模式」----
   const items2 = await menuItems();
@@ -194,6 +201,10 @@ app.whenReady().then(async () => {
   const shell2 = await wc.executeJavaScript(`getComputedStyle(document.querySelector('.url-bar')).backgroundColor`);
   log.push(['退出后地址栏底色', shell2]);
   exp(!clearBg(shell2), '退出完全透明后 .url-bar 底色应恢复，实际 ' + shell2);
+  const tabAfter = await wc.executeJavaScript(
+    `getComputedStyle(document.querySelector('.tab-bar .tab.active')).backgroundColor`);
+  log.push(['退出后选中标签底色', tabAfter]);
+  exp(!clearBg(tabAfter), '退出完全透明后选中标签底色应恢复，实际 ' + tabAfter);
 
   // ---- 场景B：用户先手动开透明，再开完全透明；退出完全透明应回到「仅透明」 ----
   await resetView();

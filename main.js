@@ -566,6 +566,8 @@ app.whenReady().then(() => {
   setupDownloads();
   setupSettingsIpc();
   setupVideoDownloads();
+  // 视频下载兜底：无 DRM 捕获原始分片 / 有 DRM 区域录屏
+  require('./video-fallback').setupVideoFallback();
   setupSavePage();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();

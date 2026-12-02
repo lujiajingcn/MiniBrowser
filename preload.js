@@ -61,6 +61,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloadVideo: (descriptor) => ipcRenderer.invoke('mb-download-video', descriptor),
   // 视频下载的操作：cancel / open / folder
   videoDownloadAction: (id, action) => ipcRenderer.send('mb-video-action', { id, action }),
+  // 视频下载兜底：无 DRM 时捕获播放器原始分片；有 DRM 时区域录屏
+  fallbackCaptureStart: (payload) => ipcRenderer.invoke('mb-fallback-capture-start', payload),
+  fallbackCaptureStatus: () => ipcRenderer.invoke('mb-fallback-capture-status'),
+  fallbackCaptureFinish: (payload) => ipcRenderer.invoke('mb-fallback-capture-finish', payload),
+  fallbackCaptureCancel: () => ipcRenderer.invoke('mb-fallback-capture-cancel'),
+  fallbackRecordStart: (payload) => ipcRenderer.invoke('mb-fallback-record-start', payload),
+  fallbackRecordStop: () => ipcRenderer.invoke('mb-fallback-record-stop'),
+  fallbackRecordCancel: () => ipcRenderer.invoke('mb-fallback-record-cancel'),
+  // 带音频录屏：主进程提供 desktopCapturer 源；录制完成后回传 blob 写盘
+  fallbackRecordSources: () => ipcRenderer.invoke('mb-fallback-record-sources'),
+  fallbackRecordSave: (payload) => ipcRenderer.invoke('mb-fallback-record-save', payload),
+  onFallbackEvent: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-fallback', listener);
+    return () => ipcRenderer.removeListener('mb-fallback', listener);
+  },
   // 保存页面（离线查看）：webContentsId = 活动 webview 的 guest webContents id，type = 'MHTML' | 'HTMLComplete'
   savePage: (webContentsId, type) => ipcRenderer.invoke('mb-save-page', webContentsId, type),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML

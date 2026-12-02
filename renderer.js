@@ -1475,37 +1475,60 @@ function renderBookmarks() {
     }
     const item = document.createElement('button');
     item.className = 'bookmark';
+    // 名称为空时只显示图标，tooltip 仍保留地址以便识别是哪一个站点
     item.title = node.url;
+
+    const title = String(node.title || '');
+    if (!title) item.classList.add('bm-icon-only');
 
     // 收藏夹栏也显示站点图标（书签节点里的 icon 字段，
     // 老书签没有就按站点约定猜 /favicon.ico）。
-    // 与收藏夹面板的区别：栏里空间紧凑，加载失败就**直接隐藏图标**，
-    // 不像面板那样回退成 🔗 文字。
+    // 与收藏夹面板的区别：栏里空间紧凑，有名称时加载失败就直接隐藏图标；
+    // 名称为空时改用通用站点标记，否则按钮里什么都不剩。
     const iconSrc = node.icon || guessFaviconUrl(node.url);
+    const onIconFail = (icon) => {
+      if (!icon || !icon.isConnected) return;
+      icon.remove();
+      if (!title) {
+        const ph = document.createElement('span');
+        ph.className = 'bm-icon-ph';
+        ph.textContent = '🌐';
+        item.appendChild(ph);
+      }
+    };
     if (iconSrc) {
       const icon = document.createElement('img');
       icon.className = 'bm-bar-favicon';
       icon.alt = '';
       icon.loading = 'lazy';
-      icon.addEventListener('error', () => icon.remove());
+      icon.addEventListener('error', () => onIconFail(icon));
       icon.src = iconSrc;
       item.appendChild(icon);
       // 超时兜底：请求被挂起时（代理拦截等）既不 error 也不 load，
       // 图标会一直空着 —— 超时未完成就当失败处理。
       setTimeout(() => {
-        if (icon.isConnected && !icon.complete) icon.remove();
+        if (icon.isConnected && !icon.complete) onIconFail(icon);
       }, 4000);
+    } else if (!title) {
+      const ph = document.createElement('span');
+      ph.className = 'bm-icon-ph';
+      ph.textContent = '🌐';
+      item.appendChild(ph);
     }
 
-    const label = document.createElement('span');
-    label.className = 'bm-label';
-    label.textContent = node.title;
-    label.addEventListener('click', () => {
+    if (title) {
+      const label = document.createElement('span');
+      label.className = 'bm-label';
+      label.textContent = title;
+      item.appendChild(label);
+    }
+    // 整个按钮都能打开书签：名称为空时只剩图标，图标必须可点击。
+    // 删除按钮的 click 里有 stopPropagation，不会误触发导航。
+    item.addEventListener('click', () => {
       const wv = activeWebview();
       if (wv) wv.src = node.url;
       urlInput.value = node.url;
     });
-    item.appendChild(label);
 
     const del = document.createElement('span');
     del.className = 'bm-del';
@@ -1537,6 +1560,14 @@ function renderBookmarks() {
 // ---------- 收藏夹弹出层（浏览 / 新建文件夹 / 收藏到此处 / 删除 / 重命名 / 编辑书签） ----------
 let _bmCurrent = null; // 当前查看的文件夹节点（树中真实引用）
 let _bmEditing = null; // 正在编辑的书签节点（树中真实引用）；null 表示不在编辑态
+// 顶部「当前页」区域的就地编辑态。当前页对应的书签可能不在当前打开的文件夹里，
+// 所以不能在列表里编辑，得直接在 header 里就地改。
+let _bmHeaderEditing = null;
+// 这次 header 编辑是否由「首次收藏」触发（区别于已收藏后点「修改」）。
+// 首次收藏走完编辑后要恢复「收藏完即关闭弹层」的既有体验；
+// 单纯修改则保持弹层打开。
+let _bmHeaderEditingIsNew = false;
+let _bmLastAddTargetTitle = '';
 // 文件夹新建/重命名的行内编辑态：{ node, parent, isNew }。
 // Electron 不支持 window.prompt（直接抛错），必须用行内输入框代替。
 let _bmFolderEdit = null;
@@ -1544,6 +1575,7 @@ let _bmFolderEdit = null;
 function openBookmarksPopover(folder) {
   _bmCurrent = folder || getBookmarks();
   _bmEditing = null;
+  _bmHeaderEditing = null;
   _bmFolderEdit = null;
   renderBookmarksPopover();
   bmPopover.classList.remove('hidden');
@@ -1553,6 +1585,8 @@ function closeBookmarksPopover() {
   bmPopover.classList.add('hidden');
   _bmCurrent = null;
   _bmEditing = null;
+  _bmHeaderEditing = null;
+  _bmHeaderEditingIsNew = false;
   _bmFolderEdit = null;
 }
 
@@ -1646,36 +1680,54 @@ function renderBookmarksPopover() {
     if (node.type === 'folder') {
       main.textContent = '📁 ' + node.title;
     } else {
-      // 老书签没有 icon → 猜站点根目录的 /favicon.ico；
-      // 加载失败会自动回退成 🔗（见下面的 error 处理）。
+      // 名称为空 → 只显示站点图标，不渲染任何文字；图标加载失败则用 🌐 占位。
+      // 名称非空 → 图标 + 标题，加载失败回退成 🔗 + 标题（原行为）。
+      const title = String(node.title || '');
       const iconSrc = node.icon || guessFaviconUrl(node.url);
+      let icon = null;
+      const fallbackIcon = () => {
+        if (!icon || !icon.isConnected) return;
+        icon.remove();
+        if (title) {
+          main.textContent = '🔗 ' + title;
+        } else {
+          const ph = document.createElement('span');
+          ph.className = 'bm-icon-ph';
+          ph.textContent = '🌐';
+          main.appendChild(ph);
+        }
+      };
       if (iconSrc) {
-        const icon = document.createElement('img');
+        icon = document.createElement('img');
         icon.className = 'bm-favicon';
         icon.alt = '';
         icon.loading = 'lazy';
-        // 统一的回退动作：去掉破图，换成 🔗 文字标记。
-        const fallbackToLink = () => {
-          if (!icon.isConnected) return;
-          icon.remove();
-          main.textContent = '🔗 ' + node.title;
-        };
-        icon.addEventListener('error', fallbackToLink);
+        icon.addEventListener('error', fallbackIcon);
         icon.src = iconSrc;
         main.appendChild(icon);
-        const label = document.createElement('span');
-        label.className = 'bm-row-label';
-        label.textContent = node.title;
-        main.appendChild(label);
+        if (title) {
+          const label = document.createElement('span');
+          label.className = 'bm-row-label';
+          label.textContent = title;
+          main.appendChild(label);
+        } else {
+          main.classList.add('bm-icon-only');
+        }
         // 超时兜底：有些环境下请求会被**挂起**（代理拦截、网络不通），
         // 此时既不触发 error 也不触发 load，complete 一直为 false ——
         // 图标就会一直空着（浏览器画个破图或什么都不画）。
         // 所以额外加一个超时：还没加载完就按失败处理。
         setTimeout(() => {
-          if (icon.isConnected && !icon.complete) fallbackToLink();
+          if (icon.isConnected && !icon.complete) fallbackIcon();
         }, 4000);
+      } else if (title) {
+        main.textContent = '🔗 ' + title;
       } else {
-        main.textContent = '🔗 ' + node.title;
+        const ph = document.createElement('span');
+        ph.className = 'bm-icon-ph';
+        ph.textContent = '🌐';
+        main.appendChild(ph);
+        main.classList.add('bm-icon-only');
       }
     }
     main.title = node.type === 'folder' ? '打开文件夹：' + node.title : node.url;
@@ -1780,11 +1832,7 @@ function renderBookmarkEditRow(node) {
       urlInputEl.focus();
       return;
     }
-    if (!t) {
-      toast('名称不能为空');
-      titleInput.focus();
-      return;
-    }
+    // 名称允许为空：留空时收藏夹栏 / 弹层只显示站点图标，鼠标悬停仍显示地址。
     // 地址全局唯一：改成别的书签已有的地址会让收藏夹出现重复项，
     // 且 findBookmarkByUrl / removeBookmarkByUrl 只会命中第一个，行为混乱。
     //
@@ -1813,31 +1861,53 @@ function renderBookmarkEditRow(node) {
     node.title = t;
     node.url = u;
     saveBookmarks(root);
+    const wasNew = _bmHeaderEditingIsNew;
+    const targetTitle = _bmLastAddTargetTitle;
     _bmEditing = null;
+    _bmHeaderEditing = null;
+    _bmHeaderEditingIsNew = false;
     renderBookmarks();
     renderBookmarksPopover();
     refreshBookmarkStar();
-    toast('已保存');
+    // 首次收藏：确认后恢复「收藏完即关闭弹层」的既有体验
+    if (wasNew) {
+      closeBookmarksPopover();
+      toast('已收藏到「' + targetTitle + '」');
+    } else {
+      toast('已保存');
+    }
   }
 
   save.addEventListener('click', (e) => {
     e.stopPropagation();
     commit();
   });
+  function abortEdit() {
+    const wasNew = _bmHeaderEditingIsNew;
+    const targetTitle = _bmLastAddTargetTitle;
+    _bmEditing = null;
+    _bmHeaderEditing = null;
+    _bmHeaderEditingIsNew = false;
+    renderBookmarksPopover();
+    // 首次收藏即使取消改名，收藏本身已生效，照样关闭弹层
+    if (wasNew) {
+      closeBookmarksPopover();
+      toast('已收藏到「' + targetTitle + '」');
+    }
+  }
   cancel.addEventListener('click', (e) => {
     e.stopPropagation();
-    _bmEditing = null;
-    renderBookmarksPopover();
+    abortEdit();
   });
 
   // 回车保存，Esc 取消
   titleInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); commit(); }
-    else if (e.key === 'Escape') { e.preventDefault(); _bmEditing = null; renderBookmarksPopover(); }
+    else if (e.key === 'Escape') { e.preventDefault(); abortEdit(); }
   });
   urlInputEl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); commit(); }
-    else if (e.key === 'Escape') { e.preventDefault(); _bmEditing = null; renderBookmarksPopover(); }
+    else if (e.key === 'Escape') { e.preventDefault(); abortEdit(); }
   });
 
   row.appendChild(titleInput);
@@ -1854,8 +1924,10 @@ function renderBookmarkEditRow(node) {
   return row;
 }
 
-/** 进入书签编辑态。 */
+/** 进入书签编辑态（列表里的 ✎）。与 header 就地编辑互斥，避免同时出现两个编辑框。 */
 function bmStartEditBookmark(node) {
+  _bmHeaderEditing = null;
+  _bmHeaderEditingIsNew = false;
   _bmEditing = node;
   renderBookmarksPopover();
 }
@@ -1864,6 +1936,7 @@ function renderBmHeader() {
   const url = urlInput.value;
   bmHeader.innerHTML = '';
   if (!url) {
+    _bmHeaderEditing = null;
     const info = document.createElement('div');
     info.className = 'bm-header-info';
     info.textContent = '当前没有可收藏的页面';
@@ -1871,6 +1944,23 @@ function renderBmHeader() {
     return;
   }
   const marked = window.BookmarksIO.findBookmarkByUrl(getBookmarks(), url);
+
+  // 当前页对应的书签正在就地编辑：用编辑行取代信息 + 操作按钮。
+  // 这条书签可能位于任意文件夹（不一定是 _bmCurrent 的直接子节点），
+  // 所以不能指望列表里出现编辑行，必须就地放在 header 里。
+  if (_bmHeaderEditing) {
+    const stillThere = window.BookmarksIO.findBookmarkByUrl(
+      getBookmarks(), _bmHeaderEditing.url);
+    if (stillThere === _bmHeaderEditing) {
+      const wrap = document.createElement('div');
+      wrap.className = 'bm-header-edit';
+      wrap.appendChild(renderBookmarkEditRow(_bmHeaderEditing));
+      bmHeader.appendChild(wrap);
+      return;
+    }
+    _bmHeaderEditing = null; // 已被删除或 URL 变化，退出编辑态
+  }
+
   const info = document.createElement('div');
   info.className = 'bm-header-info';
   const t = activeTab();
@@ -1884,27 +1974,44 @@ function renderBmHeader() {
   info.appendChild(urlEl);
   bmHeader.appendChild(info);
 
-  const btn = document.createElement('button');
   if (marked) {
+    // 「修改」：就地改这条书签的名称 / 地址，与列表里的 ✎ 行为一致
+    const editBtn = document.createElement('button');
+    editBtn.className = 'bm-header-btn';
+    editBtn.textContent = '✎ 修改';
+    editBtn.title = '修改这条收藏的名称或地址';
+    editBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _bmEditing = null;
+      _bmHeaderEditing = marked;
+      _bmHeaderEditingIsNew = false; // 已收藏后的修改，不要关闭弹层
+      renderBookmarksPopover(); // 末尾会重绘 header → 进入编辑态
+    });
+    bmHeader.appendChild(editBtn);
+
+    const btn = document.createElement('button');
     btn.className = 'bm-header-btn';
     btn.textContent = '★ 取消收藏';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       window.BookmarksIO.removeBookmarkByUrl(getBookmarks(), url);
       saveBookmarks(getBookmarks());
+      _bmHeaderEditing = null;
       renderBookmarks();
       renderBookmarksPopover();
       refreshBookmarkStar();
     });
+    bmHeader.appendChild(btn);
   } else {
+    const btn = document.createElement('button');
     btn.className = 'bm-header-btn accent';
     btn.textContent = '⭐ 收藏到此文件夹';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       bmAddCurrent();
     });
+    bmHeader.appendChild(btn);
   }
-  bmHeader.appendChild(btn);
 }
 
 /**
@@ -2004,26 +2111,29 @@ function bmAddCurrent() {
   // 目标文件夹：正常路径下 _bmCurrent 由 openBookmarksPopover() 赋值，
   // 但理论上可能为 null（弹层未打开时误调用），兜底退回根节点。
   const target = _bmCurrent || getBookmarks();
-  // 先取目标文件夹标题：closeBookmarksPopover() 会把 _bmCurrent 置为 null，
-  // 之后再取就拿不到了。
-  const targetTitle = target.title || '全部书签';
-  target.children.push({
+  const node = {
     type: 'bookmark',
-    title: (t && t.title) || url,
+    // 页面没标题（或标题为空）时留空串，界面只显示站点图标；不再回填 URL
+    title: (t && t.title) || '',
     url,
     // 站点图标：tab.favicon 由 page-favicon-updated 事件实时更新；
     // 页面还没来得及上报时按站点约定猜一个（/favicon.ico）。
     icon: (t && t.favicon) || guessFaviconUrl(url),
-  });
+  };
+  target.children.push(node);
   saveBookmarks(root);
   renderBookmarks();
-  // 收藏完成后收起弹层：这是一次性操作，做完就没必要让浮层继续挡着页面。
-  // 与 bmOpenBookmark() 的处理一致（那里也是操作完即 closeBookmarksPopover()）。
-  // 注意顺序：先 renderBookmarks() 刷新收藏夹栏，再关闭弹层；
-  // 不要在关闭后再调 renderBookmarksPopover()，那会把内容渲染进一个已隐藏的浮层里。
-  closeBookmarksPopover();
   refreshBookmarkStar();
-  toast('已收藏到「' + targetTitle + '」');
+
+  // 首次收藏就直接进入编辑态：名称可以在这一刻改掉，不必先收藏再点一次「修改」。
+  // 节点已经入树，所以编辑行的保存/取消逻辑与「已收藏后修改」完全共用；
+  // 取消时保留默认名称，收藏本身依然有效（不是撤销收藏）。
+  _bmEditing = null;
+  _bmHeaderEditing = node;
+  _bmHeaderEditingIsNew = true;
+  _bmLastAddTargetTitle = target.title || '全部书签';
+  renderBookmarksPopover(); // 末尾会重绘 header → 进入编辑行
+  toast('已收藏，可直接修改名称和地址');
 }
 
 function bmOpenBookmark(node) {
@@ -2326,6 +2436,10 @@ function invokeDownloadVideo(source, title) {
       ua: WEBVIEW_UA
     })
     .catch(() => {});
+
+  // 静默启动兜底捕获：播放器若正在播放，其分片会被旁路记录。
+  // 常规下载成功时由 done 事件取消并丢弃；失败时才用这些分片拼接。
+  startFallbackCapture(title || 'video', pageUrl);
   downloadsPanel.classList.remove('hidden'); // 展示下载进度
 }
 
@@ -2734,7 +2848,12 @@ function applyDownloadEvent(payload) {
     } else if (payload.type === 'done') {
       rec.state = payload.state;
       rec.done = true;
+      rec.error = payload.error || rec.error || '';
       if (payload.state === 'completed') rec.pct = 100;
+      // 视频下载失败 → 自动探查兜底条件（已捕获分片 / DRM），更新 UI
+      if (rec.kind === 'video' && payload.state === 'interrupted') {
+        refreshFallbackFor(rec);
+      }
     }
   }
   renderDownloads();
@@ -3543,3 +3662,382 @@ document.addEventListener('keydown', (e) => {
     end
   };
 })();
+
+// ============================================================
+// 视频下载兜底：无 DRM 用捕获到的原始分片拼接；有 DRM 用区域录屏
+// ============================================================
+// 触发时机：视频下载发起时静默开始捕获；常规下载失败后显示兜底入口。
+// 捕获脚本注入在 webview 主世界（见 video-capture-inject.js），
+// 拿到的是播放器实际喂给解码器的字节，带鉴权、与播放内容完全一致。
+
+let fallbackState = { active: false, sessionId: '', title: '', pageUrl: '', count: 0, drm: null };
+let lastFailedVideoRec = null;
+
+function fbApi(name) {
+  return window.electronAPI && typeof window.electronAPI[name] === 'function'
+    ? window.electronAPI[name]
+    : null;
+}
+
+function startFallbackCapture(title, pageUrl) {
+  const fn = fbApi('fallbackCaptureStart');
+  if (!fn) return;
+  const wv = activeWebview();
+  const rect = wv ? wv.getBoundingClientRect() : { left: 0, top: 0 };
+  fn({ guestId: activeGuestId(), title: title || 'video', pageUrl: pageUrl || '' })
+    .then((res) => {
+      if (res && res.ok) {
+        fallbackState = {
+          active: true,
+          sessionId: res.sessionId,
+          title: title || 'video',
+          pageUrl: pageUrl || '',
+          count: 0,
+          drm: null
+        };
+      }
+    })
+    .catch(() => {});
+}
+
+function cancelFallbackCapture() {
+  const fn = fbApi('fallbackCaptureCancel');
+  if (fn) fn().catch(() => {});
+  fallbackState = { active: false, sessionId: '', title: '', pageUrl: '', count: 0, drm: null };
+}
+
+/** 下载失败后查询兜底条件，把结果挂到失败记录上并重绘。 */
+async function refreshFallbackFor(rec) {
+  lastFailedVideoRec = rec;
+  const fn = fbApi('fallbackCaptureStatus');
+  if (!fn) return;
+  try {
+    const st = await fn();
+    if (st && st.ok) {
+      fallbackState.count = st.count || 0;
+      fallbackState.drm = st.drm || null;
+      rec.fallback = {
+        count: st.count || 0,
+        drm: st.drm || { drm: false },
+        available: true
+      };
+    } else {
+      rec.fallback = { count: 0, drm: { drm: false }, available: false };
+    }
+  } catch (_) {
+    rec.fallback = { count: 0, drm: { drm: false }, available: false };
+  }
+  renderDownloads();
+}
+
+/** 从已捕获分片恢复：拼成 MP4。 */
+function finishFallbackFromFragments() {
+  const fn = fbApi('fallbackCaptureFinish');
+  if (!fn) return;
+  toast('正在拼接已捕获的分片…');
+  fn({ sessionId: fallbackState.sessionId || undefined })
+    .then((res) => {
+      fallbackState.active = false;
+      if (res && res.ok) {
+        toast('兜底成功：已从 ' + res.count + ' 个分片恢复视频');
+        // 在下载面板插入一条完成记录，用户可直接打开
+        const id = 'fallback-' + Date.now().toString(36);
+        downloadsMap.set(id, {
+          id,
+          filename: pathBase(res.savePath),
+          savePath: res.savePath,
+          url: fallbackState.pageUrl,
+          totalBytes: 0, receivedBytes: 0, state: 'completed',
+          paused: false, done: true, pct: 100, kind: 'video',
+          error: '', note: '兜底恢复 · ' + (res.note || res.format), startedAt: Date.now()
+        });
+        renderDownloads();
+      } else {
+        toast('兜底失败：' + ((res && res.error) || '未知错误'));
+      }
+    })
+    .catch(() => toast('兜底失败'));
+}
+
+function pathBase(p) {
+  return String(p || '').split(/[\\/]/).pop();
+}
+
+// ---------- 区域选择覆盖层 ----------
+let regionPicker = null;
+let regionPickerResolve = null;
+
+function ensureRegionPicker() {
+  if (regionPicker && document.body.contains(regionPicker)) return regionPicker;
+  const overlay = document.createElement('div');
+  overlay.className = 'region-picker';
+  overlay.innerHTML =
+    '<div class="region-picker-hint">在视频画面上按住鼠标拖拽框选录制区域，按 Esc 取消</div>' +
+    '<div class="region-picker-box"></div>' +
+    '<div class="region-picker-bar"><button class="rp-cancel">取消</button>' +
+    '<button class="rp-ok" disabled>开始录制</button></div>';
+  document.body.appendChild(overlay);
+  regionPicker = overlay;
+
+  let start = null;
+  let sel = null;
+  const box = overlay.querySelector('.region-picker-box');
+  const okBtn = overlay.querySelector('.rp-ok');
+
+  function pt(e) {
+    const r = overlay.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  function draw() {
+    if (!start || !sel) return;
+    const x = Math.min(start.x, sel.x);
+    const y = Math.min(start.y, sel.y);
+    const w = Math.abs(sel.x - start.x);
+    const h = Math.abs(sel.y - start.y);
+    box.style.left = x + 'px';
+    box.style.top = y + 'px';
+    box.style.width = w + 'px';
+    box.style.height = h + 'px';
+    okBtn.disabled = !(w >= 32 && h >= 32);
+    regionPicker._region = { x, y, width: w, height: h };
+  }
+  overlay.addEventListener('mousedown', (e) => {
+    if (e.target.closest('.region-picker-bar')) return;
+    start = pt(e);
+    sel = start;
+    draw();
+  });
+  overlay.addEventListener('mousemove', (e) => {
+    if (!start) return;
+    sel = pt(e);
+    draw();
+  });
+  overlay.addEventListener('mouseup', () => { sel = sel || start; });
+  overlay.querySelector('.rp-cancel').addEventListener('click', () => closeRegionPicker(false));
+  okBtn.addEventListener('click', () => closeRegionPicker(true));
+  document.addEventListener('keydown', function esc(e) {
+    if (!regionPicker) return;
+    if (e.key === 'Escape') closeRegionPicker(false);
+  });
+  return overlay;
+}
+
+function openRegionPicker() {
+  const wv = activeWebview();
+  if (!wv) return Promise.resolve(null);
+  const r = wv.getBoundingClientRect();
+  const ov = ensureRegionPicker();
+  ov.style.left = r.left + 'px';
+  ov.style.top = r.top + 'px';
+  ov.style.width = r.width + 'px';
+  ov.style.height = r.height + 'px';
+  ov.classList.remove('hidden');
+  ov._region = null;
+  ov.querySelector('.region-picker-box').style.cssText = '';
+  ov.querySelector('.rp-ok').disabled = true;
+  return new Promise((resolve) => { regionPickerResolve = resolve; });
+}
+
+function closeRegionPicker(accept) {
+  if (!regionPicker) return;
+  regionPicker.classList.add('hidden');
+  const result = accept ? regionPicker._region : null;
+  const resolve = regionPickerResolve;
+  regionPickerResolve = null;
+  if (resolve) resolve(result);
+}
+
+/** 有 DRM：让用户框选区域，然后录屏（优先带音频，失败降级 CDP 纯画面）。 */
+async function fallbackRecordRegion() {
+  const wv = activeWebview();
+  if (!wv) { toast('请先打开网页'); return; }
+  const region = await openRegionPicker();
+  if (!region) return;
+
+  const title = fallbackState.title || lastFailedVideoRec?.filename || 'recording';
+  const VR = window.VideoAudioRecorder;
+  const wvRect = wv.getBoundingClientRect();
+  let dpr = 1;
+  try { dpr = await wv.executeJavaScript('window.devicePixelRatio || 1'); } catch (_) {}
+
+  // ① 首选：desktopCapturer + getUserMedia(video+audio) + MediaRecorder
+  if (VR && VR.isSupported()) {
+    try {
+      const res = await VR.start({
+        region,
+        webviewRect: { left: wvRect.left, top: wvRect.top, width: wvRect.width, height: wvRect.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        dpr,
+        title
+      });
+      if (res && res.ok) {
+        fallbackState.recording = true;
+        showRecordStopButton(res);
+        toast(res.hasAudio
+          ? '录屏中（含系统音频）…完成后点「停止并保存」'
+          : '录屏中（系统音频不可用，仅画面）…');
+        return;
+      }
+    } catch (e) {
+      toast('带音频录制启动失败，尝试无音频方案：' + ((e && e.message) || e));
+    }
+  }
+
+  // ② 降级：CDP screencast（只有画面，无音频）
+  const startFn = fbApi('fallbackRecordStart');
+  if (!startFn) { toast('当前版本不支持录屏'); return; }
+  toast('录屏中…请在完成后点击「停止录制」');
+  const res = await startFn({
+    guestId: activeGuestId(),
+    region,
+    deviceScaleFactor: dpr,
+    title
+  }).catch(() => null);
+  if (!res || !res.ok) { toast('启动录屏失败：' + ((res && res.error) || '')); return; }
+
+  fallbackState.recording = true;
+  showCdpRecordStopButton();
+}
+
+function showCdpRecordStopButton() {
+  // 在下载面板顶部插入一个醒目的录制条
+  let bar = document.getElementById('record-stop-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'record-stop-bar';
+    bar.className = 'record-stop-bar';
+    downloadsPanel.insertBefore(bar, downloadsPanel.firstChild);
+  }
+  bar.innerHTML = '<span>录屏进行中…</span><button id="rs-stop">停止并保存</button><button id="rs-cancel">取消</button>';
+  document.getElementById('rs-stop').addEventListener('click', async () => {
+    const fn = fbApi('fallbackRecordStop');
+    const res = fn ? await fn().catch(() => null) : null;
+    bar.remove();
+    fallbackState.recording = false;
+    if (res && res.ok) {
+      toast('录屏已保存');
+      const id = 'record-' + Date.now().toString(36);
+      downloadsMap.set(id, {
+        id, filename: pathBase(res.savePath), savePath: res.savePath,
+        url: '', totalBytes: 0, receivedBytes: 0, state: 'completed',
+        paused: false, done: true, pct: 100, kind: 'video',
+        error: '', note: '区域录屏 · ' + res.width + 'x' + res.height, startedAt: Date.now()
+      });
+      renderDownloads();
+    } else {
+      toast('录屏保存失败：' + ((res && res.error) || ''));
+    }
+  });
+  document.getElementById('rs-cancel').addEventListener('click', async () => {
+    const fn = fbApi('fallbackRecordCancel');
+    if (fn) fn().catch(() => {});
+    bar.remove();
+    fallbackState.recording = false;
+    toast('已取消录屏');
+  });
+  downloadsPanel.classList.remove('hidden');
+}
+
+/** 带音频录制的录制条：实时时长 + 停止保存 / 取消。 */
+function showRecordStopButton(info) {
+  let bar = document.getElementById('record-stop-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'record-stop-bar';
+    bar.className = 'record-stop-bar';
+    downloadsPanel.insertBefore(bar, downloadsPanel.firstChild);
+  }
+  const audioTag = info && info.hasAudio ? ' · 含音频' : ' · 仅画面';
+  bar.innerHTML =
+    '<span id="rs-label">录屏中' + audioTag + '（0s）…</span>' +
+    '<button id="rs-stop">停止并保存</button><button id="rs-cancel">取消</button>';
+
+  const timer = setInterval(() => {
+    const VR = window.VideoAudioRecorder;
+    const st = VR && VR.status ? VR.status() : null;
+    const label = document.getElementById('rs-label');
+    if (label && st && st.active) {
+      label.textContent = '录屏中' + audioTag + '（' + st.seconds + 's）…';
+    }
+  }, 1000);
+
+  document.getElementById('rs-stop').addEventListener('click', async () => {
+    clearInterval(timer);
+    const VR = window.VideoAudioRecorder;
+    const res = VR ? await VR.stop().catch(() => null) : null;
+    bar.remove();
+    fallbackState.recording = false;
+    if (res && res.ok) {
+      toast('录屏已保存' + (res.hasAudio ? '（含音频）' : '（无音频）'));
+      const id = 'record-' + Date.now().toString(36);
+      downloadsMap.set(id, {
+        id, filename: pathBase(res.savePath), savePath: res.savePath,
+        url: '', totalBytes: 0, receivedBytes: 0, state: 'completed',
+        paused: false, done: true, pct: 100, kind: 'video',
+        error: '',
+        note: '区域录屏' + (res.hasAudio ? '（含音频）' : '') + ' · ' + res.width + 'x' + res.height,
+        startedAt: Date.now()
+      });
+      renderDownloads();
+    } else {
+      toast('录屏保存失败：' + ((res && res.error) || '未知错误'));
+    }
+  });
+  document.getElementById('rs-cancel').addEventListener('click', () => {
+    clearInterval(timer);
+    const VR = window.VideoAudioRecorder;
+    if (VR) VR.cancel();
+    bar.remove();
+    fallbackState.recording = false;
+    toast('已取消录屏');
+  });
+  downloadsPanel.classList.remove('hidden');
+}
+
+// ---------- 失败条目的兜底按钮 ----------
+const _origAddDlAction = addDlAction;
+addDlAction = function (container, rec, label, action) {
+  _origAddDlAction(container, rec, label, action);
+  if (rec.kind === 'video' && rec.state === 'interrupted' && action === 'retry') {
+    const f = rec.fallback || {};
+    const hasFragments = (f.count || 0) > 0;
+    const isDrm = !!(f.drm && f.drm.drm);
+    if (hasFragments && !isDrm) {
+      const b = document.createElement('button');
+      b.textContent = '从分片恢复';
+      b.className = 'dl-fallback-btn';
+      b.title = '使用播放器已接收的 ' + f.count + ' 个原始分片拼接为 MP4';
+      b.addEventListener('click', finishFallbackFromFragments);
+      container.appendChild(b);
+    }
+    const recBtn = document.createElement('button');
+    recBtn.textContent = '区域录屏';
+    recBtn.className = 'dl-fallback-btn';
+    recBtn.title = isDrm
+      ? '检测到 DRM 保护，明文无法捕获，请框选视频区域录屏'
+      : '框选页面中的视频区域并录屏保存';
+    recBtn.addEventListener('click', fallbackRecordRegion);
+    container.appendChild(recBtn);
+  }
+};
+
+// 常规下载成功 → 丢弃已捕获的分片，释放内存
+if (window.electronAPI && window.electronAPI.onDownloadEvent) {
+  window.electronAPI.onDownloadEvent((payload) => {
+    if (payload && payload.kind === 'video' && payload.type === 'done' &&
+        payload.state === 'completed' && fallbackState.active) {
+      cancelFallbackCapture();
+    }
+  });
+}
+
+// 捕获进度 / 录屏进度事件
+if (window.electronAPI && window.electronAPI.onFallbackEvent) {
+  window.electronAPI.onFallbackEvent((p) => {
+    if (!p) return;
+    if (p.type === 'capture-progress') {
+      fallbackState.count = p.count || 0;
+      fallbackState.drm = p.drm || null;
+    }
+  });
+}

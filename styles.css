@@ -1767,8 +1767,8 @@ body.frameless2 #frameless2-corners {
    2) box-sizing: content-box —— 全局有 * { box-sizing: border-box }（styles.css:136）。
       border-box 下 width/height 含边框，26px 会被 3px 边框挤掉。 */
 #frameless2-corners .corner {
-  --len: calc(26px / 3); /* 直角的两条边长度（原 26px，改为三分之一 ≈ 8.67px） */
-  --thick: 3px; /* 描边粗细 */
+  --len: calc(6px); /* 直角的两条边长度 */
+  --thick: 2px; /* 描边粗细 */
   display: block; /* 见上方说明：<i> 默认 inline，尺寸与定位都会失效 */
   box-sizing: content-box; /* 见上方说明：不能继承全局的 border-box */
   position: fixed;
@@ -1783,32 +1783,32 @@ body.frameless2 #frameless2-corners {
 
 /* 左上角：上边 + 左边 → 形状为「Γ」旋转后的 ∟ 开口朝右下 */
 #frameless2-corners .tl {
-  top: 6px;
-  left: 6px;
+  top: 0px;
+  left: 0px;
   border-top-width: var(--thick);
   border-left-width: var(--thick);
 }
 
 /* 右上角：上边 + 右边 */
 #frameless2-corners .tr {
-  top: 6px;
-  right: 6px;
+  top: 0px;
+  right: 0px;
   border-top-width: var(--thick);
   border-right-width: var(--thick);
 }
 
 /* 左下角：下边 + 左边 */
 #frameless2-corners .bl {
-  bottom: 6px;
-  left: 6px;
+  bottom: 0px;
+  left: 0px;
   border-bottom-width: var(--thick);
   border-left-width: var(--thick);
 }
 
 /* 右下角：下边 + 右边 */
 #frameless2-corners .br {
-  bottom: 6px;
-  right: 6px;
+  bottom: 0px;
+  right: 0px;
   border-bottom-width: var(--thick);
   border-right-width: var(--thick);
 }
@@ -1909,6 +1909,28 @@ body.full-transparent .toast {
   background-image: none !important;
 }
 
+/* 标签栏容器（.tab-bar）在上面已透明，但每个标签块自身还带着
+   --tab-bg / --tab-active-bg，于是一排不透明色块仍留在桌面上。
+   这里把标签块底色也清掉；选中态不能靠底色区分，改用底部 2px 指示线，
+   hover 保留淡灰反馈（与上面面板条目的处理方式一致）。 */
+body.full-transparent .tab-bar .tab,
+body.full-transparent .tab-bar .tab.active {
+  background: transparent !important;
+  background-image: none !important;
+}
+body.full-transparent .tab-bar .tab:hover {
+  background: rgba(127, 127, 127, 0.18) !important;
+}
+body.full-transparent .tab-bar .tab.active {
+  box-shadow: inset 0 -2px 0 rgba(127, 127, 127, 0.7);
+}
+/* 选中态前景色原本是 --tab-active-fg（深色），底色透明后会消失在深色桌面上；
+   与下面的 #go 一致改用工具栏前景色，亮暗桌面上都能读。 */
+body.full-transparent .tab-bar .tab,
+body.full-transparent .tab-bar .tab.active {
+  color: var(--toolbar-fg) !important;
+}
+
 /* 面板失去底色后需要更强的边界线，否则浮在桌面上完全看不出轮廓 */
 body.full-transparent .history-panel,
 body.full-transparent .downloads-panel,
@@ -1947,4 +1969,106 @@ body.full-transparent .url-bar #go:hover {
    这些图标是 SVG 元素而非 <img>，本规则只匹配 <img>，不会误伤。 */
 body.full-transparent #favicon {
   visibility: hidden;
+}
+
+/* ---------- 视频下载兜底：区域录屏选区 ---------- */
+.region-picker {
+  position: fixed;
+  z-index: 3000;
+  background: rgba(20, 28, 36, 0.45);
+  cursor: crosshair;
+}
+.region-picker.hidden { display: none; }
+.region-picker-hint {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(20, 28, 36, 0.85);
+  color: #fff;
+  font-size: 12px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.region-picker-box {
+  position: absolute;
+  border: 2px solid #2f80ed;
+  background: rgba(47, 128, 237, 0.12);
+  pointer-events: none;
+  display: none;
+}
+.region-picker-box[style*="width"] { display: block; }
+.region-picker-bar {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  gap: 8px;
+}
+.region-picker-bar button {
+  background: #323f4b;
+  color: #e4e7eb;
+  border: 1px solid #52606d;
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.region-picker-bar .rp-ok {
+  background: #2f80ed;
+  border-color: #2f80ed;
+  color: #fff;
+}
+.region-picker-bar .rp-ok:disabled { opacity: 0.45; cursor: not-allowed; }
+.dl-fallback-btn { border-color: #2f80ed !important; color: #6ab0ff !important; }
+.record-stop-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(127, 127, 127, 0.3);
+  font-size: 12px;
+}
+.record-stop-bar button {
+  background: #2f80ed;
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.record-stop-bar #rs-cancel { background: #52606d; }
+
+/* ---------- 名称为空的收藏：只显示站点图标 ---------- */
+/* 没有文字时收紧左右内边距，避免出现一个空旷的圆角胶囊 */
+.bookmark.bm-icon-only {
+  padding-left: 6px;
+  padding-right: 6px;
+}
+/* 图标加载失败时的通用站点占位，尺寸对齐真实 favicon */
+.bm-icon-ph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  line-height: 1;
+}
+.bm-row-main .bm-icon-ph {
+  width: 16px;
+  height: 16px;
+  font-size: 14px;
+}
+
+/* 当前页区域就地编辑：编辑行占满 header 宽度，避免和窄按钮挤在一起 */
+.bm-header-edit {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.bm-header-edit .bm-edit-row {
+  width: 100%;
 }

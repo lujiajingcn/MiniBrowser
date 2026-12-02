@@ -31,11 +31,21 @@
  *   `!undefined` 为 true → 被误判成「重定向到文件」→ 走错分支。
  *   只有**明确**是 false 才算重定向。
  *
+ * 【坑三：Electron 主进程是 GUI 子系统，isTTY 不可靠】
+ *   Electron 的 exe 是 GUI 程序。从 cmd 用 stdio:inherit 拉起时，
+ *   process.stdout.isTTY 可能是 **undefined 或 false**，但写入**并不**
+ *   走 WriteConsoleW —— 走的是 WriteFile 字节路径，显示端仍是 cmd 的
+ *   代码页(936)。此时若按 isTTY 判断「是控制台」而写字符串，等于写出
+ *   UTF-8 字节 → cmd 按 GBK 解码 → 中文全乱码。
+ *   实测：node start.js 正常、electron 主进程 [main]/[show-server] 乱码，
+ *   就是这条路径差异造成的。
+ *   → 凡 process.versions.electron 存在，一律按代码页写字节。
+ *
  * 【环境变量】
  *   MB_CONSOLE_ENCODING=gbk|utf8|big5 …  强制指定编码（跳过代码页探测）
  *   MB_CONSOLE_MODE=auto|raw|cp         强制指定写入策略
- *       auto（默认）TTY 写字符串 / 非 TTY 按代码页写字节
- *       raw           始终写 UTF-8 字节
+ *       auto（默认）控制台写字符串 / 其余按代码页写字节；Electron 恒按代码页
+ *       raw           始终写字符串（UTF-8）
  *       cp            始终按代码页写字节
  *
  * 【为什么不用 TextEncoder】
@@ -78,7 +88,10 @@ function detectEncoding() {
   // 【坑二】只有**明确**是 false 才算「重定向到文件」。
   // isTTY 为 undefined 时，stdout 往往仍然连着控制台，
   // 此时仍应按控制台代码页来判断编码。
-  if (process.stdout.isTTY === false) return _cached;
+  // 【坑三】Electron 例外：GUI 程序即使 isTTY===false，写入仍走字节路径，
+  // 必须探测代码页，否则 _cached 停在 'utf8' → cmd 按 GBK 解码 → 乱码。
+  const inElectron = !!(process.versions && process.versions.electron);
+  if (process.stdout.isTTY === false && !inElectron) return _cached;
 
   try {
     // chcp 的输出本身可能就是乱码（GBK 系统输出中文、活动代码页: 936），
@@ -102,6 +115,12 @@ function detectEncoding() {
  * isTTY 为 undefined 时按「是控制台」处理（见文件头坑二）。
  */
 function isConsole() {
+  // Electron 是 GUI 子系统程序：即便 isTTY 报告 undefined/true，
+  // stdout 也不是 WriteConsoleW，而是字节路径（WriteFile）。
+  // 此时写「字符串」= 写 UTF-8 字节 → cmd(936) 按 GBK 解码 → 乱码。
+  // 所以 Electron 下强制走「按代码页写字节」分支。
+  if (process.versions && process.versions.electron) return false;
+  // 【坑二】只有明确 false 才算重定向；undefined 按控制台处理。
   return process.stdout.isTTY !== false;
 }
 

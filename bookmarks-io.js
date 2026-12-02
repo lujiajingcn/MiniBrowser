@@ -61,7 +61,8 @@
     if (Array.isArray(data)) {
       data.forEach((b) => {
         if (b && b.url) {
-          root.children.push({ type: 'bookmark', title: b.title || b.url, url: b.url });
+          // 空标题是合法状态：界面只显示站点图标，不能回填成 URL
+          root.children.push({ type: 'bookmark', title: b.title || '', url: b.url });
         }
       });
     }
@@ -118,7 +119,8 @@
         if (!url || !KEEP_PROTOCOL.test(url)) continue;
         const parent = stack[stack.length - 1];
         if (!parent.children.some((c) => c.type === 'bookmark' && c.url === url)) {
-          const node = { type: 'bookmark', title: title || url, url };
+          // 名称允许为空：导入的空标题书签在界面上只显示站点图标
+          const node = { type: 'bookmark', title: title, url };
           // ICON 属性：Firefox 导出的是图标 URL；Chrome 导出的是 base64 data URI，
           // 那种会被 usableIconUrl 过滤掉（太占 localStorage 空间）。
           const icon = usableIconUrl(attrOf(m[0], 'ICON'));
@@ -163,7 +165,8 @@
       (node.children || []).forEach((c) => {
         if (c.type === 'bookmark') {
           const url = escapeHtml(c.url || '');
-          const title = escapeHtml(c.title || c.url || '');
+          // 空标题必须原样导出，不能写成 URL —— 否则导入回来就变成了有名称的书签
+          const title = escapeHtml(c.title || '');
           // ICON 是 Netscape 书签格式的标准属性，Chrome / Firefox 都认，
           // 导出后到别的浏览器里也能带上图标。
           const icon = usableIconUrl(c.icon);

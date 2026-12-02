@@ -1,10 +1,15 @@
 'use strict';
 
 /**
- * 「收藏当前页后弹出层自动消失」端到端验证。
+ * 「收藏当前页 → 就地改名 → 弹层自动消失」端到端验证。
+ *
+ * 需求演进：首次收藏现在会先进入 header 编辑态，让用户当场改名/改地址；
+ * 确认（保存或取消）后才关闭弹层。所以断言分两段：
+ *   - 点收藏按钮后：弹层仍开着、header 出现编辑行；
+ *   - 点编辑行的保存后：弹层隐藏、toast 说明目标文件夹。
  *
  * 复现与验证要点：
- *  1) 打开收藏夹弹层 → 点「⭐ 收藏当前页」→ 弹层应隐藏
+ *  1) 打开收藏夹弹层 → 点「⭐ 收藏当前页」→ 编辑 → 保存 → 弹层应隐藏
  *  2) 收藏**确实生效**（书签树里新增了条目、收藏夹栏刷新、星星图标变为已收藏）
  *  3) toast 文案仍正确显示目标文件夹名（因为 closeBookmarksPopover() 会把
  *     _bmCurrent 置 null，标题必须在关闭前取 —— 这是本次改动最容易踩的坑）
@@ -105,16 +110,36 @@ app.whenReady().then(async () => {
   `);
   await wait(500);
 
+  const afterClick = await wc.executeJavaScript(`({
+    open: !document.getElementById('bm-popover').classList.contains('hidden'),
+    editRow: !!document.querySelector('.bm-header-edit .bm-edit-row'),
+    toast: (document.getElementById('toast') || {}).textContent || '',
+  })`);
+  log.push(['场景1 点收藏后 弹层还开着?', afterClick.open]);
+  log.push(['场景1 点收藏后 出现编辑行', afterClick.editRow]);
+  exp(afterClick.open === true, '场景1：首次收藏应先进入编辑态，弹层保持打开');
+  exp(afterClick.editRow === true, '场景1：应出现就地编辑行');
+  exp(/可直接修改/.test(afterClick.toast),
+    '场景1：应提示可以修改，实际 "' + afterClick.toast + '"');
+
+  // 确认保存 → 弹层关闭，toast 说明目标文件夹
+  await wc.executeJavaScript(`
+    (() => {
+      const row = document.querySelector('.bm-header-edit .bm-edit-row');
+      if (row) row.querySelector('.bm-edit-save').click();
+    })();
+  `);
+  await wait(400);
   const afterAdd = await wc.executeJavaScript(`({
     open: !document.getElementById('bm-popover').classList.contains('hidden'),
     toast: (document.getElementById('toast') || {}).textContent || '',
     toastShown: document.getElementById('toast').classList.contains('show'),
     bmBar: document.querySelectorAll('#bookmarks-bar .bookmark').length,
   })`);
-  log.push(['场景1 收藏后 弹层还开着?', afterAdd.open]);
-  log.push(['场景1 收藏后 toast', afterAdd.toast]);
-  log.push(['场景1 收藏后 收藏夹栏条目数', afterAdd.bmBar]);
-  exp(afterAdd.open === false, '场景1：收藏后弹层必须自动隐藏（本次需求核心）');
+  log.push(['场景1 保存后 弹层还开着?', afterAdd.open]);
+  log.push(['场景1 保存后 toast', afterAdd.toast]);
+  log.push(['场景1 保存后 收藏夹栏条目数', afterAdd.bmBar]);
+  exp(afterAdd.open === false, '场景1：确认后弹层必须自动隐藏');
   exp(afterAdd.toastShown === true, '场景1：应弹出 toast 提示');
   exp(/已收藏到/.test(afterAdd.toast),
     '场景1：toast 文案应说明收藏到哪个文件夹，实际 "' + afterAdd.toast + '"');
@@ -187,13 +212,26 @@ app.whenReady().then(async () => {
     if (h) h.click();
   })()`);
   await wait(450);
+  const headerEditing = await wc.executeJavaScript(
+    "!!document.querySelector('.bm-header-edit .bm-edit-row')"
+  );
+  log.push(['场景5 点 header 按钮后 出现编辑行', headerEditing]);
+  exp(headerEditing === true, '场景5：header 按钮也应先进入就地编辑态');
+  // 确认保存后才关闭
+  await wc.executeJavaScript(`
+    (() => {
+      const row = document.querySelector('.bm-header-edit .bm-edit-row');
+      if (row) row.querySelector('.bm-edit-save').click();
+    })();
+  `);
+  await wait(400);
   const afterHeader = await popoverOpen();
   const headerToast = await wc.executeJavaScript(
     "(document.getElementById('toast') || {}).textContent || ''"
   );
-  log.push(['场景5 点 header 按钮后 弹层还开着?', afterHeader]);
+  log.push(['场景5 保存后 弹层还开着?', afterHeader]);
   log.push(['场景5 toast', headerToast]);
-  exp(afterHeader === false, '场景5：弹层内「收藏到此文件夹」点击后也应关闭');
+  exp(afterHeader === false, '场景5：确认后弹层内「收藏到此文件夹」流程也应关闭');
   exp(/已收藏到/.test(headerToast),
     '场景5：应提示已收藏，实际 "' + headerToast + '"');
 
