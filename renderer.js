@@ -36,6 +36,7 @@ const settingsBtn = document.getElementById('settings');
 const zoomBtn = document.getElementById('zoom');
 const pinBtn = document.getElementById('pin');
 const deboldBtn = document.getElementById('debold');
+const plainTextBtn = document.getElementById('plain-text');
 const zoomMenu = document.getElementById('zoom-menu');
 const zoomMenuList = document.getElementById('zoom-menu-list');
 const settingsPanel = document.getElementById('settings-panel');
@@ -179,6 +180,7 @@ function createTab(url, setActive = true) {
     loading: false,
     zoomLevel: 0,
     debold: false, // 是否已开启「去粗体」
+    plainText: false, // 是否已开启「纯文本视图」
     webview: null
   };
   const webview = document.createElement('webview');
@@ -250,6 +252,7 @@ function setActiveTab(id) {
   refreshBookmarkStar();
   updateZoomIndicator();
   updateDeboldButton();
+  updatePlainTextButton();
   // 切标签后缩放菜单里的档位就不再对应当前标签了，直接收起。
   hideZoomMenu();
   // did-start/stop-loading 只更新活动标签的加载条，后台标签的状态变化不会反映到工具栏。
@@ -766,6 +769,83 @@ function applyPageDebold(webview, on, force) {
   }
 }
 
+// ---------- 纯文本视图 ----------
+// 把当前页面渲染成「只有文字」的视图：提取 innerText 后放进一个铺满视口的
+// <pre> 覆盖层，原页面 DOM 保持不动（关闭时移除覆盖层即可完整恢复）。
+//
+// 为什么不直接注入重置 CSS：网站的 !important、内联 style、shadow DOM
+// 都会让「去掉样式」不彻底；覆盖层是行内样式 + 最高 z-index，与网站样式隔离。
+// 覆盖层的文字仍可选中复制；页面动态更新时文本是开启那一刻的快照。
+const PLAIN_TEXT_OVERLAY_ID = '__mb_plain_text_view';
+
+const PLAIN_TEXT_SCRIPT = `(function(on) {
+  var ID = '${PLAIN_TEXT_OVERLAY_ID}';
+  var prev = document.getElementById(ID);
+  if (!on) {
+    if (prev) prev.remove();
+    if (document.documentElement) document.documentElement.style.overflow = '';
+    return { on: false, removed: !!prev };
+  }
+  if (prev) return { on: true, reused: true, chars: (prev.textContent || '').length };
+
+  var host = document.body || document.documentElement;
+  if (!host) return { on: false, error: 'no-body' };
+
+  var text = '';
+  try { text = host.innerText || ''; } catch (_) {}
+  if (!text.trim()) {
+    // 正文全在 iframe 里时（嵌入式阅读器常见），补取同源 iframe 的文字。
+    var parts = [];
+    var frames = document.getElementsByTagName('iframe');
+    for (var i = 0; i < frames.length; i++) {
+      try {
+        var d = frames[i].contentDocument;
+        if (d && d.body) {
+          var s = d.body.innerText || d.body.textContent || '';
+          if (s.trim()) parts.push(s.trim());
+        }
+      } catch (_) { /* 跨域 iframe 跳过 */ }
+    }
+    text = parts.join('\\n\\n');
+  }
+  if (!text.trim()) {
+    try { text = host.textContent || ''; } catch (_) {}
+  }
+  text = String(text).replace(/\\r\\n?/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+
+  var pre = document.createElement('pre');
+  pre.id = ID;
+  // 关键属性全部 !important：否则会被引擎注入的「完全透明」CSS
+  // （background:transparent !important）等规则反向覆盖。
+  pre.setAttribute('style',
+    'position:fixed !important;top:0 !important;left:0 !important;' +
+    'right:0 !important;bottom:0 !important;z-index:2147483647 !important;' +
+    'box-sizing:border-box !important;margin:0 !important;padding:24px 32px !important;' +
+    'background:#ffffff !important;color:#111111 !important;' +
+    'font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif !important;' +
+    'white-space:pre-wrap !important;word-break:break-word !important;overflow-wrap:break-word !important;' +
+    'overflow:auto !important;text-align:left !important;' +
+    'user-select:text !important;-webkit-user-select:text !important;');
+  pre.textContent = text;
+  host.appendChild(pre);
+  try { document.documentElement.style.overflow = 'hidden'; } catch (_) {}
+  return { on: true, chars: text.length };
+})(ON_FLAG)`;
+
+/** 对单个 webview 开启/关闭纯文本覆盖层。 */
+function applyPagePlainText(webview, on) {
+  if (!webview || typeof webview.executeJavaScript !== 'function') return;
+  try {
+    const p = webview.executeJavaScript(
+      PLAIN_TEXT_SCRIPT.replace('ON_FLAG', on ? 'true' : 'false')
+    );
+    // 页面正在导航时 executeJavaScript 会 reject，忽略即可（dom-ready 时会补做）
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 /**
  * 应用某一透明档位的全部副作用：body class + 持久化 + 页面 CSS 注入。
  *
@@ -948,6 +1028,9 @@ function showPageContextMenu(x, y) {
   // 「进入完全透明模式」紧跟在「进入透明模式」下方
   const lvFT = transparentLevel() === 2;
   item(lvFT ? '退出完全透明模式' : '进入完全透明模式', toggleFullTransparent);
+  // 纯文本视图也放进右键菜单：无框模式下工具栏被隐藏，按钮点不到。
+  const ptTab = activeTab();
+  item(ptTab && ptTab.plainText ? '退出纯文本视图' : '进入纯文本视图', togglePlainText);
   divider();
   item('刷新', () => {
     const t = activeTab();
@@ -1207,6 +1290,9 @@ function wireWebview(tab) {
     // （webview.send 在 preload 加载完成前发出会丢失），这里补发一次。
     // 用 force=true 让主文档的 insertCSS 也重新注入一遍 —— 导航会清掉旧样式。
     if (tab.debold) applyPageDebold(wv, true, true);
+    // 纯文本覆盖层是 DOM 节点，导航后随旧文档一起消失，必须在 dom-ready 重建。
+    // 不能放在 did-navigate：那时新页面尚未加载，会提取到空白文档的文本。
+    if (tab.plainText) applyPagePlainText(wv, true);
     // 完全透明模式同理：页面导航后需重新注入「清掉所有元素背景」的 CSS，
     // 否则表现为「刷新后退回普通透明模式」。
     if (isFullTransparent()) applyPageFullTransparent(wv, true);
@@ -3460,6 +3546,31 @@ if (deboldBtn) {
   deboldBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleDebold();
+  });
+}
+
+// ---------- 纯文本视图 ----------
+/** 更新纯文本按钮的激活态（反映当前标签页的状态）。 */
+function updatePlainTextButton() {
+  if (!plainTextBtn) return;
+  const t = activeTab();
+  plainTextBtn.setAttribute('aria-pressed', !!(t && t.plainText) ? 'true' : 'false');
+}
+
+/** 切换当前标签页的「纯文本视图」（与去粗体一样按标签独立）。 */
+function togglePlainText() {
+  const t = activeTab();
+  if (!t || !t.webview) return;
+  t.plainText = !t.plainText;
+  applyPagePlainText(t.webview, t.plainText);
+  updatePlainTextButton();
+  toast(t.plainText ? '已切换为纯文本视图（再次点击恢复）' : '已恢复网页样式');
+}
+
+if (plainTextBtn) {
+  plainTextBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    togglePlainText();
   });
 }
 

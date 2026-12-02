@@ -103,6 +103,10 @@
       <path d="M7 12.1h5.2a4 4 0 0 1 0 8H7z" />
       <path d="M4 20.5 20.5 4" />
     </symbol>
+    <symbol id="i-plaintext" viewBox="0 0 24 24">
+      <rect x="4.5" y="3.5" width="15" height="17" rx="2" />
+      <path d="M8 8h8M8 12h8M8 16h5" />
+    </symbol>
     <symbol id="i-pin" viewBox="0 0 24 24">
       <rect x="7" y="3" width="10" height="4" rx="2" />
       <path d="M8.6 7h6.8l-1.1 5.2H9.7z" />
@@ -200,6 +204,15 @@
         aria-pressed="false"
       >
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-debold"></use></svg>
+      </button>
+      <button
+        id="plain-text"
+        class="plain-text-btn"
+        title="纯文本视图：只显示当前页面的文字，去掉全部样式（再次点击恢复）"
+        aria-label="纯文本视图"
+        aria-pressed="false"
+      >
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plaintext"></use></svg>
       </button>
       <button
         id="pin"
