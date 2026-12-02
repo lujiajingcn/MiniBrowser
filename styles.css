@@ -1179,6 +1179,26 @@ body.full-transparent .toolbar .icon {
   background: var(--hover-bg);
 }
 
+/* 右键菜单中的状态开关：当前生效项右侧显示 ✓，并用主题色加粗。
+   与缩放菜单一致用伪元素画对勾，li.textContent 保持纯文案，
+   避免影响按文案定位菜单项的诊断脚本。 */
+.context-menu li.selected {
+  position: relative;
+  padding-right: 32px;
+  color: var(--accent, var(--fg-app));
+  font-weight: 600;
+}
+
+.context-menu li.selected::after {
+  content: '✓';
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  transform: translateY(-50%);
+  font-size: 13px;
+  color: inherit;
+}
+
 .context-menu li.divider {
   height: 1px;
   padding: 0;

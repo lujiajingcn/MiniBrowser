@@ -186,12 +186,22 @@ app.whenReady().then(async () => {
     (() => {
       showPageContextMenu(0, 0);
       const text = document.getElementById('context-menu-list').textContent || '';
+      const selected = Array.from(
+        document.querySelectorAll('#context-menu-list li.selected')).map(li => ({
+          label: li.textContent,
+          checked: li.getAttribute('aria-checked'),
+          mark: getComputedStyle(li, '::after').content,
+        }));
       hideContextMenu();
-      return text;
+      return { text, selected };
     })();
   `);
-  log.push(['右键菜单', menu.replace(/\s+/g, ' ').slice(0, 160)]);
-  exp(menu.indexOf('退出纯文本视图') >= 0, 'G：已开启时右键菜单应显示「退出纯文本视图」');
+  log.push(['右键菜单', menu.text.replace(/\s+/g, ' ').slice(0, 160)]);
+  log.push(['右键菜单选中态', JSON.stringify(menu.selected)]);
+  exp(menu.text.indexOf('退出纯文本视图') >= 0, 'G：已开启时右键菜单应显示「退出纯文本视图」');
+  exp(menu.selected.length === 1 && menu.selected[0].label === '退出纯文本视图' &&
+      menu.selected[0].checked === 'true' && menu.selected[0].mark.indexOf('✓') >= 0,
+    'G：纯文本视图开启时右键菜单该项应带 ✓ 选中态，实际 ' + JSON.stringify(menu.selected));
 
   console.log('\n======== 纯文本视图 验证 ========');
   log.forEach(([k, v]) => console.log('  ' + String(k).padEnd(18, ' ') + v));

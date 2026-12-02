@@ -57,19 +57,31 @@ async function runRealShell(win) {
     document.body.className = '';
 
     const fns = ['applyFrameless','toggleFrameless','applyFrameless2','enterFrameless2',
-                 'exitFrameless2','toggleFrameless2','isFrameless2'];
+                 'exitFrameless2','toggleFrameless2','isFrameless2',
+                 'showPageContextMenu','hideContextMenu'];
     const missing = fns.filter(n => typeof window[n] !== 'function');
     if (missing.length) return { error: '缺少函数: ' + missing.join(',') };
+
+    // 读当前右键菜单里带 ✓ 的项（状态开关的 label 会随开启变成「退出…」）
+    const selectedLabels = () => {
+      window.showPageContextMenu(0, 0);
+      const labels = Array.from(document.querySelectorAll(
+        '#context-menu-list li.selected')).map(li => li.textContent);
+      window.hideContextMenu();
+      return labels;
+    };
 
     const initial = document.body.className;
 
     // 场景1：进入模式1
     window.applyFrameless(true);
     const afterF1 = document.body.className;
+    const selF1 = selectedLabels();
 
     // 场景2：模式1 开着时进入模式2 —— 应互斥清掉模式1
     window.enterFrameless2();
     const afterEnter = document.body.className;
+    const selF2 = selectedLabels();
 
     // 场景3：复刻菜单里「进入无框模式」内联函数的真实顺序
     //（if (!on && isFrameless2()) exitFrameless2(); toggleFrameless();）
@@ -77,12 +89,15 @@ async function runRealShell(win) {
     if (!on && window.isFrameless2()) window.exitFrameless2();
     window.toggleFrameless();
     const afterBackTo1 = document.body.className;
+    const selBackTo1 = selectedLabels();
 
     // 场景4：再 toggle 回模式2
     window.toggleFrameless2();
     const afterToggle2 = document.body.className;
+    const selToggle2 = selectedLabels();
 
-    return { initial, afterF1, afterEnter, afterBackTo1, afterToggle2 };
+    return { initial, afterF1, afterEnter, afterBackTo1, afterToggle2,
+             selF1, selF2, selBackTo1, selToggle2 };
   })()`);
 
   await w.destroy();
@@ -236,6 +251,10 @@ async function run() {
   log.push(['真实 enterFrameless2() 后', mutual.afterEnter]);
   log.push(['真实 toggleFrameless() 后', mutual.afterBackTo1]);
   log.push(['真实 toggleFrameless2() 后', mutual.afterToggle2]);
+  log.push(['菜单选中态：模式1', JSON.stringify(mutual.selF1)]);
+  log.push(['菜单选中态：模式2', JSON.stringify(mutual.selF2)]);
+  log.push(['菜单选中态：切回模式1', JSON.stringify(mutual.selBackTo1)]);
+  log.push(['菜单选中态：再切模式2', JSON.stringify(mutual.selToggle2)]);
 
   expect(mutual.afterEnter === 'frameless2',
     '互斥：真实 enterFrameless2() 后应只剩 frameless2，实际 "' + mutual.afterEnter + '"');
@@ -245,6 +264,14 @@ async function run() {
     '互斥：真实 toggleFrameless2() 应重新进入模式2，实际 "' + mutual.afterToggle2 + '"');
   expect(mutual.initial === '' || mutual.initial === 'frameless2',
     '真实外壳初始应为普通模式或模式2，实际 "' + mutual.initial + '"');
+  expect(JSON.stringify(mutual.selF1) === JSON.stringify(['退出无框模式']),
+    '进入模式1 后右键菜单应只有「退出无框模式」选中，实际 ' + JSON.stringify(mutual.selF1));
+  expect(JSON.stringify(mutual.selF2) === JSON.stringify(['退出无框模式2']),
+    '进入模式2 后右键菜单应只有「退出无框模式2」选中，实际 ' + JSON.stringify(mutual.selF2));
+  expect(JSON.stringify(mutual.selBackTo1) === JSON.stringify(['退出无框模式']),
+    '切回模式1 后右键菜单应只有「退出无框模式」选中，实际 ' + JSON.stringify(mutual.selBackTo1));
+  expect(JSON.stringify(mutual.selToggle2) === JSON.stringify(['退出无框模式2']),
+    '再切模式2 后右键菜单应只有「退出无框模式2」选中，实际 ' + JSON.stringify(mutual.selToggle2));
 
   // ---- 退出模式2 ----
   await wc.executeJavaScript("document.body.classList.remove('frameless2')");

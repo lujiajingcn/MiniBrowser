@@ -96,6 +96,15 @@ app.whenReady().then(async () => {
     `);
   }
 
+  // 菜单保持打开时读「当前选中态」：文案不变，靠 .selected / aria-checked / ::after 表达状态。
+  const menuSelected = () => wc.executeJavaScript(`
+    Array.from(document.querySelectorAll('#context-menu-list li.selected')).map(li => ({
+      label: li.textContent,
+      checked: li.getAttribute('aria-checked'),
+      mark: getComputedStyle(li, '::after').content,
+    }))
+  `);
+
   async function resetView() {
     await wc.executeJavaScript(`
       try {
@@ -137,6 +146,8 @@ app.whenReady().then(async () => {
   exp(iT >= 0, '菜单应有「进入透明模式」，实际 ' + JSON.stringify(items));
   exp(iF >= 0, '菜单应有「进入完全透明模式」，实际 ' + JSON.stringify(items));
   exp(iF === iT + 1, '「进入完全透明模式」应紧跟在「进入透明模式」下方，实际索引 ' + iT + ' -> ' + iF);
+  const sel0 = await menuSelected();
+  exp(sel0.length === 0, '普通视图下菜单不应有任何模式处于选中态，实际 ' + JSON.stringify(sel0));
 
   // 点击该项：应进入完全透明档位（transparent + full-transparent 同时生效）
   await wc.executeJavaScript(`
@@ -186,6 +197,11 @@ app.whenReady().then(async () => {
     JSON.stringify(items2));
   exp(items2.indexOf('退出完全透明模式') >= 0,
     '完全透明档位下应显示「退出完全透明模式」，实际 ' + JSON.stringify(items2));
+  const sel2 = await menuSelected();
+  log.push(['完全透明档位选中态', JSON.stringify(sel2)]);
+  exp(sel2.length === 1 && sel2[0].label === '退出完全透明模式' &&
+      sel2[0].checked === 'true' && sel2[0].mark.indexOf('✓') >= 0,
+    '完全透明档位下应且只应「退出完全透明模式」带 ✓ 选中态，实际 ' + JSON.stringify(sel2));
 
   // 点击「退出完全透明模式」：从普通视图直达完全透明时，点一次就该完整还原
   await clickMenu('退出完全透明模式');
@@ -241,6 +257,11 @@ app.whenReady().then(async () => {
   const itemsC = await menuItems();
   exp(itemsC.indexOf('退出透明模式') >= 0,
     'C：降档后菜单应显示「退出透明模式」，实际 ' + JSON.stringify(itemsC));
+  const selC = await menuSelected();
+  log.push(['C 降档后选中态', JSON.stringify(selC)]);
+  exp(selC.length === 1 && selC[0].label === '退出透明模式' &&
+      selC[0].checked === 'true' && selC[0].mark.indexOf('✓') >= 0,
+    'C：降档后应且只应「退出透明模式」带 ✓ 选中态，实际 ' + JSON.stringify(selC));
 
   // ---- 场景D：模拟重启恢复（keepAuto），退出仍应一步还原 ----
   await resetView();

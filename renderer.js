@@ -990,9 +990,16 @@ function toggleFullTransparent() {
 function showPageContextMenu(x, y) {
   contextMenuList.innerHTML = '';
 
-  function item(label, action) {
+  // selected 传 true/false 时，这一项是「状态开关」：菜单里用 ✓ + 加粗标出当前生效项。
+  // 不传则是普通动作项（刷新、后退等），不参与选中态。
+  function item(label, action, selected) {
     const li = document.createElement('li');
     li.textContent = label;
+    if (selected !== undefined) {
+      li.setAttribute('role', 'menuitemcheckbox');
+      li.setAttribute('aria-checked', selected ? 'true' : 'false');
+      if (selected) li.classList.add('selected');
+    }
     li.addEventListener('click', () => {
       try {
         action();
@@ -1015,22 +1022,23 @@ function showPageContextMenu(x, y) {
     // 与无框模式2互斥：进入模式1 前先退出模式2，避免两个模式叠加
     if (!on && isFrameless2()) exitFrameless2();
     toggleFrameless();
-  });
+  }, on);
   // 「进入无框模式2」紧跟在「进入无框模式」下方
   const on2 = isFrameless2();
-  item(on2 ? '退出无框模式2' : '进入无框模式2', toggleFrameless2);
+  item(on2 ? '退出无框模式2' : '进入无框模式2', toggleFrameless2, on2);
   // 透明模式 / 完全透明模式：同一根轴上的两档，文案按「当前生效的是哪一档」给。
   // 不能直接用 isTransparent() —— 完全透明会连带打开普通透明（外壳 body 底色
   // 依赖 .transparent），直接用它会让「进入透明模式」在点了「进入完全透明模式」
   // 之后自己翻成「退出透明模式」，而用户从没单独开过普通透明。
   const lvT = transparentLevel();
-  item(lvT === 1 ? '退出透明模式' : '进入透明模式', toggleTransparent);
+  item(lvT === 1 ? '退出透明模式' : '进入透明模式', toggleTransparent, lvT === 1);
   // 「进入完全透明模式」紧跟在「进入透明模式」下方
-  const lvFT = transparentLevel() === 2;
-  item(lvFT ? '退出完全透明模式' : '进入完全透明模式', toggleFullTransparent);
+  const lvFT = lvT === 2;
+  item(lvFT ? '退出完全透明模式' : '进入完全透明模式', toggleFullTransparent, lvFT);
   // 纯文本视图也放进右键菜单：无框模式下工具栏被隐藏，按钮点不到。
   const ptTab = activeTab();
-  item(ptTab && ptTab.plainText ? '退出纯文本视图' : '进入纯文本视图', togglePlainText);
+  const plainTextOn = !!(ptTab && ptTab.plainText);
+  item(plainTextOn ? '退出纯文本视图' : '进入纯文本视图', togglePlainText, plainTextOn);
   divider();
   item('刷新', () => {
     const t = activeTab();
