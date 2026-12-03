@@ -7,24 +7,35 @@
   --bg-app: #f5f7fa;
   --fg-app: #1f2933;
 
-  --toolbar-bg: #1f2933;
-  --toolbar-fg: #e4e7eb;
-  --toolbar-hover: rgba(255, 255, 255, 0.12);
-  --toolbar-active: rgba(255, 255, 255, 0.2);
+  /* 外壳（工具栏 / 地址栏 / 标签栏）在浅色主题下必须是浅色，
+     否则「外观主题=浅色」只换了内容区，菜单栏和标签页右侧空白仍是深色块。 */
+  --toolbar-bg: #f1f4f8;
+  --toolbar-fg: #1f2933;
+  --toolbar-hover: rgba(15, 23, 42, 0.08);
+  --toolbar-active: rgba(15, 23, 42, 0.16);
+  --toolbar-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
 
-  --urlbar-bg: #323f4b;
-  --urlbar-fg: #f5f7fa;
+  --urlbar-bg: #ffffff;
+  --urlbar-fg: #1f2933;
 
   --bookmarks-bg: #e4e7eb;
   --bookmark-bg: #fff;
   --bookmark-fg: #1f2933;
   --bookmark-hover: #f0f3f7;
 
-  --tabbar-bg: #2b3742;
-  --tab-bg: #3a4753;
-  --tab-fg: #cbd2d9;
-  --tab-active-bg: #f5f7fa;
+  /* 标签栏的三级层次（由浅到深）：未选中标签 → 标签栏底 → 选中标签（与网页区同色） */
+  --tabbar-bg: #e8edf3;
+  --tab-bg: #f4f7fa;
+  --tab-fg: #4a5568;
+  --tab-active-bg: #ffffff;
   --tab-active-fg: #1f2933;
+
+  /* 透明 / 完全透明模式下外壳底色被清掉，图标直接浮在桌面上，
+     此时前景色必须回到浅色（配合描边），否则深色图标在深色壁纸上会消失。
+     两个主题共用同一档浅色，不随主题变化。 */
+  --overlay-fg: #e4e7eb;
+  --overlay-hover: rgba(127, 127, 127, 0.25);
+  --overlay-active: rgba(127, 127, 127, 0.35);
 
   /* 浮层通用面板：历史 / 查找 / 下载 / 设置 / 右键菜单 */
   --surface-bg: #fff;
@@ -57,12 +68,12 @@
   --on-accent: #fff;
   --danger: #e02e2e;
 
-  /* 橡皮擦按钮激活态：红橙警示色，与danger同族但更亮，
-     在深色工具栏上要能一眼看出「当前处于擦除模式」。 */
-  --eraser-active-bg: rgba(255, 138, 76, 0.22);
-  --eraser-active-bg-hover: rgba(255, 138, 76, 0.32);
-  --eraser-active-fg: #ffb27a;
-  --eraser-active-border: rgba(255, 138, 76, 0.75);
+  /* 橡皮擦按钮激活态：红橙警示色，与danger同族。
+     浅色工具栏上底色要够实、前景要够深，否则浅橙字贴在浅底上认不出来。 */
+  --eraser-active-bg: rgba(255, 138, 76, 0.26);
+  --eraser-active-bg-hover: rgba(255, 138, 76, 0.38);
+  --eraser-active-fg: #b4531a;
+  --eraser-active-border: rgba(255, 138, 76, 0.85);
 
   /* 无框模式2 的四角直角标识色：半透明深灰，
      在白底网页上清晰但不刺眼，透出桌面时也能辨认。 */
@@ -78,6 +89,9 @@ html[data-theme='dark'] {
 
   --toolbar-bg: #12151a;
   --toolbar-fg: #e4e7eb;
+  --toolbar-hover: rgba(255, 255, 255, 0.12);
+  --toolbar-active: rgba(255, 255, 255, 0.2);
+  --toolbar-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
 
   --urlbar-bg: #242a31;
   --urlbar-fg: #e4e7eb;
@@ -160,7 +174,7 @@ body {
   padding: 6px 10px;
   background: var(--toolbar-bg);
   color: var(--toolbar-fg);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  box-shadow: var(--toolbar-shadow);
   z-index: 3;
   /* 无边框窗口：工具栏兼作拖拽区（交互元素需 no-drag，见下方） */
   -webkit-app-region: drag;
@@ -217,9 +231,8 @@ body {
 }
 
 /* 透明 / 完全透明模式下工具栏底色调没了，图标直接浮在桌面上。
-   两套主题的 --toolbar-fg 都是浅色（工具栏本身就是深色条），
-   所以这里固定用较重的暗色描边 + 很淡的亮色外圈：
-   浅色桌面上靠暗边看清图标，深色桌面上靠亮边兜底。
+   此时 --toolbar-fg 已被覆盖成 --overlay-fg（浅色），所以固定用较重的暗色描边
+   + 很淡的亮色外圈：浅色桌面上靠暗边看清图标，深色桌面上靠亮边兜底。
    drop-shadow 只作用于图标笔画，不会给按钮重新画出底色。 */
 body.transparent .toolbar .icon,
 body.full-transparent .toolbar .icon {
@@ -357,9 +370,19 @@ body.full-transparent .toolbar .icon {
   align-items: center;
   gap: 6px;
   background: var(--urlbar-bg);
+  /* 胶囊内的文字与图标统一用 --urlbar-fg，不跟工具栏前景色走。
+     工具栏在透明模式下会换成浮在桌面上的浅色前景色，
+     而地址栏自带不透明底色（完全透明模式才清掉），沿用浅色会看不清。 */
+  color: var(--urlbar-fg);
   border-radius: 18px;
   padding: 0 12px;
   height: 34px;
+}
+
+/* 地址栏里的按钮（收藏星标等）也要跟胶囊底色配套，
+   否则透明模式下会变成浅色图标压在浅色胶囊上。 */
+.url-bar button {
+  color: var(--urlbar-fg);
 }
 
 .url-bar .lock {
@@ -1922,6 +1945,16 @@ body.transparent .tab-bar,
 body.transparent .webview-container {
   background: transparent;
 }
+/* 透明模式下外壳底色没了，图标直接浮在桌面上：前景色必须回到浅色。
+   浅色主题下 --toolbar-fg 已是深色，若直接沿用，深色壁纸上会完全看不见。
+   完全透明模式必然同时带 transparent 类（见 renderer.js 的 applyTransparentLevel），
+   但这里把两个选择器并列写上，避免单独出现 full-transparent 时前景色漏改。 */
+body.transparent,
+body.full-transparent {
+  --toolbar-fg: var(--overlay-fg);
+  --toolbar-hover: var(--overlay-hover);
+  --toolbar-active: var(--overlay-active);
+}
 /* 透明外壳下给工具栏/标签栏描一条细边，悬浮在桌面时仍保留边界感，不至于“消失” */
 body.transparent .toolbar,
 body.transparent .tab-bar {
@@ -1964,7 +1997,7 @@ body.full-transparent .tab-bar .tab.active {
    与下面的 #go 一致改用工具栏前景色，亮暗桌面上都能读。 */
 body.full-transparent .tab-bar .tab,
 body.full-transparent .tab-bar .tab.active {
-  color: var(--toolbar-fg) !important;
+  color: var(--overlay-fg) !important;
 }
 
 /* 面板失去底色后需要更强的边界线，否则浮在桌面上完全看不出轮廓 */
@@ -1982,7 +2015,7 @@ body.full-transparent .bm-row-main:hover {
   background: rgba(127, 127, 127, 0.18);
 }
 
-/* 地址栏自身的底色：.url-bar 用 --urlbar-bg 画深色胶囊，#go 用 --accent 画蓝色圆按钮。
+/* 地址栏自身的底色：.url-bar 用 --urlbar-bg 画胶囊，#go 用 --accent 画蓝色圆按钮。
    两者是 .toolbar 的子元素，清掉父级背景（上面的 .toolbar 规则）并不会影响它们，
    所以必须单独清，否则完全透明时地址栏仍是一块显眼的色块。 */
 body.full-transparent .url-bar,
@@ -1990,13 +2023,21 @@ body.full-transparent .url-bar #go {
   background: transparent !important;
   background-image: none !important;
 }
+/* 胶囊底色被清掉后，地址栏里的文字/图标必须用浅色，
+   否则浅色主题下的深色文字在深色壁纸上会完全看不见。
+   #url 自己声明了 color（不靠继承），必须单独点名，否则覆盖不到。 */
+body.full-transparent .url-bar,
+body.full-transparent .url-bar #url,
+body.full-transparent .url-bar button {
+  color: var(--overlay-fg) !important;
+}
 /* #go 的文字原本用 --on-accent（亮色），透明底色下会消失在浅色桌面上，
    改用与其他工具栏图标一致的前景色；hover 反馈保留，方便定位按钮。 */
 body.full-transparent .url-bar #go {
-  color: var(--toolbar-fg) !important;
+  color: var(--overlay-fg) !important;
 }
 body.full-transparent .url-bar #go:hover {
-  background: var(--toolbar-hover) !important;
+  background: var(--overlay-hover) !important;
 }
 
 /* 外壳侧的图片处理：favicon 属于「当前页面的图形信息」，与「只保留文字」一致，隐藏之。
