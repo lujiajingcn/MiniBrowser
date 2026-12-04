@@ -1847,7 +1847,8 @@ body.sidebar-resizing .sidebar-resizer-grip {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   padding: 9px 14px;
   cursor: pointer;
   color: var(--fg-app);
@@ -1862,13 +1863,49 @@ body.sidebar-resizing .sidebar-resizer-grip {
   font-weight: 500;
 }
 
+/* 清晰度 / 时长 / 大小 / 说明：独占第二行，字号小于主标签 */
+.vp-meta {
+  order: 3;
+  flex: 1 0 100%;
+  font-size: 12px;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .vp-host {
+  order: 2;
+  margin-left: auto;
   font-size: 12px;
   color: var(--fg-secondary);
   max-width: 60%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 工具栏「下载视频」的嗅探数量角标 */
+#video-dl {
+  position: relative;
+}
+
+.video-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+  box-sizing: border-box;
 }
 
 .vp-foot {

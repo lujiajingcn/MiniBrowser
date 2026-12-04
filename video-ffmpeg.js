@@ -45,8 +45,10 @@ function originOf(u) {
  *
  * @param {string} url       视频源地址（直链 mp4 或 HLS 的 .m3u8）
  * @param {string} outPath   输出 .mp4 路径
- * @param {object} descriptor 可选：{ referer, pageUrl, ua } 用于构造请求头
- *   referer / pageUrl 会被归一化为 origin（scheme://host[:port]）后作为 Referer + Origin 发送
+ * @param {object} descriptor 可选：{ referer, pageUrl, ua, cookie, extraHeaders } 用于构造请求头
+ *   referer / pageUrl 会被归一化为 origin（scheme://host[:port]）后作为 Referer + Origin 发送；
+ *   cookie 是主进程从 session 里取到的该域 Cookie（登录态站点没有它就是 403）；
+ *   extraHeaders 是嗅探到的原请求头（数组 [{name,value}] 或对象），用于复现特殊校验头。
  * @param {string} proxy     可选：已解析的代理 host:port
  * @param {object} options   可选：
  *   reencode=false（默认）：-c copy 直接转封装，无损、秒级完成；
@@ -66,6 +68,29 @@ function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
   if (origin) {
     headers.push('Referer: ' + origin + '/');
     headers.push('Origin: ' + origin);
+  }
+
+  // Cookie：登录态 / 会员视频站的关键。浏览器发请求时必然带上，而 ffmpeg 是独立进程，
+  // 不给就是「浏览器里能播、ffmpeg 403」。由 video-download.js 从 session.cookies 取好后传入。
+  if (descriptor && descriptor.cookie) {
+    headers.push('Cookie: ' + String(descriptor.cookie).replace(/[\r\n]+/g, ' '));
+  }
+
+  // 嗅探到的原请求头：只放行「安全且可能影响鉴权」的几个。
+  // 刻意不透传 Accept-Encoding（ffmpeg 自己处理压缩，乱传会拿到 gzip 字节流导致解不开），
+  // 也不透传 Range / If-* （会让 ffmpeg 只拿到半截或 304 空响应）。
+  if (descriptor && descriptor.extraHeaders) {
+    const allow = /^(authorization|x-[a-z0-9-]+|sec-[a-z0-9-]+|accept-language|accept)$/i;
+    const src = descriptor.extraHeaders;
+    const push = (name, value) => {
+      const n = String(name || '');
+      if (!allow.test(n)) return;
+      const v = String(value == null ? '' : value).replace(/[\r\n]+/g, ' ');
+      if (!v) return;
+      headers.push(n + ': ' + v);
+    };
+    if (Array.isArray(src)) src.forEach((h) => h && push(h.name, h.value));
+    else if (typeof src === 'object') Object.keys(src).forEach((k) => push(k, src[k]));
   }
 
   // 【关键】输入相关的选项（-user_agent / -headers / -http_proxy / -ss）必须出现在 -i <url> **之前**。
@@ -96,8 +121,11 @@ function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
   } else {
     args.push('-c', 'copy');
     // aac_adtstoasc 只在 HLS/TS 里的 ADTS-AAC 需要；对直链 mp4/webm 施加会因音频不是
-    // AAC 而报错（这正是 webm 转 MP4 失败的常见原因之一），故仅对 .m3u8 添加。
-    if (/m3u8/i.test(url || '')) args.push('-bsf:a', 'aac_adtstoasc');
+    // AAC 而报错（这正是 webm 转 MP4 失败的常见原因之一），故仅对 HLS 添加。
+    // 判定同时看 URL 与 descriptor.kind：选了 master playlist 的变体后，地址可能带 token
+    // 而不带 .m3u8 字样，只看 URL 会漏掉这条 bsf。
+    const isHls = /m3u8/i.test(url || '') || (descriptor && descriptor.kind === 'hls');
+    if (isHls) args.push('-bsf:a', 'aac_adtstoasc');
     // Opus / VP9 等封装进 MP4 属「实验性」，需要放开 strict 校验
     args.push('-strict', '-2');
   }

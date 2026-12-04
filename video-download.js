@@ -119,6 +119,26 @@ function partPathOf(savePath, index) {
   return base + '.part-' + index + ext;
 }
 
+/**
+ * 取某个地址在该 session 下的 Cookie，拼成 `name=value; name=value` 形式。
+ *
+ * 【为什么必须给 ffmpeg 带 Cookie】ffmpeg 是独立进程，不共享浏览器的 Cookie jar。
+ * 登录态 / 会员视频站会校验 Cookie，缺了就是「浏览器里能播、ffmpeg 403」。
+ * 用 session.cookies.get({url}) 而不是让渲染层传，避免把 Cookie 暴露给网页侧。
+ */
+async function cookieHeaderFor(url) {
+  try {
+    const list = await session.defaultSession.cookies.get({ url });
+    if (!list || !list.length) return '';
+    return list
+      .filter((c) => c && c.name)
+      .map((c) => c.name + '=' + c.value)
+      .join('; ');
+  } catch (_) {
+    return '';
+  }
+}
+
 async function startVideoDownload(event, descriptor) {
   const win = BrowserWindow.fromWebContents(event.sender);
   const url = descriptor && descriptor.url;
@@ -130,7 +150,10 @@ async function startVideoDownload(event, descriptor) {
   } catch (_) {
     /* ignore */
   }
-  const outName = safeBaseName(descriptor.title, 'video') + '.mp4';
+  // 选了具体清晰度时把档位写进文件名，避免同一视频下多份文件分不清
+  const quality = descriptor && descriptor.quality ? String(descriptor.quality) : '';
+  const baseTitle = (descriptor && descriptor.title) || '';
+  const outName = safeBaseName(baseTitle + (quality ? ' [' + quality + ']' : ''), 'video') + '.mp4';
   const savePath = uniquePath(dir, outName);
 
   const id = 'vid-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
@@ -181,11 +204,16 @@ async function startVideoDownload(event, descriptor) {
   } catch (_) {
     /* 解析失败则不使用代理 */
   }
+  // 取该域 Cookie（登录态站点必需）。与 resolveProxy 一样是异步的，
+  // 期间用户可能已取消，因此下面统一再检查一次记录是否还在。
+  const cookie = await cookieHeaderFor(url);
   // await resolveProxy 期间用户可能已经取消（此时 rec.child 还是 null，
   // cancelDownload 杀不到进程）。取消后绝不能再启动 ffmpeg，否则下载死灰复燃。
   const rec = active.get(id);
   if (!rec) return { ok: true, id, canceled: true };
   rec.proxy = proxy;
+  // 把 Cookie 并入 descriptor（runFfmpeg 用 rec.descriptor 构造请求头）
+  rec.descriptor = Object.assign({}, descriptor, { cookie: descriptor.cookie || cookie });
 
   runFfmpeg(id);
   return { ok: true, id };
@@ -226,10 +254,26 @@ function unlinkQuiet(p) {
   }
 }
 
-/** 删除任务的全部分段（取消 / 彻底失败时用；重试时**不**删）。 */
-function clearParts(rec) {
+/**
+ * 删除任务的全部分段（取消 / 彻底失败时用；重试时**不**删）。
+ *
+ * @param {object} rec
+ * @param {string} [keep] 需要保留、不删除的路径。
+ *   【为什么必须有这个参数】一次跑到底的下载只有一个分段，而这个分段是**直接写在成品
+ *   路径 savePath 上的**（见 runFfmpeg：没有分段时 outPath = rec.savePath，省一次拷贝）。
+ *   完成时若无脑清掉所有分段，就会把刚下好的成品一起删掉 —— 用户看到「下载完成」，
+ *   但下载目录里什么都没有。实测复现：diag-video-sniff 里任务报 completed，目录为空。
+ *   因此 completeDownload 必须传 keep=rec.savePath。
+ */
+function clearParts(rec, keep) {
   if (!rec || !rec.parts) return;
-  rec.parts.forEach((p) => unlinkQuiet(typeof p === 'string' ? p : p.path));
+  rec.parts.forEach((p) => {
+    if (!p) return; // 分段表里出现 null / undefined 不该让收尾流程抛错
+    const file = typeof p === 'string' ? p : p.path;
+    if (!file) return;
+    if (keep && file === keep) return;
+    unlinkQuiet(file);
+  });
   rec.parts = [];
 }
 
@@ -498,7 +542,8 @@ function concatParts(id) {
 function completeDownload(id) {
   const rec = active.get(id);
   if (!rec) return;
-  clearParts(rec);
+  // 单段直写的成品路径必须保留（详见 clearParts 的说明）
+  clearParts(rec, rec.savePath);
   rec.state = 'completed';
   send(rec.win, { type: 'done', id, state: 'completed', kind: 'video', savePath: rec.savePath });
 }
@@ -633,4 +678,10 @@ function cancelDownload(id) {
   send(rec.win, { type: 'done', id, state: 'cancelled', kind: 'video' });
 }
 
-module.exports = { setupVideoDownloads, startVideoDownload };
+module.exports = {
+  setupVideoDownloads,
+  startVideoDownload,
+  // 仅供单测：分段清理的「保留成品」语义是踩过坑的（见 clearParts 说明），
+  // 必须有回归守卫，但它是模块内部函数，导出成 _internals 供测试直接驱动。
+  _internals: { clearParts }
+};

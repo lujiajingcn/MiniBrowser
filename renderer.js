@@ -263,6 +263,8 @@ function setActiveTab(id) {
   // 避免连带滚动页面），否则用户看不到当前标签是哪一个。
   const activeEl = document.getElementById('tab-' + id);
   if (activeEl) activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  // 切换标签后角标要跟着换成新标签的嗅探数量
+  if (typeof scheduleVideoBadgeRefresh === 'function') scheduleVideoBadgeRefresh();
   const t = activeTab();
   if (!t) return;
   urlInput.value = t.url;
@@ -1365,12 +1367,16 @@ function wireWebview(tab) {
     }
     if (e.channel === 'mb-videos-updated') {
       lastPageVideos = (e.args && e.args[0]) || [];
-      if (pendingVideoDownload) {
-        pendingVideoDownload = false;
-        // 页面有多个视频时，弹出选择面板让用户挑下载哪一个；单个则直接下载
-        if (lastPageVideos.length > 1) showVideoPicker(lastPageVideos);
-        else downloadFromCachedVideos();
-      }
+      // 唤醒正在等这次上报的调用方（工具栏「下载视频」按钮）
+      const waiters = videoReportWaiters;
+      videoReportWaiters = [];
+      waiters.forEach((f) => {
+        try {
+          f();
+        } catch (_) {
+          /* ignore */
+        }
+      });
       return;
     }
     if (e.channel === 'mb-video-context-menu') {
@@ -1400,6 +1406,9 @@ function wireWebview(tab) {
   });
 
   wv.addEventListener('dom-ready', () => {
+    // 导航后主进程会清空该 webContents 的嗅探候选并推一次汇总；这里再补一次
+    // 本地刷新，避免「清空推送」早于 webview 就绪导致角标残留旧数量。
+    if (typeof scheduleVideoBadgeRefresh === 'function') scheduleVideoBadgeRefresh();
     if (isTransparent()) applyPageTransparent(wv, true);
     // 去粗体：preload 此刻才刚就绪，之前发的 mb-debold-frames 消息它听不到
     // （webview.send 在 preload 加载完成前发出会丢失），这里补发一次。
@@ -2700,9 +2709,12 @@ findBtn.addEventListener('click', () => {
 });
 
 // ---------- 页面视频下载 ----------
-// 视频源由 webview-preload 探测并通过 mb-videos-updated / mb-video-context-menu 上报。
+// 视频源有两个来源，下载前会合并去重：
+//   ① DOM：webview-preload 扫 <video> 元素，通过 mb-videos-updated 上报
+//   ② 网络嗅探：主进程 webRequest 抓到的媒体请求（含 m3u8/MPD 解析出的清晰度变体）
+// ① 抓不到跨域 iframe、DASH、无扩展名媒体与分离音轨，② 正好补齐这些死角。
 let lastPageVideos = []; // 最近一次上报的页面视频列表
-let pendingVideoDownload = false; // 工具栏按钮触发后，待上报回来即下载
+let videoReportWaiters = []; // 等待「guest 上报视频列表」的回调
 
 // 从一组源里挑「最适合下载」的那个：HLS 优先（能转封装为 MP4），其次 mp4，最后兜底
 function pickVideoSource(sources) {
@@ -2726,7 +2738,7 @@ function toast(msg) {
   }, 2600);
 }
 
-// 发起一次视频下载请求（descriptor 至少含 url / kind）
+// 发起一次视频下载请求（source 至少含 url / kind；可选 referer / ua / quality / headers）
 function invokeDownloadVideo(source, title) {
   if (!source || !source.url) return;
   if (!window.electronAPI || !window.electronAPI.downloadVideo) return;
@@ -2735,11 +2747,14 @@ function invokeDownloadVideo(source, title) {
   window.electronAPI
     .downloadVideo({
       url: source.url,
-      kind: source.kind === 'hls' ? 'hls' : 'direct',
+      kind: source.kind === 'hls' ? 'hls' : source.kind === 'dash' ? 'dash' : 'direct',
       title: title || 'video',
-      referer: pageUrl,
+      // 优先用嗅探到的原请求头：那是浏览器真实发出的，最能通过防盗链校验
+      referer: source.referer || pageUrl,
       pageUrl: pageUrl,
-      ua: WEBVIEW_UA
+      ua: source.ua || WEBVIEW_UA,
+      quality: source.quality || '',
+      extraHeaders: source.extraHeaders || null
     })
     .catch(() => {});
 
@@ -2749,30 +2764,160 @@ function invokeDownloadVideo(source, title) {
   downloadsPanel.classList.remove('hidden'); // 展示下载进度
 }
 
-// 工具栏「下载页面视频」：先让 guest 上报当前页面视频源，再挑最佳源下载
-function requestAndDownloadVideo() {
+// 让 guest 重新上报一次页面视频列表；超时（默认 400ms）则用最近一次缓存。
+// 做成 Promise 是为了和「主进程嗅探列表」的异步查询串起来。
+function requestDomVideos(timeoutMs) {
   const wv = activeWebview();
-  if (!wv) return;
-  pendingVideoDownload = true;
-  try {
-    wv.send('mb-request-videos');
-  } catch (_) {
-    /* ignore */
-  }
-  // 兜底：若 400ms 内没有任何上报，用已缓存的列表尝试
-  setTimeout(() => {
-    if (!pendingVideoDownload) return;
-    pendingVideoDownload = false;
-    if (lastPageVideos.length > 1) showVideoPicker(lastPageVideos);
-    else downloadFromCachedVideos();
-  }, 400);
+  const wait = timeoutMs || 400;
+  return new Promise((resolve) => {
+    if (!wv) {
+      resolve(lastPageVideos);
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      videoReportWaiters = videoReportWaiters.filter((f) => f !== finish);
+      resolve(lastPageVideos);
+    };
+    videoReportWaiters.push(finish);
+    setTimeout(finish, wait);
+    try {
+      wv.send('mb-request-videos');
+    } catch (_) {
+      finish();
+    }
+  });
 }
 
-function downloadFromCachedVideos() {
-  const sources = lastPageVideos.reduce((acc, v) => acc.concat(v.sources || []), []);
-  const chosen = pickVideoSource(sources);
-  if (chosen) invokeDownloadVideo(chosen, lastPageVideos[0] && lastPageVideos[0].title);
-  else toast('当前页面未检测到可下载的视频');
+// 把「DOM 源」与「嗅探候选」统一成一份可下载条目列表（按 URL 去重）。
+// 条目字段：{ url, kind, label, quality, note, sizeText, durationText, referer, ua, extraHeaders }
+function buildVideoEntries(domVideos, sniffed, pageTitle) {
+  const entries = [];
+  const seen = new Set();
+  const push = (e) => {
+    if (!e || !e.url || seen.has(e.url)) return;
+    seen.add(e.url);
+    entries.push(e);
+  };
+
+  // ---- ① DOM 来源 ----
+  (domVideos || []).forEach((v) => {
+    (v.sources || []).forEach((s) => {
+      push({
+        url: s.url,
+        kind: s.kind,
+        label: kindLabel(s.kind),
+        quality: '',
+        note: '页面视频元素',
+        referer: v.pageUrl || '',
+        ua: '',
+        title: v.title || pageTitle
+      });
+    });
+  });
+
+  // ---- ② 网络嗅探来源 ----
+  (sniffed || []).forEach((c) => {
+    const base = {
+      referer: c.referer || '',
+      ua: c.ua || '',
+      sizeText: c.sizeText || '',
+      durationText: c.durationText || '',
+      title: pageTitle
+    };
+    if (c.kind === 'hls' && Array.isArray(c.variants) && c.variants.length) {
+      // master playlist：把每个清晰度展开成独立条目，用户才能真正选档位
+      c.variants.forEach((v) => {
+        push(
+          Object.assign({}, base, {
+            url: v.url,
+            kind: 'hls',
+            label: kindLabel('hls') + (v.label ? ' · ' + v.label : ''),
+            quality: v.label || '',
+            note: 'HLS 变体' + (c.manifest && c.manifest.encrypted ? ' · 加密(AES)' : '')
+          })
+        );
+      });
+      // master 本身也留一条：交给 ffmpeg 由它自己挑（通常是最高档）
+      push(
+        Object.assign({}, base, {
+          url: c.url,
+          kind: 'hls',
+          label: kindLabel('hls') + ' · 自动选流',
+          quality: '',
+          note: '由 ffmpeg 自动选择清晰度'
+        })
+      );
+      return;
+    }
+    if (c.kind === 'dash') {
+      const reps = Array.isArray(c.representations) ? c.representations : [];
+      const best = reps.find((r) => r.kind === 'video') || null;
+      const hasAudio = reps.some((r) => r.kind === 'audio');
+      push(
+        Object.assign({}, base, {
+          url: c.url,
+          kind: 'dash',
+          label: kindLabel('dash') + (best && best.label ? ' · 最高 ' + best.label : ''),
+          quality: best && best.label ? best.label : '',
+          note:
+            (hasAudio ? '音视频分轨，由 ffmpeg 自动合并' : 'DASH 自适应流') +
+            (c.manifest && c.manifest.encrypted ? ' · 加密' : '')
+        })
+      );
+      return;
+    }
+    push(
+      Object.assign({}, base, {
+        url: c.url,
+        kind: c.kind,
+        label: kindLabel(c.kind),
+        quality: '',
+        note: c.manifestError ? '清单解析失败：' + c.manifestError : ''
+      })
+    );
+  });
+
+  return entries;
+}
+
+function kindLabel(kind) {
+  if (kind === 'hls') return 'HLS 流';
+  if (kind === 'dash') return 'DASH 流';
+  if (kind === 'mp4') return 'MP4';
+  if (kind === 'webm') return 'WebM';
+  if (kind === 'flv') return 'FLV';
+  if (kind === 'mkv') return 'MKV';
+  if (kind === 'audio') return '音频';
+  return '视频';
+}
+
+// 工具栏「下载页面视频」：合并 DOM 与嗅探两路候选；单条直接下，多条弹面板让用户选清晰度
+async function requestAndDownloadVideo() {
+  const domVideos = await requestDomVideos(400);
+  let sniffed = [];
+  try {
+    if (window.electronAPI && window.electronAPI.listSniffedVideos) {
+      const r = await window.electronAPI.listSniffedVideos(activeGuestId());
+      sniffed = (r && r.candidates) || [];
+    }
+  } catch (_) {
+    /* 嗅探不可用时退化为仅 DOM 来源 */
+  }
+  const tab = activeTab();
+  const pageTitle = (domVideos[0] && domVideos[0].title) || (tab && tab.title) || 'video';
+  const entries = buildVideoEntries(domVideos, sniffed, pageTitle);
+  if (!entries.length) {
+    toast('当前页面未检测到可下载的视频（可先播放几秒再试）');
+    return;
+  }
+  if (entries.length === 1) {
+    invokeDownloadVideo(entries[0], pageTitle);
+    return;
+  }
+  showVideoPicker(entries, pageTitle);
 }
 
 // 多视频时弹出选择面板，让用户挑选「下载哪一个视频 / 哪一个源」
@@ -2839,36 +2984,43 @@ function closeVideoPicker() {
   if (videoPickerEl) videoPickerEl.classList.add('hidden');
 }
 
-function showVideoPicker(list) {
+function showVideoPicker(entries, pageTitle) {
   ensureVideoPickerDom();
   videoPickerList.innerHTML = '';
   const sub = document.getElementById('vp-sub');
-  if (sub) sub.textContent = '检测到 ' + list.length + ' 个视频，点击其中一个源开始下载';
+  if (sub) sub.textContent = '检测到 ' + entries.length + ' 个可下载源，点击选择清晰度';
 
-  list.forEach((v, i) => {
-    const sources = v.sources || [];
-    if (!sources.length) return;
-    const group = document.createElement('li');
-    group.className = 'vp-group';
-    group.textContent = '视频 ' + (i + 1);
-    videoPickerList.appendChild(group);
-    sources.forEach((s) => {
-      const li = document.createElement('li');
-      li.className = 'vp-item';
-      const label = document.createElement('span');
-      label.className = 'vp-kind';
-      label.textContent = s.kind === 'hls' ? 'HLS 流' : s.kind === 'mp4' ? 'MP4' : '视频';
-      const host = document.createElement('span');
-      host.className = 'vp-host';
-      host.textContent = hostOf(s.url);
-      li.appendChild(label);
-      li.appendChild(host);
-      li.addEventListener('click', () => {
-        invokeDownloadVideo(s, v.title);
-        closeVideoPicker();
-      });
-      videoPickerList.appendChild(li);
+  entries.forEach((e) => {
+    const li = document.createElement('li');
+    li.className = 'vp-item';
+
+    const label = document.createElement('span');
+    label.className = 'vp-kind';
+    label.textContent = e.label || kindLabel(e.kind);
+    li.appendChild(label);
+
+    // 附加信息（时长 / 大小 / 说明）单独一行，便于分辨同分辨率的不同源
+    const metaParts = [];
+    if (e.durationText) metaParts.push(e.durationText);
+    if (e.sizeText) metaParts.push(e.sizeText);
+    if (e.note) metaParts.push(e.note);
+    if (metaParts.length) {
+      const meta = document.createElement('span');
+      meta.className = 'vp-meta';
+      meta.textContent = metaParts.join(' · ');
+      li.appendChild(meta);
+    }
+
+    const host = document.createElement('span');
+    host.className = 'vp-host';
+    host.textContent = hostOf(e.url);
+    li.appendChild(host);
+
+    li.addEventListener('click', () => {
+      invokeDownloadVideo(e, e.title || pageTitle);
+      closeVideoPicker();
     });
+    videoPickerList.appendChild(li);
   });
 
   videoPickerEl.classList.remove('hidden');
@@ -2906,6 +3058,14 @@ function showVideoContextMenu(payload, wv) {
       });
       contextMenuList.appendChild(li);
     });
+    // DOM 上只看得到一个源时，清晰度信息在网络层：给一条入口去打开「合并嗅探结果」的完整面板
+    const more = document.createElement('li');
+    more.textContent = '查看全部清晰度 / 其它源…';
+    more.addEventListener('click', () => {
+      hideContextMenu();
+      requestAndDownloadVideo();
+    });
+    contextMenuList.appendChild(more);
   }
   const rect = wv ? wv.getBoundingClientRect() : { left: 0, top: 0 };
   const x = rect.left + (payload.x || 0);
@@ -4768,3 +4928,48 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
     anchors.forEach((el) => ro.observe(el));
   }
 })();
+
+// ---------- 视频嗅探角标 ----------
+// 主进程嗅探到媒体请求时推一次汇总，这里给工具栏「下载视频」按钮加数字角标：
+// 用户不用点开面板就知道当前页有没有可下的源（对齐 Video DownloadHelper 的图标角标）。
+// 注意：这两个变量以及下面的函数会被 setActiveTab / dom-ready 在脚本初始化阶段
+// （早于本段代码执行）就调用，所以必须用 var（hoisting 后为 undefined）而不是 let，
+// 否则会踩 TDZ 抛 ReferenceError。
+var lastSniffSummary = [];
+var badgeRetryTimers = [];
+
+function updateVideoBadge() {
+  if (!videoDlBtn) return;
+  const id = activeGuestId();
+  const summary = lastSniffSummary || [];
+  const item = summary.find((s) => s && s.webContentsId === id);
+  const count = item ? item.count : 0;
+  let badge = videoDlBtn.querySelector('.video-badge');
+  if (!count) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'video-badge';
+    videoDlBtn.appendChild(badge);
+  }
+  badge.textContent = count > 99 ? '99+' : String(count);
+  // 按钮宽度固定 34px，角标放在右上角外沿，避免遮住图标
+  badge.title = '检测到 ' + count + ' 个媒体请求';
+}
+
+// 推送只在候选集合变化时来一次，而那一刻 webview 可能刚导航、getWebContentsId()
+// 还拿不到（返回 0），角标就会一直空着 —— 所以补几次延迟重试，覆盖「推送早于
+// webview 就绪」和「刚切标签」两种时序。
+function scheduleVideoBadgeRefresh() {
+  (badgeRetryTimers || []).forEach((t) => clearTimeout(t));
+  badgeRetryTimers = [0, 400, 1200, 2600].map((ms) => setTimeout(updateVideoBadge, ms));
+}
+
+if (window.electronAPI && window.electronAPI.onVideoSniffUpdated) {
+  window.electronAPI.onVideoSniffUpdated((payload) => {
+    lastSniffSummary = (payload && payload.summary) || [];
+    scheduleVideoBadgeRefresh();
+  });
+}

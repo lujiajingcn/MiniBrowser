@@ -109,6 +109,7 @@ const net = require('node:net');
 const { setupDownloads } = require('./downloads');
 const { setupSettingsIpc } = require('./settings-store');
 const { setupVideoDownloads } = require('./video-download');
+const { setupVideoSniff } = require('./video-sniff');
 const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupTextClips } = require('./text-clips');
@@ -543,6 +544,8 @@ app.whenReady().then(() => {
   setupDownloads();
   setupSettingsIpc();
   setupVideoDownloads();
+  // 网络层媒体嗅探：补齐 DOM 扫描抓不到的源（跨域 iframe / DASH / 无扩展名 / 分离音轨）
+  setupVideoSniff();
   // 视频下载兜底：无 DRM 捕获原始分片 / 有 DRM 区域录屏
   require('./video-fallback').setupVideoFallback();
   setupSavePage();

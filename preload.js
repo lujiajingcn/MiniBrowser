@@ -61,6 +61,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   downloadVideo: (descriptor) => ipcRenderer.invoke('mb-download-video', descriptor),
   // 视频下载的操作：cancel / open / folder
   videoDownloadAction: (id, action) => ipcRenderer.send('mb-video-action', { id, action }),
+  // 网络层嗅探到的媒体候选（主进程按 webContents 归集，含 m3u8/MPD 解析出的清晰度变体）
+  listSniffedVideos: (webContentsId) => ipcRenderer.invoke('mb-video-sniff-list', webContentsId),
+  clearSniffedVideos: (webContentsId) => ipcRenderer.invoke('mb-video-sniff-clear', webContentsId),
+  onVideoSniffUpdated: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-video-sniff-updated', listener);
+    return () => ipcRenderer.removeListener('mb-video-sniff-updated', listener);
+  },
   // 视频下载兜底：无 DRM 时捕获播放器原始分片；有 DRM 时区域录屏
   fallbackCaptureStart: (payload) => ipcRenderer.invoke('mb-fallback-capture-start', payload),
   fallbackCaptureStatus: () => ipcRenderer.invoke('mb-fallback-capture-status'),
