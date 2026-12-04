@@ -1434,7 +1434,6 @@ function wireWebview(tab) {
 // ---------- 侧边栏（左侧，可收起/展开） ----------
 // 展开后暂时是空白页；状态记住在 localStorage，下次启动保持上次的展开/收起。
 const sidebarToggleBtn = document.getElementById('sidebar-toggle');
-const sidebarCollapseBtn = document.getElementById('sidebar-collapse');
 const sidebarResizer = document.getElementById('sidebar-resizer');
 const SIDEBAR_KEY = 'mb_sidebar_collapsed';
 const SIDEBAR_WIDTH_KEY = 'mb_sidebar_width';
@@ -1491,18 +1490,12 @@ function setSidebarWidth(width, persist = true) {
       setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
     });
   }
-  if (sidebarCollapseBtn) {
-    sidebarCollapseBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      setSidebarCollapsed(true);
-    });
-  }
 })();
 
 // 拖拽手柄调宽。
-// 用 mouse 事件而非 pointer：Electron 的 webContents.sendInputEvent 只发鼠标事件，
-// 且真实鼠标在 Chromium 下 mouse 事件始终可靠；move/up 挂在 window 上，
-// 保证指针移出手柄甚至移进 webview 仍持续收到事件。
+// 用 mouse 事件而非 pointer：Electron 的 webContents.sendInputEvent 只发鼠标事件。
+// move/up 挂在 window 上；拖拽期间显示 #sidebar-drag-shield 透明遮罩覆盖 webview，
+// 否则指针进入网页区域后宿主页面收不到 mousemove，向右拖会卡住。
 (function initSidebarResizer() {
   if (!sidebarResizer) return;
   let dragging = false;

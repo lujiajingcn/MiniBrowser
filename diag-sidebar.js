@@ -60,7 +60,11 @@ async function main() {
       stored: localStorage.getItem('mb_sidebar_collapsed'),
       storedWidth: localStorage.getItem('mb_sidebar_width'),
       resizerLeft: Math.round(document.getElementById('sidebar-resizer').getBoundingClientRect().left),
-      headVisible: document.getElementById('sidebar-collapse').getBoundingClientRect().width > 0,
+      shieldOn: getComputedStyle(document.getElementById('sidebar-drag-shield')).display !== 'none',
+      shieldCovers: (() => {
+        const r = document.getElementById('sidebar-drag-shield').getBoundingClientRect();
+        return Math.round(r.width) >= innerWidth - 2 && Math.round(r.height) >= innerHeight - 2;
+      })(),
       bodyBlank: document.getElementById('sidebar-body').children.length === 0
     };
   })()`).then((r) => { out.cases.push(r); return r; });
@@ -99,11 +103,12 @@ async function main() {
   if (s2.sidebarW < 200) out.fails.push('展开后侧边栏宽度异常：' + s2.sidebarW);
   if (s2.stored !== '0') out.fails.push('展开状态未持久化：' + s2.stored);
 
-  // 4. 点侧边栏头部收起按钮 → 收起
-  await js("document.getElementById('sidebar-collapse').click(); true");
+  // 4. 再次点工具栏切换按钮 → 收起（头部收起按钮已删除，工具栏按钮可双向切换）
+  await js("document.getElementById('sidebar-toggle').click(); true");
   await wait(400);
   const s3 = await snap();
-  if (!s3.collapsed) out.fails.push('点击头部收起按钮后应收起');
+  if (!s3.collapsed) out.fails.push('再次点击切换按钮后应收起');
+  if (s3.sidebarW > 2) out.fails.push('再次收起后侧边栏宽度应≈0：' + s3.sidebarW);
 
   // 5. 重新加载页面，验证从 localStorage 恢复收起状态
   await win.webContents.reload();
@@ -118,13 +123,24 @@ async function main() {
   const gripX = beforeDrag.resizerLeft + 4;
   const gripY = 400;
   await win.webContents.sendInputEvent({ type: 'mouseDown', x: gripX, y: gripY, button: 'left', clickCount: 1 });
-  await win.webContents.sendInputEvent({ type: 'mouseMove', x: gripX + 60, y: gripY, button: 'left', buttons: 1 });
-  await win.webContents.sendInputEvent({ type: 'mouseMove', x: gripX + 120, y: gripY, button: 'left', buttons: 1 });
-  await wait(200);
+  // 逐步右移，每一步都立刻读取宽度：验证指针进入 webview 区域后仍即时跟手
+  for (const dx of [20, 60, 100, 120]) {
+    await win.webContents.sendInputEvent({ type: 'mouseMove', x: gripX + dx, y: gripY, button: 'left', buttons: 1 });
+    await wait(30);
+    const stepSnap = await snap();
+    const expected = beforeDrag.sidebarW + dx;
+    if (Math.abs(stepSnap.sidebarW - expected) > 3) {
+      out.fails.push('拖拽第 ' + dx + 'px 步宽度未及时跟上：expected=' + expected + ' actual=' + stepSnap.sidebarW);
+    }
+    if (!stepSnap.shieldOn || !stepSnap.shieldCovers) {
+      out.fails.push('拖拽第 ' + dx + 'px 步遮罩应覆盖整个窗口：on=' + stepSnap.shieldOn + ' covers=' + stepSnap.shieldCovers);
+    }
+  }
   const duringDrag = await snap();
   await win.webContents.sendInputEvent({ type: 'mouseUp', x: gripX + 120, y: gripY, button: 'left', clickCount: 1 });
   await wait(200);
   const afterDrag = await snap();
+  if (afterDrag.shieldOn) out.fails.push('拖拽结束后遮罩应隐藏');
 
   if (duringDrag.sidebarW <= beforeDrag.sidebarW + 80) {
     out.fails.push('拖拽后侧边栏应变宽：before=' + beforeDrag.sidebarW + ' during=' + duringDrag.sidebarW);

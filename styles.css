@@ -739,7 +739,7 @@ body.full-transparent .toolbar .icon {
    侧边栏是 body 的第一层子元素，占据整个窗口高度（从最顶端到最底端）；
    浏览器原有界面（工具栏/书签栏/标签栏/网页区）整体位于右侧 .app-main。
    侧边栏默认展开、内容为空白页，方便后续往里放面板。
-   收起由 body.sidebar-collapsed 控制，工具栏最左按钮与侧边栏头部按钮都能切换。 */
+   收起由 body.sidebar-collapsed 控制，工具栏最左按钮可切换收起/展开。 */
 .sidebar {
   flex: 0 0 var(--sidebar-width, 260px);
   width: var(--sidebar-width, 260px);
@@ -788,6 +788,22 @@ body.sidebar-resizing .sidebar {
 }
 body.sidebar-resizing .sidebar-resizer {
   transition: none;
+}
+
+/* 拖拽遮罩：覆盖整个窗口（包括 webview），拦截鼠标事件。
+   webview 是独立进程，指针移进网页后宿主页面收不到 mousemove，
+   会导致向右拖时宽度停住。遮罩让所有拖拽事件都留在宿主页面。 */
+.sidebar-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: none;
+  background: transparent;
+  cursor: col-resize;
+  -webkit-app-region: no-drag;
+}
+body.sidebar-resizing .sidebar-drag-shield {
+  display: block;
 }
 
 .sidebar-resizer-grip {
@@ -842,37 +858,6 @@ body.sidebar-resizing .sidebar-resizer-grip {
   white-space: nowrap;
 }
 
-.sidebar-collapse {
-  width: 28px;
-  height: 28px;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: transparent;
-  color: var(--fg-secondary);
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-  -webkit-app-region: no-drag;
-}
-
-.sidebar-collapse:hover {
-  background: var(--hover-bg);
-  color: var(--fg-app);
-}
-
-.sidebar-collapse .icon {
-  width: 18px;
-  height: 18px;
-  display: block;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.7;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  pointer-events: none;
-}
 
 /* 空白页：占满侧边栏剩余高度，背景与面板一致，暂不放置任何内容 */
 .sidebar-body {
