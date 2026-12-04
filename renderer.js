@@ -1092,6 +1092,85 @@ function showPageContextMenu(x, y) {
   positionContextMenu(contextMenu, x, y);
 }
 
+/**
+ * 选中文字时专用的右键菜单（与「未选中」时的通用菜单区分）。
+ * 首项是「收藏选中文字」：把原文以 JSON 文件保存到程序同级 TextClips/ 目录。
+ *
+ * @param {number} x 外壳坐标
+ * @param {number} y 外壳坐标
+ * @param {{selection:string, pageUrl?:string, pageTitle?:string}} payload
+ */
+function showSelectionContextMenu(x, y, payload) {
+  const text = String((payload && payload.selection) || '');
+  const url = String((payload && payload.pageUrl) || '');
+  const title = String((payload && payload.pageTitle) || '');
+  contextMenuList.innerHTML = '';
+
+  function item(label, action, opts) {
+    const li = document.createElement('li');
+    li.textContent = label;
+    if (opts && opts.primary) li.classList.add('primary');
+    li.addEventListener('click', () => {
+      try {
+        action();
+      } catch (_) {
+        /* ignore */
+      }
+      hideContextMenu();
+    });
+    contextMenuList.appendChild(li);
+  }
+  function divider() {
+    const li = document.createElement('li');
+    li.className = 'divider';
+    contextMenuList.appendChild(li);
+  }
+
+  const preview = text.replace(/\s+/g, ' ').trim().slice(0, 18);
+  item('收藏「' + (preview || '选中文字') + (text.replace(/\s+/g, ' ').trim().length > 18 ? '…' : '') + '」', async () => {
+    if (!window.electronAPI || !window.electronAPI.saveTextClip) {
+      toast('当前环境不支持文字收藏');
+      return;
+    }
+    try {
+      const r = await window.electronAPI.saveTextClip({ text, url, title });
+      if (r && r.ok) {
+        toast('已收藏到 TextClips 文件夹');
+      } else {
+        toast('收藏失败：' + ((r && r.error) || '未知错误'));
+      }
+    } catch (e) {
+      toast('收藏失败：' + ((e && e.message) || String(e)));
+    }
+  }, { primary: true });
+
+  item('复制选中文字', () => {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text);
+    }
+  });
+  const searchText = text.replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (searchText) {
+    item('搜索「' + searchText.slice(0, 12) + (searchText.length > 12 ? '…' : '') + '」', () => {
+      createTab('https://www.bing.com/search?q=' + encodeURIComponent(searchText));
+    });
+  }
+  divider();
+  item('刷新', () => {
+    const t = activeTab();
+    if (t) {
+      if (t.loading) t.webview.stop();
+      else t.webview.reload();
+    }
+  });
+  item('开发者工具', () => {
+    const wv = activeWebview();
+    if (wv) wv.openDevTools();
+  });
+
+  positionContextMenu(contextMenu, x, y);
+}
+
 // 点菜单之外 → 关闭菜单。用mousedown 而非 click：
 // 菜单是浮在页面之上的高层 UI，等到 click（mouseup 之后）才消失的话，
 // 视觉上会「按下去菜单还在、松手才消失」，手感发木。
@@ -1258,8 +1337,15 @@ function wireWebview(tab) {
       const rect = wv.getBoundingClientRect();
       const x = rect.left + (payload.x || 0);
       const y = rect.top + (payload.y || 0);
-      if (link && link.url) showContextMenu(x, y, link.url);
-      else showPageContextMenu(x, y); // 页面空白/选中文字：通用菜单（含无框模式开关）
+      // 选中文字优先：即使用户在链接上拖选，意图多半也是收藏/复制这段文字。
+      // 无选中且命中链接 → 链接菜单；都没有 → 通用菜单（含无框模式开关）。
+      if (payload.selection && String(payload.selection).trim()) {
+        showSelectionContextMenu(x, y, payload);
+      } else if (link && link.url) {
+        showContextMenu(x, y, link.url);
+      } else {
+        showPageContextMenu(x, y);
+      }
       return;
     }
     if (e.channel === 'mb-videos-updated') {

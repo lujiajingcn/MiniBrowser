@@ -111,6 +111,7 @@ const { setupSettingsIpc } = require('./settings-store');
 const { setupVideoDownloads } = require('./video-download');
 const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
+const { setupTextClips } = require('./text-clips');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
 
@@ -546,6 +547,7 @@ app.whenReady().then(() => {
   require('./video-fallback').setupVideoFallback();
   setupSavePage();
   setupSavedPages();
+  setupTextClips();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
 

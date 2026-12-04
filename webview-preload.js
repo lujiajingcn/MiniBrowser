@@ -347,7 +347,8 @@ function onContextMenuInner(e) {
   let selection = '';
   try {
     const sel = window.getSelection && window.getSelection();
-    selection = sel ? sel.toString().slice(0, 200) : '';
+    // 选中文字要用于「收藏为 JSON」，不能再截到 200 字；上限与主进程 MAX_TEXT_LEN 对齐。
+    selection = sel ? sel.toString().slice(0, 200000) : '';
   } catch (_) {
     selection = '';
   }
@@ -355,7 +356,10 @@ function onContextMenuInner(e) {
     x: e.clientX,
     y: e.clientY,
     link,
-    selection
+    selection,
+    // 页面来源信息随右键一起带给外壳，收藏时写进 JSON 便于日后辨认出处
+    pageUrl: (typeof location !== 'undefined' && location.href) || '',
+    pageTitle: (typeof document !== 'undefined' && document.title) || ''
   });
   e.preventDefault();
 }

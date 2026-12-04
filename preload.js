@@ -84,6 +84,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listSavedPages: () => ipcRenderer.invoke('mb-saved-pages-list'),
   revealSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-reveal', filePath),
   deleteSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-delete', filePath),
+  // 文字收藏：把选中文字以 JSON 文件保存到程序同级 TextClips/ 目录
+  saveTextClip: (payload) => ipcRenderer.invoke('mb-text-clip-save', payload),
+  revealTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-reveal', filePath),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口

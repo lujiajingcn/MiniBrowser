@@ -1365,6 +1365,12 @@ body.full-transparent .toolbar .icon {
   font-weight: 600;
 }
 
+/* 选中文字菜单里的主操作「收藏」：用主题色加粗，与 secondary 项区分 */
+.context-menu li.primary {
+  color: var(--accent, var(--fg-app));
+  font-weight: 600;
+}
+
 .context-menu li.selected::after {
   content: '✓';
   position: absolute;
