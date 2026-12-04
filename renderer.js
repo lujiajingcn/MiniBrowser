@@ -4636,3 +4636,30 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
     }
   });
 }
+
+// 工具栏在窄窗口下会换行：把网页内容区的实际顶部坐标同步给 CSS，
+// 历史/下载/设置/已保存页面/文字收藏/查找等浮层才能跟着下移，不会压在第二行图标上。
+(function syncChromeHeight() {
+  const root = document.documentElement;
+  const webviewContainer = document.getElementById('webview-container');
+  const anchors = ['.toolbar', '#bookmarks-bar', '#tab-bar']
+    .map((sel) => document.querySelector(sel))
+    .filter(Boolean);
+  if (!webviewContainer || !anchors.length) return;
+
+  let raf = 0;
+  const update = () => {
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => {
+      const top = Math.round(webviewContainer.getBoundingClientRect().top);
+      if (top > 0) root.style.setProperty('--chrome-h', top + 'px');
+    });
+  };
+
+  update();
+  window.addEventListener('resize', update);
+  if (typeof ResizeObserver !== 'undefined') {
+    const ro = new ResizeObserver(update);
+    anchors.forEach((el) => ro.observe(el));
+  }
+})();
