@@ -1438,8 +1438,13 @@ const sidebarResizer = document.getElementById('sidebar-resizer');
 const SIDEBAR_KEY = 'mb_sidebar_collapsed';
 const SIDEBAR_WIDTH_KEY = 'mb_sidebar_width';
 const SIDEBAR_MIN_W = 160;
-const SIDEBAR_MAX_W = 600;
 const SIDEBAR_DEFAULT_W = 260;
+
+/** 侧边栏最大宽度 = 应用窗口宽度的四分之三（极窄窗口下不低于最小宽度）。 */
+function maxSidebarWidth() {
+  return Math.max(SIDEBAR_MIN_W, Math.round(window.innerWidth * 0.75));
+}
+let currentSidebarWidth = SIDEBAR_DEFAULT_W;
 
 function setSidebarCollapsed(collapsed) {
   const on = !!collapsed;
@@ -1460,7 +1465,8 @@ function setSidebarCollapsed(collapsed) {
 
 /** 应用侧边栏宽度（同时驱动 sidebar 宽度与拖拽手柄位置），并按需持久化。 */
 function setSidebarWidth(width, persist = true) {
-  const w = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.round(width)));
+  const w = Math.max(SIDEBAR_MIN_W, Math.min(maxSidebarWidth(), Math.round(width)));
+  currentSidebarWidth = w;
   document.documentElement.style.setProperty('--sidebar-width', w + 'px');
   if (persist) {
     try {
@@ -1484,6 +1490,11 @@ function setSidebarWidth(width, persist = true) {
   }
   setSidebarWidth(savedWidth, false);
   setSidebarCollapsed(collapsed);
+  // 窗口缩小时上限跟着变小，已保存的宽度若超限则收敛（变化时才写 localStorage）
+  window.addEventListener('resize', () => {
+    const max = maxSidebarWidth();
+    if (currentSidebarWidth > max) setSidebarWidth(max);
+  });
   if (sidebarToggleBtn) {
     sidebarToggleBtn.addEventListener('click', (e) => {
       e.stopPropagation();

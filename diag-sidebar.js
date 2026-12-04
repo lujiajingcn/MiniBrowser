@@ -46,6 +46,7 @@ async function main() {
     const bmPop = document.getElementById('bm-popover');
     return {
       collapsed: document.body.classList.contains('sidebar-collapsed'),
+      innerW: window.innerWidth,
       innerH: window.innerHeight,
       sidebarW: Math.round(sbR.width),
       sidebarTop: Math.round(sbR.top),
@@ -83,7 +84,7 @@ async function main() {
 
   // 2. 点工具栏切换按钮 → 收起
   await js("document.getElementById('sidebar-toggle').click(); true");
-  await wait(400);
+  await wait(700);
   const s1 = await snap();
   if (!s1.collapsed) out.fails.push('点击切换按钮后应收起');
   if (s1.sidebarW > 2) out.fails.push('收起后侧边栏宽度应≈0：' + s1.sidebarW);
@@ -97,7 +98,7 @@ async function main() {
 
   // 3. 再点切换按钮 → 展开
   await js("document.getElementById('sidebar-toggle').click(); true");
-  await wait(400);
+  await wait(700);
   const s2 = await snap();
   if (s2.collapsed) out.fails.push('再次点击后应展开');
   if (s2.sidebarW < 200) out.fails.push('展开后侧边栏宽度异常：' + s2.sidebarW);
@@ -105,7 +106,7 @@ async function main() {
 
   // 4. 再次点工具栏切换按钮 → 收起（头部收起按钮已删除，工具栏按钮可双向切换）
   await js("document.getElementById('sidebar-toggle').click(); true");
-  await wait(400);
+  await wait(700);
   const s3 = await snap();
   if (!s3.collapsed) out.fails.push('再次点击切换按钮后应收起');
   if (s3.sidebarW > 2) out.fails.push('再次收起后侧边栏宽度应≈0：' + s3.sidebarW);
@@ -118,7 +119,7 @@ async function main() {
 
   // 6. 拖拽调宽：先展开，抓住手柄向右拖 120px
   await js("document.getElementById('sidebar-toggle').click(); true");
-  await wait(400);
+  await wait(700);
   const beforeDrag = await snap();
   const gripX = beforeDrag.resizerLeft + 4;
   const gripY = 400;
@@ -165,7 +166,34 @@ async function main() {
     out.fails.push('重载后宽度应保持：before=' + afterDrag.sidebarW + ' reload=' + sReload.sidebarW);
   }
 
-  // 8. 截图（展开状态）
+  // 8. 最大宽度应为窗口宽度的 3/4：拖到远超旧上限 600px 处验证
+  const capGripX = afterDrag.resizerLeft + 4;
+  await win.webContents.sendInputEvent({ type: 'mouseDown', x: capGripX, y: 400, button: 'left', clickCount: 1 });
+  await win.webContents.sendInputEvent({ type: 'mouseMove', x: capGripX + 800, y: 400, button: 'left', buttons: 1 });
+  await wait(80);
+  const atCap = await snap();
+  await win.webContents.sendInputEvent({ type: 'mouseUp', x: capGripX + 800, y: 400, button: 'left', clickCount: 1 });
+  await wait(100);
+  const expectCap = Math.round(atCap.innerW * 0.75);
+  if (Math.abs(atCap.sidebarW - expectCap) > 3) {
+    out.fails.push('最大宽度应为窗口 3/4：expected=' + expectCap + ' actual=' + atCap.sidebarW);
+  }
+
+  // 9. 窗口缩小时上限变小，已保存宽度自动收敛
+  await win.setBounds({ width: 800, height: 800 });
+  await wait(700);
+  const shrunk = await snap();
+  const expectShrunk = Math.round(shrunk.innerW * 0.75);
+  if (Math.abs(shrunk.sidebarW - expectShrunk) > 3) {
+    out.fails.push('窗口缩小后宽度应收敛到 3/4：expected=' + expectShrunk + ' actual=' + shrunk.sidebarW);
+  }
+  if (shrunk.storedWidth !== String(shrunk.sidebarW)) {
+    out.fails.push('收敛后宽度应持久化：stored=' + shrunk.storedWidth + ' actual=' + shrunk.sidebarW);
+  }
+  await win.setBounds({ width: 1200, height: 800 });
+  await wait(700);
+
+  // 10. 截图（展开状态）
   try {
     const png = await win.webContents.capturePage();
     out.shot = path.join(UD, 'sidebar.png');
