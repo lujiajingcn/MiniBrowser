@@ -1142,6 +1142,26 @@ body.full-transparent .toolbar .icon {
   color: var(--btn-ghost-hover-fg);
 }
 
+/* 删除是危险操作：用红色与「打开/定位」区分，降低误点概率 */
+.sp-actions button.sp-delete {
+  color: #c0392b;
+}
+.sp-actions button.sp-delete:hover {
+  background: rgba(192, 57, 43, 0.12);
+  color: #a93226;
+}
+.sp-actions button.sp-delete:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+:root[data-theme="dark"] .sp-actions button.sp-delete {
+  color: #ff7b6b;
+}
+:root[data-theme="dark"] .sp-actions button.sp-delete:hover {
+  background: rgba(255, 107, 107, 0.15);
+  color: #ff9b8e;
+}
+
 /* 工具栏下载按钮上的「进行中数量」角标 */
 .toolbar .extra-buttons #downloads {
   position: relative;

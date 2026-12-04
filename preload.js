@@ -79,9 +79,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   // 保存页面（离线查看）：webContentsId = 活动 webview 的 guest webContents id，type = 'MHTML' | 'HTMLComplete'
   savePage: (webContentsId, type) => ipcRenderer.invoke('mb-save-page', webContentsId, type),
-  // 「已保存页面」：只读扫描程序同级 SavedPages/ 里的 .mhtml / .html 存档；reveal 仅定位文件，不改动文件
+  // 「已保存页面」：扫描程序同级 SavedPages/ 里的 .mhtml / .html 存档；
+  // reveal 仅定位文件；deleteSavedPage 把存档移入回收站（可恢复），经主进程白名单校验
   listSavedPages: () => ipcRenderer.invoke('mb-saved-pages-list'),
   revealSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-reveal', filePath),
+  deleteSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-delete', filePath),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口

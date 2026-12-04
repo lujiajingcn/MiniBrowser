@@ -7,7 +7,8 @@
  *  - 统一管理「存档目录」：程序同级目录下的 SavedPages 文件夹，与「下载目录」设置完全解耦
  *  - 只读扫描该目录里的 .mhtml / .html 存档（首次访问时按需建目录）
  *  - 从存档文件头提取原始页面地址（便于用户辨认）
- *  - 提供「在文件夹中定位」操作（调用系统文件管理器，不改动任何文件）
+ *  - 提供「在文件夹中定位」操作（调用系统文件管理器，不改动文件）
+ *  - 提供「删除」操作：仅移入系统回收站（可恢复），绝不永久删除
  *
  * 目录来源（getSavedPagesDir，写入与扫描共用同一份）：
  *  - 打包版：<exe 所在目录>/SavedPages
@@ -15,9 +16,9 @@
  *  - MB_SAVED_PAGES_DIR 环境变量可覆盖（供诊断/高级用法，默认不需要设置）
  *
  * 安全边界：
- *  - 除 mkdir 建目录外，只做 fs.readdirSync / fs.statSync / fs.openSync 只读操作，
- *    **绝不删除或移动文件**
- *  - reveal 只允许定位存档目录这一层里的直接子文件，防止渲染进程传入任意路径
+ *  - 扫描/定位/删除都只接受存档目录这一层里的直接子文件，拒绝上级目录、子目录及任意路径
+ *  - 删除额外限定扩展名为 .html / .mhtml，且只连带同名 _files/ 资源目录
+ *  - 删除一律走 shell.trashItem（回收站），失败时如实报错，不回退到永久删除
  */
 
 const { ipcMain, app, shell } = require('electron');
@@ -180,6 +181,75 @@ function listSavedPages() {
   return { ok: true, dir, files };
 }
 
+/**
+ * 校验删除目标：只接受存档目录的直接子文件，且必须是 .html / .mhtml。
+ * 同时算出 HTMLComplete 的同名 _files/ 资源目录（存在才返回）。
+ */
+function resolveDeletableSavedPage(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath) {
+    return { ok: false, error: '无效路径' };
+  }
+  const dir = path.resolve(getSavedPagesDir());
+  const target = path.resolve(targetPath);
+  // 只接受直接子文件：拒绝目录本身、上级目录、子目录里的文件及任意路径
+  if (path.dirname(target) !== dir) {
+    return { ok: false, error: '只允许删除存档目录中的页面文件' };
+  }
+  const ext = path.extname(target).toLowerCase();
+  if (ext !== '.html' && ext !== '.mhtml') {
+    return { ok: false, error: '只允许删除 .html / .mhtml 存档' };
+  }
+  try {
+    if (!fs.statSync(target).isFile()) return { ok: false, error: '只允许删除文件' };
+  } catch (_) {
+    return { ok: false, error: '文件不存在或无法访问' };
+  }
+  let resourceDir = '';
+  if (ext === '.html') {
+    const candidate = path.join(dir, path.basename(target).replace(/\.html$/i, '_files'));
+    try {
+      if (fs.statSync(candidate).isDirectory()) resourceDir = candidate;
+    } catch (_) { /* 没有资源目录是正常的 */ }
+  }
+  return { ok: true, target, resourceDir, name: path.basename(target) };
+}
+
+/**
+ * 把存档移入系统回收站（可恢复），HTMLComplete 的同名 _files/ 一并处理。
+ * 任何失败都如实返回，绝不回退到 fs.unlink / rm 等永久删除。
+ */
+async function deleteSavedPage(targetPath) {
+  const r = resolveDeletableSavedPage(targetPath);
+  if (!r.ok) return { ok: false, error: r.error };
+
+  const warnings = [];
+  // Windows Shell 把 <页>.html 与同名 <页>_files/ 视作一组：实测 trash 其中任一个，
+  // 另一个也会一起进回收站（随后再 trash 会报 "Failed to parse path"）。
+  // 因此先 trash 主文件，再检查资源目录是否仍在；成功与否以「原路径是否已消失」为准，
+  // 不能只看 Promise 是否 reject，否则整页已删却误报失败。
+  try {
+    await shell.trashItem(r.target);
+  } catch (e) {
+    if (fs.existsSync(r.target)) {
+      return { ok: false, name: r.name, error: '页面文件：' + ((e && e.message) || String(e)) };
+    }
+    warnings.push('页面文件：' + ((e && e.message) || String(e)));
+  }
+  if (r.resourceDir && fs.existsSync(r.resourceDir)) {
+    try {
+      await shell.trashItem(r.resourceDir);
+    } catch (e) {
+      if (fs.existsSync(r.resourceDir)) {
+        warnings.push('资源目录：' + ((e && e.message) || String(e)));
+      }
+    }
+  }
+
+  const gone = !fs.existsSync(r.target) && !(r.resourceDir && fs.existsSync(r.resourceDir));
+  if (!gone && !warnings.length) warnings.push('文件仍存在，可能正被占用');
+  return { ok: gone, name: r.name, error: warnings.join('；') };
+}
+
 function setupSavedPages() {
   ipcMain.handle('mb-saved-pages-list', () => listSavedPages());
 
@@ -204,11 +274,15 @@ function setupSavedPages() {
       return { ok: false, error: (e && e.message) || String(e) };
     }
   });
+
+  ipcMain.handle('mb-saved-pages-delete', (_event, targetPath) => deleteSavedPage(targetPath));
 }
 
 module.exports = {
   setupSavedPages,
   listSavedPages,
+  deleteSavedPage,
+  resolveDeletableSavedPage,
   getSavedPagesDir,
   ensureSavedPagesDir,
   isSavedPageUrl,

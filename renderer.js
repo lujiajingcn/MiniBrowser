@@ -2888,8 +2888,33 @@ async function renderSavedPages() {
         toast('定位失败：' + ((err && err.message) || err));
       }
     });
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'sp-delete';
+    deleteBtn.textContent = '删除';
+    deleteBtn.title = '移入回收站（可恢复）；完整网页的资源目录会一并处理';
+    deleteBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!window.electronAPI || !window.electronAPI.deleteSavedPage) return;
+      if (!window.confirm('删除存档「' + rec.name + '」？\n文件会移入回收站，可恢复。')) return;
+      deleteBtn.disabled = true;
+      try {
+        const r = await window.electronAPI.deleteSavedPage(rec.path);
+        if (r && r.ok) {
+          toast('已移入回收站：' + rec.name + (r.error ? '（' + r.error + '）' : ''));
+          renderSavedPages();
+        } else {
+          toast('删除失败：' + ((r && r.error) || '未知错误'));
+          deleteBtn.disabled = false;
+        }
+      } catch (err) {
+        toast('删除失败：' + ((err && err.message) || err));
+        deleteBtn.disabled = false;
+      }
+    });
     actions.appendChild(openBtn);
     actions.appendChild(locateBtn);
+    actions.appendChild(deleteBtn);
     li.appendChild(actions);
 
     // 点击整行也能打开，符合「列表项可直接点」的预期
