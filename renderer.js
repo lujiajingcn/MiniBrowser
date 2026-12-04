@@ -1422,6 +1422,111 @@ function wireWebview(tab) {
   });
 }
 
+// ---------- 侧边栏（左侧，可收起/展开） ----------
+// 展开后暂时是空白页；状态记住在 localStorage，下次启动保持上次的展开/收起。
+const sidebarToggleBtn = document.getElementById('sidebar-toggle');
+const sidebarCollapseBtn = document.getElementById('sidebar-collapse');
+const sidebarResizer = document.getElementById('sidebar-resizer');
+const SIDEBAR_KEY = 'mb_sidebar_collapsed';
+const SIDEBAR_WIDTH_KEY = 'mb_sidebar_width';
+const SIDEBAR_MIN_W = 160;
+const SIDEBAR_MAX_W = 600;
+const SIDEBAR_DEFAULT_W = 260;
+
+function setSidebarCollapsed(collapsed) {
+  const on = !!collapsed;
+  document.body.classList.toggle('sidebar-collapsed', on);
+  if (sidebarToggleBtn) {
+    sidebarToggleBtn.setAttribute('aria-pressed', on ? 'false' : 'true');
+    sidebarToggleBtn.title = on ? '展开侧边栏' : '收起侧边栏';
+    sidebarToggleBtn.setAttribute('aria-label', on ? '展开侧边栏' : '收起侧边栏');
+    const use = sidebarToggleBtn.querySelector('use');
+    if (use) use.setAttribute('href', on ? '#i-sidebar-expand' : '#i-sidebar-collapse');
+  }
+  try {
+    localStorage.setItem(SIDEBAR_KEY, on ? '1' : '0');
+  } catch (_) {
+    /* 隐私模式下 localStorage 可能不可用，忽略即可 */
+  }
+}
+
+/** 应用侧边栏宽度（同时驱动 sidebar 宽度与拖拽手柄位置），并按需持久化。 */
+function setSidebarWidth(width, persist = true) {
+  const w = Math.max(SIDEBAR_MIN_W, Math.min(SIDEBAR_MAX_W, Math.round(width)));
+  document.documentElement.style.setProperty('--sidebar-width', w + 'px');
+  if (persist) {
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_KEY, String(w));
+    } catch (_) {
+      /* 隐私模式下忽略 */
+    }
+  }
+  return w;
+}
+
+(function initSidebar() {
+  let collapsed = false;
+  let savedWidth = SIDEBAR_DEFAULT_W;
+  try {
+    collapsed = localStorage.getItem(SIDEBAR_KEY) === '1';
+    const raw = parseInt(localStorage.getItem(SIDEBAR_WIDTH_KEY), 10);
+    if (Number.isFinite(raw)) savedWidth = raw;
+  } catch (_) {
+    /* 同上 */
+  }
+  setSidebarWidth(savedWidth, false);
+  setSidebarCollapsed(collapsed);
+  if (sidebarToggleBtn) {
+    sidebarToggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
+    });
+  }
+  if (sidebarCollapseBtn) {
+    sidebarCollapseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setSidebarCollapsed(true);
+    });
+  }
+})();
+
+// 拖拽手柄调宽。
+// 用 mouse 事件而非 pointer：Electron 的 webContents.sendInputEvent 只发鼠标事件，
+// 且真实鼠标在 Chromium 下 mouse 事件始终可靠；move/up 挂在 window 上，
+// 保证指针移出手柄甚至移进 webview 仍持续收到事件。
+(function initSidebarResizer() {
+  if (!sidebarResizer) return;
+  let dragging = false;
+  let startX = 0;
+  let startW = SIDEBAR_DEFAULT_W;
+
+  sidebarResizer.addEventListener('mousedown', (e) => {
+    // 仅在侧边栏展开时允许拖动；收起时手柄已被 pointer-events:none 屏蔽
+    if (document.body.classList.contains('sidebar-collapsed')) return;
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragging = true;
+    startX = e.clientX;
+    startW = Math.round(sidebarResizer.getBoundingClientRect().left + 4) || SIDEBAR_DEFAULT_W;
+    document.body.classList.add('sidebar-resizing');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging) return;
+    e.preventDefault();
+    // 指针在右边 → 变宽；在左边 → 变窄
+    setSidebarWidth(startW + (e.clientX - startX), true);
+  });
+
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    document.body.classList.remove('sidebar-resizing');
+  };
+  window.addEventListener('mouseup', endDrag);
+})();
+
 // ---------- 工具栏事件（作用于当前活动标签） ----------
 urlInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') navigate(urlInput.value);

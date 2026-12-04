@@ -1,0 +1,165 @@
+'use strict';
+/**
+ * 回归诊断：左侧栏可收起/展开，网页区宽度联动，状态持久化。
+ *
+ * 用法：env -u ELECTRON_RUN_AS_NODE electron.exe diag-sidebar.js
+ */
+const { app, BrowserWindow } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+const UD = path.join(os.tmpdir(), 'mb-sidebar-' + process.pid);
+const OUT = path.join(UD, 'result.json');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function finish(o) {
+  try { fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) { /* ignore */ }
+  setTimeout(() => app.exit(0), 300);
+}
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 120000);
+
+async function main() {
+  app.setPath('userData', UD);
+  const win = new BrowserWindow({
+    width: 1200, height: 800, show: true,
+    webPreferences: {
+      webviewTag: true,
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  await win.webContents.loadFile(path.join(__dirname, 'index.html'));
+  await wait(1400);
+
+  const out = { cases: [], fails: [] };
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const snap = () => js(`(function(){
+    const sb = document.getElementById('sidebar');
+    const wv = document.getElementById('webview-container');
+    const btn = document.getElementById('sidebar-toggle');
+    const sbR = sb.getBoundingClientRect();
+    const wvR = wv.getBoundingClientRect();
+    const tbR = document.querySelector('.toolbar').getBoundingClientRect();
+    const bmPop = document.getElementById('bm-popover');
+    return {
+      collapsed: document.body.classList.contains('sidebar-collapsed'),
+      innerH: window.innerHeight,
+      sidebarW: Math.round(sbR.width),
+      sidebarTop: Math.round(sbR.top),
+      sidebarH: Math.round(sbR.height),
+      toolbarX: Math.round(tbR.x),
+      webviewW: Math.round(wvR.width),
+      webviewX: Math.round(wvR.x),
+      bmLeft: Math.round(parseFloat(getComputedStyle(bmPop).left)),
+      btnTitle: btn.title,
+      btnPressed: btn.getAttribute('aria-pressed'),
+      btnHref: btn.querySelector('use').getAttribute('href'),
+      stored: localStorage.getItem('mb_sidebar_collapsed'),
+      storedWidth: localStorage.getItem('mb_sidebar_width'),
+      resizerLeft: Math.round(document.getElementById('sidebar-resizer').getBoundingClientRect().left),
+      headVisible: document.getElementById('sidebar-collapse').getBoundingClientRect().width > 0,
+      bodyBlank: document.getElementById('sidebar-body').children.length === 0
+    };
+  })()`).then((r) => { out.cases.push(r); return r; });
+
+  // 1. 初始：默认展开
+  const s0 = await snap();
+  if (s0.collapsed) out.fails.push('初始不应收起');
+  if (s0.sidebarW < 200) out.fails.push('初始侧边栏宽度异常：' + s0.sidebarW);
+  if (!s0.bodyBlank) out.fails.push('侧边栏内容区应为空白');
+  if (s0.sidebarTop !== 0) out.fails.push('侧边栏应从窗口最顶端开始：top=' + s0.sidebarTop);
+  if (s0.sidebarH < s0.innerH - 2) out.fails.push('侧边栏应占满窗口高度：h=' + s0.sidebarH + ' innerH=' + s0.innerH);
+  if (s0.toolbarX < 250) out.fails.push('浏览器主体应在侧边栏右侧：toolbar.x=' + s0.toolbarX);
+  if (s0.bmLeft < 250) out.fails.push('收藏夹弹层应右移到网页区：left=' + s0.bmLeft);
+  if (s0.btnTitle !== '收起侧边栏') out.fails.push('初始按钮 title 应为收起：' + s0.btnTitle);
+  if (s0.btnHref !== '#i-sidebar-collapse') out.fails.push('初始图标应为收起图标');
+
+  // 2. 点工具栏切换按钮 → 收起
+  await js("document.getElementById('sidebar-toggle').click(); true");
+  await wait(400);
+  const s1 = await snap();
+  if (!s1.collapsed) out.fails.push('点击切换按钮后应收起');
+  if (s1.sidebarW > 2) out.fails.push('收起后侧边栏宽度应≈0：' + s1.sidebarW);
+  if (s1.webviewW <= s0.webviewW) out.fails.push('收起后网页区应变宽');
+  if (s1.webviewX >= s0.webviewX) out.fails.push('收起后网页区应左移');
+  if (s1.toolbarX >= s0.toolbarX) out.fails.push('收起后浏览器主体应左移');
+  if (s1.bmLeft >= s0.bmLeft) out.fails.push('收起后收藏夹弹层应左移');
+  if (s1.btnTitle !== '展开侧边栏') out.fails.push('收起后按钮 title 应为展开：' + s1.btnTitle);
+  if (s1.btnHref !== '#i-sidebar-expand') out.fails.push('收起后图标应为展开图标');
+  if (s1.stored !== '1') out.fails.push('收起状态未持久化：' + s1.stored);
+
+  // 3. 再点切换按钮 → 展开
+  await js("document.getElementById('sidebar-toggle').click(); true");
+  await wait(400);
+  const s2 = await snap();
+  if (s2.collapsed) out.fails.push('再次点击后应展开');
+  if (s2.sidebarW < 200) out.fails.push('展开后侧边栏宽度异常：' + s2.sidebarW);
+  if (s2.stored !== '0') out.fails.push('展开状态未持久化：' + s2.stored);
+
+  // 4. 点侧边栏头部收起按钮 → 收起
+  await js("document.getElementById('sidebar-collapse').click(); true");
+  await wait(400);
+  const s3 = await snap();
+  if (!s3.collapsed) out.fails.push('点击头部收起按钮后应收起');
+
+  // 5. 重新加载页面，验证从 localStorage 恢复收起状态
+  await win.webContents.reload();
+  await wait(1400);
+  const s4 = await snap();
+  if (!s4.collapsed) out.fails.push('重载后应保持收起状态');
+
+  // 6. 拖拽调宽：先展开，抓住手柄向右拖 120px
+  await js("document.getElementById('sidebar-toggle').click(); true");
+  await wait(400);
+  const beforeDrag = await snap();
+  const gripX = beforeDrag.resizerLeft + 4;
+  const gripY = 400;
+  await win.webContents.sendInputEvent({ type: 'mouseDown', x: gripX, y: gripY, button: 'left', clickCount: 1 });
+  await win.webContents.sendInputEvent({ type: 'mouseMove', x: gripX + 60, y: gripY, button: 'left', buttons: 1 });
+  await win.webContents.sendInputEvent({ type: 'mouseMove', x: gripX + 120, y: gripY, button: 'left', buttons: 1 });
+  await wait(200);
+  const duringDrag = await snap();
+  await win.webContents.sendInputEvent({ type: 'mouseUp', x: gripX + 120, y: gripY, button: 'left', clickCount: 1 });
+  await wait(200);
+  const afterDrag = await snap();
+
+  if (duringDrag.sidebarW <= beforeDrag.sidebarW + 80) {
+    out.fails.push('拖拽后侧边栏应变宽：before=' + beforeDrag.sidebarW + ' during=' + duringDrag.sidebarW);
+  }
+  if (duringDrag.webviewW >= beforeDrag.webviewW - 80) {
+    out.fails.push('拖拽后网页区应变窄：before=' + beforeDrag.webviewW + ' during=' + duringDrag.webviewW);
+  }
+  if (Math.abs(duringDrag.resizerLeft - duringDrag.sidebarW) > 6) {
+    out.fails.push('手柄位置应跟随侧边栏右边缘：left=' + duringDrag.resizerLeft + ' w=' + duringDrag.sidebarW);
+  }
+  if (afterDrag.storedWidth !== String(afterDrag.sidebarW)) {
+    out.fails.push('拖拽宽度未持久化：stored=' + afterDrag.storedWidth + ' w=' + afterDrag.sidebarW);
+  }
+  const resizingCleared = await js("!document.body.classList.contains('sidebar-resizing')");
+  if (!resizingCleared) out.fails.push('拖拽结束后应清除 sidebar-resizing 类');
+
+  // 7. 重载后宽度应保持
+  await win.webContents.reload();
+  await wait(1400);
+  const sReload = await snap();
+  if (Math.abs(sReload.sidebarW - afterDrag.sidebarW) > 2) {
+    out.fails.push('重载后宽度应保持：before=' + afterDrag.sidebarW + ' reload=' + sReload.sidebarW);
+  }
+
+  // 8. 截图（展开状态）
+  try {
+    const png = await win.webContents.capturePage();
+    out.shot = path.join(UD, 'sidebar.png');
+    fs.writeFileSync(out.shot, png.toPNG());
+  } catch (e) {
+    out.shotError = String(e && e.message || e);
+  }
+
+  out.pass = out.fails.length === 0;
+  finish(out);
+}
+
+app.whenReady().then(main).catch((e) => finish({ error: String(e && e.stack || e), fails: ['fatal'] }));

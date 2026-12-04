@@ -162,12 +162,21 @@ body {
 
 body {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
     Roboto, Helvetica, Arial, sans-serif;
   background: var(--bg-app);
   color: var(--fg-app);
   overflow: hidden;
+}
+
+/* 右侧浏览器主体：占据侧边栏之外的全部宽度，内部仍按纵向排列工具栏/网页区。 */
+.app-main {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
 }
 
 /* ---------- 顶部工具栏 ---------- */
@@ -702,11 +711,168 @@ body.full-transparent .toolbar .icon {
   background: var(--toolbar-hover);
 }
 
+/* ---------- 侧边栏 ----------
+   侧边栏是 body 的第一层子元素，占据整个窗口高度（从最顶端到最底端）；
+   浏览器原有界面（工具栏/书签栏/标签栏/网页区）整体位于右侧 .app-main。
+   侧边栏默认展开、内容为空白页，方便后续往里放面板。
+   收起由 body.sidebar-collapsed 控制，工具栏最左按钮与侧边栏头部按钮都能切换。 */
+.sidebar {
+  flex: 0 0 var(--sidebar-width, 260px);
+  width: var(--sidebar-width, 260px);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--surface-bg);
+  border-right: 1px solid var(--surface-border);
+  transition: flex-basis 0.18s ease, width 0.18s ease;
+}
+
+body.sidebar-collapsed .sidebar {
+  flex-basis: 0;
+  width: 0;
+  border-right-width: 0;
+}
+
+/* 拖拽手柄：绝对定位在侧边栏右边缘，纵向填满窗口。
+   默认透明，鼠标移到边缘 6px 内或拖拽过程中才高亮，避免平时碍眼。 */
+.sidebar-resizer {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--sidebar-width, 260px) - 4px);
+  width: 8px;
+  z-index: 5;
+  cursor: col-resize;
+  -webkit-app-region: no-drag;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: left 0.18s ease;
+}
+
+body.sidebar-collapsed .sidebar-resizer {
+  left: 0;
+  pointer-events: none;
+  opacity: 0;
+}
+
+/* 拖拽过程中关掉过渡，宽度跟手；同时让手柄保持高亮 */
+body.sidebar-resizing .sidebar {
+  transition: none;
+}
+body.sidebar-resizing .sidebar-resizer {
+  transition: none;
+}
+
+.sidebar-resizer-grip {
+  width: 10px;
+  height: 44px;
+  border-radius: 4px;
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-secondary);
+  /* 常驻半可见，让用户知道这里能拖；hover/拖拽时完全显示 */
+  opacity: 0.55;
+  transition: opacity 0.12s ease;
+}
+
+.sidebar-resizer:hover .sidebar-resizer-grip,
+body.sidebar-resizing .sidebar-resizer-grip {
+  opacity: 1;
+}
+
+/* 拖宽时图标放大占满手柄，作为「正在调整」的视觉反馈 */
+.sidebar-resizer-grip .icon {
+  width: 12px;
+  height: 12px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 auto;
+  height: 38px;
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid var(--surface-head-border);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.sidebar-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-app);
+  white-space: nowrap;
+}
+
+.sidebar-collapse {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--fg-secondary);
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.sidebar-collapse:hover {
+  background: var(--hover-bg);
+  color: var(--fg-app);
+}
+
+.sidebar-collapse .icon {
+  width: 18px;
+  height: 18px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+/* 空白页：占满侧边栏剩余高度，背景与面板一致，暂不放置任何内容 */
+.sidebar-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: var(--surface-bg);
+}
+
+/* 工具栏里的侧边栏切换按钮与相邻导航按钮之间的分隔线 */
+.toolbar-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--toolbar-active);
+}
+
 /* ---------- 网页视图容器 ---------- */
 .webview-container {
   flex: 1 1 auto;
   position: relative;
   min-height: 0;
+  min-width: 0;
   background: var(--webview-bg);
 }
 
@@ -1726,10 +1892,18 @@ body.full-transparent .toolbar .icon {
 }
 
 /* ---------- 收藏夹弹出层（文件夹管理） ---------- */
+/* 收藏夹弹层要落在网页区一侧：侧边栏展开时整体右移其宽度，收起时回到左边缘。 */
+body {
+  --sidebar-current: var(--sidebar-width, 260px);
+}
+body.sidebar-collapsed {
+  --sidebar-current: 0px;
+}
+
 .bm-popover {
   position: fixed;
   top: calc(var(--chrome-h, 116px) - 24px);
-  left: 10px;
+  left: calc(var(--sidebar-current, 260px) + 10px);
   z-index: 60;
   width: min(420px, 92vw);
   max-height: calc(100vh - 120px);
