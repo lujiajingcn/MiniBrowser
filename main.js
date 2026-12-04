@@ -12,37 +12,12 @@ const { writeLine, writeErrLine } = require('./console-encoding');
  * stderr / stdout 都看不到（也没有终端可看），
  * 于是「双击后窗口一闪就没了」这类问题**完全无从排查**。
  *
- * 这里把未捕获异常与未处理的 Promise 拒绝写进
- * %TEMP%\minibrowser-start-error.log，至少留下堆栈。
+ * 逻辑已抽到 crash-guard.js（可单测）：把未捕获异常与未处理的 Promise
+ * 拒绝写进 %TEMP%\minibrowser-start-error.log。其中 Electron 内部的
+ * 「Render frame was disposed before WebFrameMain could be accessed」
+ * 是良性竞态，只记录不退出 —— 否则首次点微博「登录/注册」会闪退。
  */
-(function installCrashLogging() {
-  const LOG = (() => {
-    try {
-      return require('node:path').join(require('node:os').tmpdir(), 'minibrowser-start-error.log');
-    } catch (_) {
-      return null;
-    }
-  })();
-  const dump = (kind, detail) => {
-    if (!LOG) return;
-    try {
-      require('node:fs').appendFileSync(LOG,
-        '[' + kind + '] ' + detail + '\r\n');
-    } catch (_) {
-      /* ignore */
-    }
-  };
-  process.on('uncaughtException', (err) => {
-    dump('uncaughtException', (err && err.stack) || String(err));
-    // 记录后退出：带着不确定的状态继续跑更容易掩盖问题。
-    // 这里不用 app.quit() —— 此刻 app 可能还没 ready。
-    process.exit(1);
-  });
-  process.on('unhandledRejection', (reason) => {
-    dump('unhandledRejection',
-      (reason && reason.stack) || (reason && reason.message) || String(reason));
-  });
-})();
+require('./crash-guard').installCrashLogging();
 
 /**
  * ---------- 环境自愈：ELECTRON_RUN_AS_NODE ----------
@@ -705,10 +680,20 @@ app.on('web-contents-created', (event, contents) => {
   contents.setWindowOpenHandler((details) => {
     const url = (details && details.url) || '';
     if (/^https?:/i.test(url)) {
-      // webview 的 guest contents 通过 hostWebContents 找到宿主窗口
-      const host = contents.hostWebContents || contents;
-      const win = BrowserWindow.fromWebContents(host);
-      if (win) win.webContents.send('mb-open-in-tab', url);
+      // 转发给宿主窗口在新标签打开。
+      // 注意：微博登录按钮触发 window.open 时，guest 的 frame 往往正在销毁/重建，
+      // 此刻读 contents.hostWebContents 或向宿主 send 都可能抛
+      // 「Render frame was disposed before WebFrameMain could be accessed」。
+      // 弹窗转发是「尽力而为」，失败只影响这一个新标签，绝不能让异常冒泡到
+      // 全局处理器（否则用户看到的就是整个程序闪退）。
+      try {
+        const host = contents.hostWebContents || contents;
+        const win = BrowserWindow.fromWebContents(host);
+        if (win) win.webContents.send('mb-open-in-tab', url);
+      } catch (e) {
+        require('./crash-guard').dump('popup-forward-skipped',
+          (e && e.stack) || String(e));
+      }
     }
     return { action: 'deny' };
   });
