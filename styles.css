@@ -177,6 +177,11 @@ body {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  /* 工具栏断点按「内容区实际宽度」判断，而不是整个窗口宽度。
+     侧边栏展开时内容区会少掉 260px，旧写法按窗口宽度判断会误以为还够宽，
+     导致扩展按钮不换行、窗口控制按钮被挤到地址栏和搜索图标之间。 */
+  container-type: inline-size;
+  container-name: appmain;
 }
 
 /* ---------- 顶部工具栏 ---------- */
@@ -187,7 +192,10 @@ body {
   align-items: center;
   gap: 8px;
   row-gap: 4px;
-  padding: 6px 10px;
+  /* 右侧留出窗口控制按钮的位置（3×34 + 间距 + 边距），它们绝对定位在右上角，
+     不参与 flex 折行——否则一行放不下时会被 flex-wrap 挤到第二行去。 */
+  padding: 6px 116px 6px 10px;
+  position: relative;
   background: var(--toolbar-bg);
   color: var(--toolbar-fg);
   box-shadow: var(--toolbar-shadow);
@@ -204,20 +212,19 @@ body {
   row-gap: 4px;
 }
 
-/* 顺序：窄窗口下扩展按钮整体换到第二行，窗口控制按钮仍留在第一行最右。
-   顺序由 order 控制，不改动 DOM 结构（大量逻辑依赖这些元素 id）。 */
+/* 顺序：扩展按钮折行到第二行；窗口控制按钮绝对定位在右上角，
+   不参与 flex 折行，因此任何宽度下都固定在第一行最右。
+   顺序由 order 控制，不改 DOM 结构（大量逻辑依赖这些元素 id）。 */
 .nav-buttons {
   order: 0;
-  flex: 0 0 auto;
+  /* 允许收缩：内容区极窄时让内部按钮换行，而不是撑破工具栏右侧为窗口按钮预留的空间 */
+  flex: 0 1 auto;
+  min-width: 0;
 }
 .url-bar {
   order: 1;
   flex: 1 1 220px;
   min-width: 180px;
-}
-.win-controls {
-  order: 2;
-  flex: 0 0 auto;
 }
 .extra-buttons {
   order: 3;
@@ -280,11 +287,15 @@ body.full-transparent .toolbar .icon {
   -webkit-app-region: no-drag;
 }
 
-/* 窗口控制按钮组（最小化/最大化/关闭），停靠在最右侧 */
+/* 窗口控制按钮组（最小化/最大化/关闭），绝对定位钉在工具栏右上角。
+   不参与 flex-wrap：否则内容区刚好放不下整行时会被挤到第二行，
+   或夹在地址栏与扩展按钮之间；右侧预留的 padding 保证不与其它按钮重叠。 */
 .win-controls {
+  position: absolute;
+  top: 6px;
+  right: 10px;
   display: flex;
   gap: 2px;
-  margin-left: auto;
   /* 同样不可压缩：最小化/最大化/关闭被裁掉的话窗口就失控了 */
   flex: 0 0 auto;
   -webkit-app-region: no-drag;
@@ -483,21 +494,32 @@ body.full-transparent .toolbar .icon {
   flex: 0 0 auto;
 }
 
-/* ---------- 工具栏窄窗口适配 ----------
-   窗口变窄时不再隐藏/压扁图标，而是让整组扩展按钮换到第二行，
-   行内再自动折行。窗口控制按钮始终留在第一行最右侧，保证随时可关闭窗口。
+/* ---------- 工具栏窄内容区适配 ----------
+   内容区（扣掉侧边栏）变窄时不再隐藏/压扁图标，而是让整组扩展按钮换到
+   第二行，行内再自动折行。窗口控制按钮始终留在第一行最右侧，保证随时可关闭窗口。
 
-   之前的实现会在 760/660px 依次隐藏 home/find/zoom/devtools，
-   再在更窄时把按钮压到 0 宽 —— 表现为图标重叠、点不到。现在全部保留。 */
-@media (max-width: 980px) {
+   断点用 @container appmain 而不是 @media：侧边栏展开会占掉宽度，
+   按窗口宽度判断会误以为还够宽，导致扩展按钮不换行、窗口按钮被挤到中间。 */
+@container appmain (max-width: 980px) {
   .extra-buttons {
-    /* 独占一行：第一行只放导航 / 地址栏 / 窗口控制 */
+    /* 独占一行：第一行只放导航 / 地址栏（窗口按钮绝对定位在最右） */
     flex: 1 1 100%;
   }
 }
 
 @media (max-width: 560px) {
-  /* 极窄窗口：收紧间距与按钮尺寸，让折行后的图标也能多放几个。
+  /* 极窄窗口侧边栏不占空间：360px 窗口若侧边栏仍展开 260px，
+     内容区只剩 86px，连窗口控制按钮都放不下。此处强制收起，
+     避免工具栏按钮被挤到重叠；窗口变宽后自动恢复用户的展开状态。 */
+  .sidebar {
+    flex-basis: 0 !important;
+    width: 0 !important;
+    border-right-width: 0 !important;
+  }
+  .sidebar-resizer {
+    display: none !important;
+  }
+  /* 收紧间距与按钮尺寸，让折行后的图标也能多放几个。
      所有按钮仍然保留，不隐藏任何功能。 */
   .nav-buttons,
   .extra-buttons {
@@ -505,7 +527,8 @@ body.full-transparent .toolbar .icon {
   }
   .toolbar {
     gap: 4px;
-    padding: 6px 6px;
+    /* 右侧预留同步收窄：3×30 + 间距 + right:10px 边距 */
+    padding: 6px 106px 6px 6px;
   }
   .toolbar button {
     width: 30px;
@@ -527,7 +550,8 @@ body.full-transparent .toolbar .icon {
      窗口控制与图标压到 22px，配合上面的多行折行保证全部按钮可见。 */
   .toolbar {
     gap: 2px;
-    padding: 6px 2px;
+    /* 右侧预留同步收窄：3×22 + 间距 + right:10px 边距 */
+    padding: 6px 80px 6px 2px;
   }
   .toolbar button,
   .win-btn {

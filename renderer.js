@@ -4907,17 +4907,24 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
 (function syncChromeHeight() {
   const root = document.documentElement;
   const webviewContainer = document.getElementById('webview-container');
-  const anchors = ['.toolbar', '#bookmarks-bar', '#tab-bar']
-    .map((sel) => document.querySelector(sel))
+  const anchors = ['.toolbar', '#bookmarks-bar', '#tab-bar', webviewContainer]
     .filter(Boolean);
   if (!webviewContainer || !anchors.length) return;
 
   let raf = 0;
+  let settleTimer = 0;
+  const apply = () => {
+    const top = Math.round(webviewContainer.getBoundingClientRect().top);
+    if (top > 0) root.style.setProperty('--chrome-h', top + 'px');
+  };
   const update = () => {
     cancelAnimationFrame(raf);
+    clearTimeout(settleTimer);
     raf = requestAnimationFrame(() => {
-      const top = Math.round(webviewContainer.getBoundingClientRect().top);
-      if (top > 0) root.style.setProperty('--chrome-h', top + 'px');
+      apply();
+      // 侧边栏收起/展开有 0.18s 过渡，窄窗口断点切换时布局会二次变化；
+      // 过渡结束后再复查一次，避免浮层定位用到中间态的旧值。
+      settleTimer = setTimeout(apply, 220);
     });
   };
 
