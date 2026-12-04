@@ -76,9 +76,17 @@ check('webview 转发完整选中文字与来源', () => {
   assert.match(webSrc, /pageUrl:/);
   assert.match(webSrc, /pageTitle:/);
 });
-check('preload 暴露 saveTextClip / revealTextClip', () => {
+check('preload 暴露文字收藏面板接口', () => {
   assert.match(preloadSrc, /saveTextClip:/);
+  assert.match(preloadSrc, /listTextClips:/);
+  assert.match(preloadSrc, /readTextClip:/);
   assert.match(preloadSrc, /revealTextClip:/);
+  assert.match(preloadSrc, /deleteTextClip:/);
+});
+check('renderer 实现文字收藏面板与正文视图', () => {
+  assert.match(rendererSrc, /function renderTextClips\(/);
+  assert.match(rendererSrc, /function openTextClip\(/);
+  assert.match(rendererSrc, /showPanel\(textClipsPanel\)/);
 });
 check('main.js 注册 setupTextClips', () => {
   assert.match(mainSrc, /setupTextClips\(\)/);
@@ -152,6 +160,68 @@ if (!isElectron) {
       assert.strictEqual(a.ok, true);
       assert.strictEqual(b.ok, true);
       assert.notStrictEqual(a.file, b.file);
+    });
+
+    console.log('=== 4. 面板读取链路 ===');
+    // 脏文件：损坏 JSON、空文件、非 JSON 都不得出现在列表里
+    fs.writeFileSync(path.join(DIR, 'broken.json'), '{not json');
+    fs.writeFileSync(path.join(DIR, 'empty.json'), '');
+    let lastSaved = null;
+    check('扫描只列出有效收藏', () => {
+      const r = tc.listTextClips();
+      assert.strictEqual(r.ok, true, r.error);
+      assert.strictEqual(path.resolve(r.dir), path.resolve(DIR));
+      const names = r.files.map((f) => path.basename(f.path));
+      assert.ok(names.includes(path.basename(saved.file)));
+      assert.ok(!names.includes('broken.json'));
+      assert.ok(!names.includes('empty.json'));
+      assert.ok(!names.includes('a.txt'));
+      assert.ok(r.files[0].preview && r.files[0].preview.length <= 141);
+      lastSaved = r.files[0];
+    });
+    check('按保存时间倒序', () => {
+      const r = tc.listTextClips();
+      const stamp = (f) => Date.parse(f.savedAt || '') || f.mtime;
+      for (let i = 1; i < r.files.length; i++) {
+        assert.ok(stamp(r.files[i - 1]) >= stamp(r.files[i]));
+      }
+    });
+    check('按需读取完整正文', () => {
+      const r = tc.readTextClip(saved.file);
+      assert.strictEqual(r.ok, true, r.error);
+      assert.strictEqual(r.text, sample);
+      assert.strictEqual(r.url, 'https://weibo.com/u/123');
+      assert.strictEqual(r.title, '微博 - 首页');
+    });
+    check('读取拒绝目录外路径', () => {
+      assert.strictEqual(tc.readTextClip('C:/Windows/win.ini').ok, false);
+    });
+    check('读取拒绝目录本身', () => {
+      assert.strictEqual(tc.readTextClip(DIR).ok, false);
+    });
+    check('读取拒绝损坏 JSON', () => {
+      assert.strictEqual(tc.readTextClip(path.join(DIR, 'broken.json')).ok, false);
+    });
+
+    console.log('=== 5. 删除（回收站） ===');
+    const rejOutside = await tc.deleteTextClip('C:/Windows/win.ini');
+    check('删除拒绝目录外路径', () => {
+      assert.strictEqual(rejOutside.ok, false);
+    });
+    const rejNonJson = await tc.deleteTextClip(path.join(DIR, 'a.txt'));
+    check('删除拒绝非 JSON', () => {
+      assert.strictEqual(rejNonJson.ok, false);
+    });
+    // check() 是同步的，异步删除单独 await 并断言
+    const target = lastSaved && lastSaved.path ? lastSaved.path : saved.file;
+    const del = await tc.deleteTextClip(target);
+    check('删除成功且原路径消失', () => {
+      assert.strictEqual(del.ok, true, del.error);
+      assert.strictEqual(fs.existsSync(target), false);
+    });
+    check('删除后扫描不再列出', () => {
+      const names = tc.listTextClips().files.map((f) => f.path);
+      assert.ok(!names.includes(target));
     });
 
     fs.rmSync(DIR, { recursive: true, force: true });

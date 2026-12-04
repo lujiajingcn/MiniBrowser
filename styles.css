@@ -1162,6 +1162,109 @@ body.full-transparent .toolbar .icon {
   color: #ff9b8e;
 }
 
+/* ---------- 文字收藏面板 ---------- */
+.text-clips-panel {
+  position: absolute;
+  top: 116px;
+  right: 12px;
+  width: 440px;
+  max-height: 66%;
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px var(--surface-shadow);
+  display: flex;
+  flex-direction: column;
+  z-index: 17;
+  overflow: hidden;
+}
+
+.text-clips-panel.hidden,
+.text-clips-panel .saved-pages-list.hidden,
+.tc-detail.hidden {
+  display: none;
+}
+
+.text-clips-panel .saved-pages-list {
+  flex: 1;
+  min-height: 0;
+}
+
+.tc-detail {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.tc-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--divider);
+}
+
+.tc-detail-head button {
+  border: none;
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-fg);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tc-detail-head button:hover {
+  background: var(--btn-ghost-hover-bg);
+  color: var(--btn-ghost-hover-fg);
+}
+
+.tc-detail-head span {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-app);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tc-detail-meta {
+  padding: 5px 12px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--divider);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tc-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--fg-app);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.tc-detail-actions {
+  margin-top: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--divider);
+  flex-wrap: wrap;
+}
+
+.tc-detail-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* 工具栏下载按钮上的「进行中数量」角标 */
 .toolbar .extra-buttons #downloads {
   position: relative;
@@ -1310,6 +1413,7 @@ body.full-transparent .toolbar .icon {
 .history-panel,
 .downloads-panel,
 .saved-pages-panel,
+.text-clips-panel,
 .settings-panel,
 .bm-popover,
 .video-picker,

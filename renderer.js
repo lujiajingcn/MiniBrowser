@@ -59,6 +59,21 @@ const savedPagesList = document.getElementById('saved-pages-list');
 const savedPagesRefreshBtn = document.getElementById('saved-pages-refresh');
 const savedPagesDirBtn = document.getElementById('saved-pages-dir');
 const savedPagesDirPath = document.getElementById('saved-pages-dirpath');
+const textClipsBtn = document.getElementById('text-clips');
+const textClipsPanel = document.getElementById('text-clips-panel');
+const textClipsList = document.getElementById('text-clips-list');
+const textClipsRefreshBtn = document.getElementById('text-clips-refresh');
+const textClipsDirBtn = document.getElementById('text-clips-dir');
+const textClipsDirPath = document.getElementById('text-clips-dirpath');
+const textClipsDetail = document.getElementById('text-clips-detail');
+const textClipsBackBtn = document.getElementById('text-clips-back');
+const textClipsDetailTitle = document.getElementById('text-clips-detail-title');
+const textClipsDetailMeta = document.getElementById('text-clips-detail-meta');
+const textClipsDetailBody = document.getElementById('text-clips-detail-body');
+const textClipsOpenSourceBtn = document.getElementById('text-clips-open-source');
+const textClipsCopyBtn = document.getElementById('text-clips-copy');
+const textClipsLocateBtn = document.getElementById('text-clips-locate');
+const textClipsDeleteBtn = document.getElementById('text-clips-delete');
 const eraserBtn = document.getElementById('eraser');
 const setImportBookmarksBtn = document.getElementById('set-import-bookmarks');
 const setExportBookmarksBtn = document.getElementById('set-export-bookmarks');
@@ -3035,6 +3050,206 @@ savedPagesDirBtn.addEventListener('click', async (e) => {
   }
 });
 
+// ---------- 文字收藏（选中文字的 JSON 存档） ----------
+// 列表只拿预览，正文由 readTextClip 按需读取；点击条目在面板内显示纯文本正文。
+let currentTextClip = null;
+
+function showTextClipsList() {
+  currentTextClip = null;
+  if (textClipsDetail) textClipsDetail.classList.add('hidden');
+  if (textClipsList) textClipsList.classList.remove('hidden');
+}
+
+function textClipPlaceholder(text) {
+  if (!textClipsList) return;
+  const li = document.createElement('li');
+  li.className = 'saved-page-empty';
+  li.textContent = text;
+  textClipsList.appendChild(li);
+}
+
+async function renderTextClips() {
+  if (!textClipsList) return;
+  showTextClipsList();
+  textClipsList.innerHTML = '';
+  textClipPlaceholder('扫描中…');
+
+  if (!window.electronAPI || !window.electronAPI.listTextClips) {
+    textClipsList.innerHTML = '';
+    textClipPlaceholder('当前环境不支持查看文字收藏');
+    return;
+  }
+
+  let res;
+  try {
+    res = await window.electronAPI.listTextClips();
+  } catch (e) {
+    textClipsList.innerHTML = '';
+    textClipPlaceholder('扫描失败：' + ((e && e.message) || e));
+    return;
+  }
+
+  textClipsDirPath.textContent = res && res.dir ? res.dir : '';
+  textClipsDirPath.title = res && res.dir ? res.dir : '';
+  textClipsList.innerHTML = '';
+
+  if (!res || !res.ok) {
+    textClipPlaceholder('扫描失败：' + ((res && res.error) || '未知错误'));
+    return;
+  }
+  if (!res.files || !res.files.length) {
+    textClipPlaceholder('还没有文字收藏。在网页里选中文字，右键选「收藏…」即可存到这里。');
+    return;
+  }
+
+  res.files.forEach((rec) => {
+    const li = document.createElement('li');
+    li.className = 'saved-page-item';
+    li.title = rec.path || '';
+
+    const name = document.createElement('div');
+    name.className = 'sp-name';
+    name.textContent = rec.title || rec.name;
+    li.appendChild(name);
+
+    const meta = document.createElement('div');
+    meta.className = 'sp-meta';
+    meta.textContent = [rec.timeText, '文字收藏'].filter(Boolean).join(' · ');
+    li.appendChild(meta);
+
+    const preview = document.createElement('div');
+    preview.className = 'sp-source';
+    preview.textContent = rec.preview || '';
+    li.appendChild(preview);
+
+    li.addEventListener('click', () => openTextClip(rec));
+    textClipsList.appendChild(li);
+  });
+}
+
+async function openTextClip(rec) {
+  if (!window.electronAPI || !window.electronAPI.readTextClip) {
+    toast('当前环境不支持读取文字收藏');
+    return;
+  }
+  let r;
+  try {
+    r = await window.electronAPI.readTextClip(rec.path);
+  } catch (e) {
+    toast('读取失败：' + ((e && e.message) || e));
+    return;
+  }
+  if (!r || !r.ok) {
+    toast('读取失败：' + ((r && r.error) || '未知错误'));
+    return;
+  }
+
+  currentTextClip = {
+    path: rec.path,
+    name: rec.name,
+    timeText: rec.timeText || '',
+    url: r.url || '',
+    title: r.title || '',
+    text: r.text || ''
+  };
+  if (textClipsList) textClipsList.classList.add('hidden');
+  if (textClipsDetail) textClipsDetail.classList.remove('hidden');
+  textClipsDetailTitle.textContent = currentTextClip.title || currentTextClip.name;
+  textClipsDetailTitle.title = textClipsDetailTitle.textContent;
+  textClipsDetailMeta.textContent = [currentTextClip.timeText, currentTextClip.name]
+    .filter(Boolean)
+    .join(' · ');
+  textClipsDetailBody.textContent = currentTextClip.text;
+  textClipsOpenSourceBtn.disabled = !currentTextClip.url;
+  textClipsOpenSourceBtn.title = currentTextClip.url || '这条收藏没有来源网址';
+}
+
+textClipsBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  renderTextClips();
+  showPanel(textClipsPanel);
+});
+
+textClipsRefreshBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  renderTextClips();
+});
+
+textClipsDirBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const dir = textClipsDirPath.textContent;
+  if (!dir || !window.electronAPI || !window.electronAPI.revealTextClip) return;
+  try {
+    const r = await window.electronAPI.revealTextClip(dir);
+    if (r && r.ok === false) toast('打开目录失败：' + (r.error || '未知错误'));
+  } catch (err) {
+    toast('打开目录失败：' + ((err && err.message) || err));
+  }
+});
+
+textClipsBackBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  showTextClipsList();
+});
+
+textClipsOpenSourceBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (currentTextClip && currentTextClip.url) createTab(currentTextClip.url);
+});
+
+textClipsCopyBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  if (!currentTextClip || !currentTextClip.text) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(currentTextClip.text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = currentTextClip.text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast('已复制正文');
+  } catch (err) {
+    toast('复制失败：' + ((err && err.message) || err));
+  }
+});
+
+textClipsLocateBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  if (!currentTextClip || !window.electronAPI || !window.electronAPI.revealTextClip) return;
+  try {
+    const r = await window.electronAPI.revealTextClip(currentTextClip.path);
+    if (r && r.ok === false) toast('定位失败：' + (r.error || '未知错误'));
+  } catch (err) {
+    toast('定位失败：' + ((err && err.message) || err));
+  }
+});
+
+textClipsDeleteBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  if (!currentTextClip || !window.electronAPI || !window.electronAPI.deleteTextClip) return;
+  if (!window.confirm('删除文字收藏「' + (currentTextClip.title || currentTextClip.name) + '」？\n文件会移入回收站，可恢复。')) return;
+  textClipsDeleteBtn.disabled = true;
+  try {
+    const r = await window.electronAPI.deleteTextClip(currentTextClip.path);
+    if (r && r.ok) {
+      toast('已移入回收站：' + (currentTextClip.title || currentTextClip.name));
+      renderTextClips();
+    } else {
+      toast('删除失败：' + ((r && r.error) || '未知错误'));
+    }
+  } catch (err) {
+    toast('删除失败：' + ((err && err.message) || err));
+  } finally {
+    textClipsDeleteBtn.disabled = false;
+  }
+});
+
 // ---------- 下载管理 ----------
 const downloadsMap = new Map(); // id -> 下载记录
 
@@ -3348,7 +3563,7 @@ function openUrlFromPage(url) {
 
 // 浮层面板互斥：打开一个时收起其它
 function showPanel(panel) {
-  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel].forEach((p) => {
+  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, textClipsPanel].forEach((p) => {
     if (p !== panel) p.classList.add('hidden');
   });
   panel.classList.toggle('hidden');
@@ -3360,7 +3575,7 @@ function showPanel(panel) {
 // mb-page-pointer-down 转发到这里。三个面板共用 showPanel 做互斥，
 // 关闭行为也应一致（都只是加 hidden，不需要额外清理）。
 function closePanelsOnOutsideClick() {
-  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel].forEach((p) => {
+  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel, textClipsPanel].forEach((p) => {
     if (p) p.classList.add('hidden');
   });
 }

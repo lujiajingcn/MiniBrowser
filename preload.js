@@ -84,9 +84,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   listSavedPages: () => ipcRenderer.invoke('mb-saved-pages-list'),
   revealSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-reveal', filePath),
   deleteSavedPage: (filePath) => ipcRenderer.invoke('mb-saved-pages-delete', filePath),
-  // 文字收藏：把选中文字以 JSON 文件保存到程序同级 TextClips/ 目录
+  // 文字收藏：保存 JSON 到程序同级 TextClips/，列出/按需读取正文/定位/删除（回收站）
   saveTextClip: (payload) => ipcRenderer.invoke('mb-text-clip-save', payload),
+  listTextClips: () => ipcRenderer.invoke('mb-text-clip-list'),
+  readTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-read', filePath),
   revealTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-reveal', filePath),
+  deleteTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-delete', filePath),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口
