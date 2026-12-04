@@ -48,10 +48,30 @@ const MASTER = [
   'v1080/index.m3u8'
 ].join('\n');
 const MEDIA = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXTINF:2.0,', '/hls/seg-1.ts', '#EXT-X-ENDLIST'].join('\n');
+// DASH 清单：两条视频 Representation + 一条音频 Representation（只验证 UI，不需要真分片）
+const MPD = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT6.0S">
+  <Period id="0">
+    <AdaptationSet contentType="video" mimeType="video/mp4">
+      <Representation id="v360" bandwidth="400000" width="640" height="360" codecs="avc1.42e01e">
+        <SegmentTemplate timescale="12800" initialization="init-v360.m4s" media="seg-v360-$Number$.m4s" startNumber="1" />
+      </Representation>
+      <Representation id="v1080" bandwidth="2400000" width="1920" height="1080" codecs="avc1.640028">
+        <SegmentTemplate timescale="12800" initialization="init-v1080.m4s" media="seg-v1080-$Number$.m4s" startNumber="1" />
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet contentType="audio" mimeType="audio/mp4">
+      <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2">
+        <SegmentTemplate timescale="44100" initialization="init-a128.m4s" media="seg-a128-$Number$.m4s" startNumber="1" />
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
 const PAGE = `<!doctype html><meta charset="utf-8"><title>清晰度面板诊断页</title>
 <script>
   fetch('/hls/master.m3u8');
   var x = new XMLHttpRequest(); x.open('GET','/hls/master.m3u8?via=xhr'); x.send();
+  fetch('/dash/manifest.mpd');
 </script>`;
 
 function startServer() {
@@ -65,6 +85,7 @@ function startServer() {
       if (url === '/') return send('text/html; charset=utf-8', PAGE);
       if (url === '/hls/master.m3u8') return send('application/vnd.apple.mpegurl', MASTER);
       if (/^\/hls\/v(360|1080)\/index\.m3u8$/.test(url)) return send('application/vnd.apple.mpegurl', MEDIA);
+      if (url === '/dash/manifest.mpd') return send('application/dash+xml', MPD);
       res.writeHead(404);
       res.end('nope');
     });
@@ -160,6 +181,13 @@ async function main() {
   ok('列出 360p 变体', has360, JSON.stringify(panel.items));
   ok('标签里带码率信息', panel.items.some((i) => /Mbps|Kbps/.test(i.kind)), JSON.stringify(panel.items));
   ok('副标题说明数量', /可下载源/.test(panel.sub), panel.sub);
+
+  console.log('[2b] DASH 分轨候选');
+  const dashItems = panel.items.filter((i) => /DASH/.test(i.kind));
+  ok('面板列出 DASH 条目', dashItems.length >= 2, JSON.stringify(panel.items));
+  ok('DASH 列出 1080p 档', dashItems.some((i) => /1080p/.test(i.kind)), JSON.stringify(dashItems));
+  ok('DASH 列出 360p 档', dashItems.some((i) => /360p/.test(i.kind)), JSON.stringify(dashItems));
+  ok('DASH 条目说明分轨合并', panel.items.some((i) => /分轨/.test(i.meta)), JSON.stringify(panel.items));
 
   console.log('[3] 面板排版不溢出');
   const layout = await wc.executeJavaScript(`(function(){

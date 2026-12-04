@@ -37,27 +37,12 @@ function originOf(u) {
 }
 
 /**
- * 构造 ffmpeg 参数：所有视频统一产出 MP4（默认 -c copy 无损且快）。
+ * 由 descriptor 构造「请求头部分」：UA + 需要额外发送的头。
+ * 抽出来是为了让单流下载（buildFfmpegArgs）与分轨下载（buildTrackArgs）共用同一套鉴权逻辑。
  *
- * 【顺序很重要】-user_agent / -headers / -http_proxy 等「输入选项」一律放在 -i <url> 之前；
- * 放到 -i 之后会被 ffmpeg 当作输出文件的选项而**静默丢弃**（不报错，但请求里没有这些头），
- * 导致带防盗链校验的站点 403。参见下方 buildFfmpegArgs 内的注释与单测 [9]。
- *
- * @param {string} url       视频源地址（直链 mp4 或 HLS 的 .m3u8）
- * @param {string} outPath   输出 .mp4 路径
- * @param {object} descriptor 可选：{ referer, pageUrl, ua, cookie, extraHeaders } 用于构造请求头
- *   referer / pageUrl 会被归一化为 origin（scheme://host[:port]）后作为 Referer + Origin 发送；
- *   cookie 是主进程从 session 里取到的该域 Cookie（登录态站点没有它就是 403）；
- *   extraHeaders 是嗅探到的原请求头（数组 [{name,value}] 或对象），用于复现特殊校验头。
- * @param {string} proxy     可选：已解析的代理 host:port
- * @param {object} options   可选：
- *   reencode=false（默认）：-c copy 直接转封装，无损、秒级完成；
- *   reencode=true：源编码无法塞进 MP4（典型是 webm 的 VP9/Opus）时，重编码为 H.264 + AAC。
- *   startSeconds > 0：在**输入侧**插入 `-ss`，从源时间轴的该秒数继续下载（暂停后恢复）。
- * @returns {string[]} ffmpeg 参数数组
+ * @returns {{ua: string, headers: string[]}}
  */
-function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
-  const opts = options || {};
+function buildRequestHeaders(descriptor) {
   const ua = (descriptor && descriptor.ua) || 'Mozilla/5.0';
   const headers = [];
 
@@ -93,22 +78,52 @@ function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
     else if (typeof src === 'object') Object.keys(src).forEach((k) => push(k, src[k]));
   }
 
-  // 【关键】输入相关的选项（-user_agent / -headers / -http_proxy / -ss）必须出现在 -i <url> **之前**。
-  // ffmpeg 的选项绑定规则是「作用于其后第一次出现的文件」，放在 -i 之后会被当成**输出**文件的
-  // 选项而被静默忽略——表现是请求里既没有 Referer/Origin，UA 也仍是 ffmpeg 默认的 Lavf/xxx，
-  // 于是被做了防盗链校验的 CDN 直接返回 403（实测：同一 URL，curl / node fetch 均 200，ffmpeg 403）。
+  return { ua, headers };
+}
+
+/**
+ * 构造「输入侧」参数：`-y` + UA / 请求头 / 代理 / 输入侧 -ss + `-i <url>`。
+ *
+ * 【顺序很重要】-user_agent / -headers / -http_proxy 等「输入选项」一律放在 -i <url> 之前；
+ * 放到 -i 之后会被 ffmpeg 当作输出文件的选项而**静默丢弃**（不报错，但请求里没有这些头），
+ * 导致带防盗链校验的站点 403。
+ * -ss 同样是输入侧选项：放在 -i 之前 = 输入 seek（快、精确到关键帧），放在 -i 之后 = 输出 seek
+ * （会把 -ss 秒之前的内容也写进输出，等于没跳过）。暂停恢复正是靠它把断点之后的内容
+ * 单独写进一个分段文件，再由 concat 拼回去。
+ */
+function buildInputArgs(url, descriptor, proxy, opts) {
+  const { ua, headers } = buildRequestHeaders(descriptor);
   // 另：UA 用 -user_agent 而非写进 -headers —— 后者不会覆盖默认 UA，会发出两个 User-Agent 头。
   const args = ['-y'];
   args.push('-user_agent', ua);
   if (headers.length) args.push('-headers', headers.join('\r\n'));
   if (proxy) args.push('-http_proxy', withScheme(proxy));
-  // -ss 同样是输入侧选项：放在 -i 之前 = 输入 seek（快、精确到关键帧），
-  // 放在 -i 之后 = 输出 seek（会把 -ss 秒之前的内容也写进输出，等于没跳过）。
-  // 暂停恢复正是靠它把断点之后的内容单独写进一个分段文件，再由 concat 拼回去。
-  if (typeof opts.startSeconds === 'number' && opts.startSeconds > 0) {
+  if (opts && typeof opts.startSeconds === 'number' && opts.startSeconds > 0) {
     args.push('-ss', formatSeekTime(opts.startSeconds));
   }
   args.push('-i', url);
+  return args;
+}
+
+/**
+ * 构造 ffmpeg 参数：所有视频统一产出 MP4（默认 -c copy 无损且快）。
+ *
+ * @param {string} url       视频源地址（直链 mp4 或 HLS 的 .m3u8）
+ * @param {string} outPath   输出 .mp4 路径
+ * @param {object} descriptor 可选：{ referer, pageUrl, ua, cookie, extraHeaders } 用于构造请求头
+ *   referer / pageUrl 会被归一化为 origin（scheme://host[:port]）后作为 Referer + Origin 发送；
+ *   cookie 是主进程从 session 里取到的该域 Cookie（登录态站点没有它就是 403）；
+ *   extraHeaders 是嗅探到的原请求头（数组 [{name,value}] 或对象），用于复现特殊校验头。
+ * @param {string} proxy     可选：已解析的代理 host:port
+ * @param {object} options   可选：
+ *   reencode=false（默认）：-c copy 直接转封装，无损、秒级完成；
+ *   reencode=true：源编码无法塞进 MP4（典型是 webm 的 VP9/Opus）时，重编码为 H.264 + AAC。
+ *   startSeconds > 0：在**输入侧**插入 `-ss`，从源时间轴的该秒数继续下载（暂停后恢复）。
+ * @returns {string[]} ffmpeg 参数数组
+ */
+function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
+  const opts = options || {};
+  const args = buildInputArgs(url, descriptor, proxy, opts);
 
   if (opts.reencode) {
     // 兜底路径：无法 -c copy 进 MP4 的源重编码为 MP4 兼容编码。
@@ -131,6 +146,69 @@ function buildFfmpegArgs(url, outPath, descriptor, proxy, options) {
   }
   // faststart：把 moov 移到文件头，边下边播体验更好（对 -c copy 只是重写索引，开销很小）
   args.push('-movflags', '+faststart', outPath);
+  return args;
+}
+
+/**
+ * 构造「只取一条流」的 ffmpeg 参数 —— DASH 分轨下载用。
+ *
+ * DASH 的高码率视频普遍音视频分离（视频一条 Representation、音频另一条），
+ * 因此要分别下两条轨道再合成。`-map 0:<idx>` 里的 idx 来自 ffprobe 对 MPD 的枚举
+ * （见 video-dash.js），按 Representation ID 精确匹配，避免「下到的不是用户选的那一档」。
+ *
+ * @param {string} url       MPD 地址
+ * @param {string} outPath   该轨道的输出路径（.mp4 / .m4a）
+ * @param {object} descriptor 同 buildFfmpegArgs
+ * @param {string} proxy
+ * @param {object} options
+ *   mapSpec：必填，`0:<流索引>`（ffprobe 枚举得到）；缺省时按 trackKind 退化为 0:v:0 / 0:a:0
+ *   trackKind：'video' | 'audio'，决定重编码时用哪套编码器
+ *   reencode：是否重编码（默认 -c copy）
+ *   startSeconds：输入侧 -ss（暂停后恢复）
+ * @returns {string[]}
+ */
+function buildTrackArgs(url, outPath, descriptor, proxy, options) {
+  const opts = options || {};
+  const kind = opts.trackKind === 'audio' ? 'audio' : 'video';
+  const args = buildInputArgs(url, descriptor, proxy, opts);
+  const spec = opts.mapSpec || (kind === 'audio' ? '0:a:0' : '0:v:0');
+  args.push('-map', spec);
+  if (opts.reencode) {
+    if (kind === 'audio') args.push('-c:a', 'aac', '-b:a', '192k');
+    else args.push('-c:v', 'libx264', '-preset', 'veryfast');
+  } else {
+    args.push('-c', 'copy');
+  }
+  // 单条轨道里不会有字幕/数据流，但保留 -sn -dn 以防某条 Representation 里夹带
+  args.push('-sn', '-dn', '-strict', '-2', '-movflags', '+faststart', outPath);
+  return args;
+}
+
+/**
+ * 构造「把视频轨与音频轨合成成品」的 ffmpeg 参数（mux 阶段）。
+ *
+ * 两条轨道都是本地文件，纯封装操作：默认 `-c copy` 不重编码（无损、秒级完成）。
+ *
+ * @param {string} videoPath 视频轨文件（必填）
+ * @param {string} audioPath 音频轨文件；为空表示该视频没有音轨，直接把视频轨当成品
+ * @param {string} outPath   成品路径
+ * @param {object} [options] { reencode }
+ * @returns {string[]}
+ */
+function buildMuxArgs(videoPath, audioPath, outPath, options) {
+  const opts = options || {};
+  if (!videoPath) throw new Error('缺少视频轨');
+  const args = ['-y', '-i', String(videoPath)];
+  if (audioPath) args.push('-i', String(audioPath));
+  args.push('-map', '0:v:0');
+  if (audioPath) args.push('-map', '1:a:0');
+  if (opts.reencode) {
+    args.push('-c:v', 'libx264', '-preset', 'veryfast');
+    if (audioPath) args.push('-c:a', 'aac', '-b:a', '192k');
+  } else {
+    args.push('-c', 'copy');
+  }
+  args.push('-sn', '-dn', '-strict', '-2', '-movflags', '+faststart', String(outPath));
   return args;
 }
 
@@ -207,6 +285,8 @@ function buildConcatArgs(parts, outPath, options) {
   // 调用方用 ffprobe 探测每段；全部无音轨时改走纯视频 concat。
   const audioModes = Array.isArray(opts.audioModes) ? opts.audioModes : null;
   const videoOnly = !!audioModes && audioModes.length > 0 && audioModes.every((m) => m === false);
+  // DASH 分轨下载时，音频轨自己的分段要单独拼：只有音频流，不能走上面的 v/a 双流 concat。
+  const audioOnly = !!opts.audioOnly && !videoOnly;
 
   const args = ['-y'];
   list.forEach((p) => args.push('-i', String(asEntry(p).path)));
@@ -221,24 +301,28 @@ function buildConcatArgs(parts, outPath, options) {
     const trim = i === 0 ? 0 : e.trimHead;
     const head = trim > 0 ? 'trim=start=' + trim.toFixed(3) + ',' : 'trim=start=0,';
     const ahead = trim > 0 ? 'atrim=start=' + trim.toFixed(3) + ',' : 'atrim=start=0,';
-    chains.push('[' + i + ':v]' + head + 'setpts=PTS-STARTPTS[' + v + ']');
-    if (videoOnly) {
-      labels.push('[' + v + ']');
-    } else {
-      chains.push('[' + i + ':a]' + ahead + 'asetpts=PTS-STARTPTS[' + a + ']');
-      labels.push('[' + v + '][' + a + ']');
-    }
+    if (!audioOnly) chains.push('[' + i + ':v]' + head + 'setpts=PTS-STARTPTS[' + v + ']');
+    if (!videoOnly) chains.push('[' + i + ':a]' + ahead + 'asetpts=PTS-STARTPTS[' + a + ']');
+    if (audioOnly) labels.push('[' + a + ']');
+    else if (videoOnly) labels.push('[' + v + ']');
+    else labels.push('[' + v + '][' + a + ']');
   });
-  chains.push(videoOnly
-    ? labels.join('') + 'concat=n=' + list.length + ':v=1:a=0[v]'
-    : labels.join('') + 'concat=n=' + list.length + ':v=1:a=1[v][a]');
-  args.push('-filter_complex', chains.join(';'), '-map', '[v]');
-  if (!videoOnly) args.push('-map', '[a]');
+  if (audioOnly) {
+    chains.push(labels.join('') + 'concat=n=' + list.length + ':v=0:a=1[a]');
+    args.push('-filter_complex', chains.join(';'), '-map', '[a]');
+  } else if (videoOnly) {
+    chains.push(labels.join('') + 'concat=n=' + list.length + ':v=1:a=0[v]');
+    args.push('-filter_complex', chains.join(';'), '-map', '[v]');
+  } else {
+    chains.push(labels.join('') + 'concat=n=' + list.length + ':v=1:a=1[v][a]');
+    args.push('-filter_complex', chains.join(';'), '-map', '[v]', '-map', '[a]');
+  }
 
   // filter 必须解码，所以无论分段原本是 -c copy 还是重编码产物，拼接统一重编码为
   // H.264 + AAC（opts.reencode 因此不再影响参数，保留仅为接口兼容）。
-  args.push('-c:v', 'libx264', '-preset', 'veryfast');
-  if (videoOnly) args.push('-an');
+  if (!audioOnly) args.push('-c:v', 'libx264', '-preset', 'veryfast');
+  if (audioOnly) args.push('-c:a', 'aac', '-b:a', '192k');
+  else if (videoOnly) args.push('-an');
   else args.push('-c:a', 'aac', '-b:a', '192k');
   args.push('-sn', '-dn', '-movflags', '+faststart', outPath);
   return { args, listFile: '' };
@@ -271,7 +355,11 @@ module.exports = {
   parseProxyResult,
   withScheme,
   originOf,
+  buildRequestHeaders,
+  buildInputArgs,
   buildFfmpegArgs,
+  buildTrackArgs,
+  buildMuxArgs,
   buildConcatArgs,
   formatSeekTime,
   resumePointFrom,

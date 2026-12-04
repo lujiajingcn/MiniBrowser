@@ -2754,7 +2754,14 @@ function invokeDownloadVideo(source, title) {
       pageUrl: pageUrl,
       ua: source.ua || WEBVIEW_UA,
       quality: source.quality || '',
-      extraHeaders: source.extraHeaders || null
+      extraHeaders: source.extraHeaders || null,
+      // DASH 分轨：主进程据此按 Representation ID 选流，分别下视频轨/音频轨再合成
+      dash: source.dash || null,
+      dashEncrypted: !!source.dashEncrypted
+    })
+    .then((r) => {
+      // 主进程会拒绝一些请求（如加密的 DRM 流），之前这里只 catch 异常、失败被静默吞掉
+      if (r && r.ok === false && r.error) toast(r.error);
     })
     .catch(() => {});
 
@@ -2797,8 +2804,12 @@ function buildVideoEntries(domVideos, sniffed, pageTitle) {
   const entries = [];
   const seen = new Set();
   const push = (e) => {
-    if (!e || !e.url || seen.has(e.url)) return;
-    seen.add(e.url);
+    if (!e || !e.url) return;
+    // DASH 的每个 Representation 都指向同一个 .mpd，单纯按 url 去重会把各清晰度全吃掉，
+    // 所以允许条目自带 dedupeKey（见下方 DASH 分支）。
+    const key = e.dedupeKey || e.url;
+    if (seen.has(key)) return;
+    seen.add(key);
     entries.push(e);
   };
 
@@ -2854,17 +2865,48 @@ function buildVideoEntries(domVideos, sniffed, pageTitle) {
     }
     if (c.kind === 'dash') {
       const reps = Array.isArray(c.representations) ? c.representations : [];
-      const best = reps.find((r) => r.kind === 'video') || null;
-      const hasAudio = reps.some((r) => r.kind === 'audio');
+      const videos = reps.filter((r) => r && r.kind === 'video');
+      const audios = reps.filter((r) => r && r.kind === 'audio');
+      // 音频轨取码率最高的一条（一般就是最高音质）
+      const bestAudio =
+        audios.slice().sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0))[0] || null;
+      const encrypted = !!(c.manifest && c.manifest.encrypted);
+      const note =
+        (audios.length ? '音视频分轨下载后合并' : 'DASH 自适应流') +
+        (encrypted ? ' · 加密(DRM)，无法下载' : '');
+
+      // 每个视频 Representation 展开成独立条目：主进程会按 Representation ID 精确选流，
+      // 分别下载视频轨与音频轨再合成（对齐 Video DownloadHelper 的分轨合并）。
+      videos.forEach((v, i) => {
+        push(
+          Object.assign({}, base, {
+            url: c.url,
+            kind: 'dash',
+            dedupeKey: c.url + '#dash:' + (v.id || v.label || i),
+            label: kindLabel('dash') + (v.label ? ' · ' + v.label : ''),
+            quality: v.label || '',
+            note,
+            dash: {
+              videoRepId: v.id || '',
+              videoHeight: v.height || 0,
+              videoBandwidth: v.bandwidth || 0,
+              audioRepId: bestAudio ? bestAudio.id || '' : ''
+            },
+            dashEncrypted: encrypted
+          })
+        );
+      });
+      // 清单解析不出 Representation（或用户不想选）时留一条「自动选流」：主进程取最高档
       push(
         Object.assign({}, base, {
           url: c.url,
           kind: 'dash',
-          label: kindLabel('dash') + (best && best.label ? ' · 最高 ' + best.label : ''),
-          quality: best && best.label ? best.label : '',
-          note:
-            (hasAudio ? '音视频分轨，由 ffmpeg 自动合并' : 'DASH 自适应流') +
-            (c.manifest && c.manifest.encrypted ? ' · 加密' : '')
+          dedupeKey: c.url + '#dash:auto',
+          label: kindLabel('dash') + ' · 自动选流',
+          quality: '',
+          note: videos.length ? '自动选择最高清晰度' + (encrypted ? ' · 加密(DRM)，无法下载' : '') : note,
+          dash: {},
+          dashEncrypted: encrypted
         })
       );
       return;

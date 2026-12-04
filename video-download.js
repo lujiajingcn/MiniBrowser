@@ -11,10 +11,18 @@
  *    把代理注入 ffmpeg 的环境变量与 -http_proxy 参数。
  *  - 事件复用现有下载面板通道 'mb-download'，并打上 kind:'video' 以便渲染层区分。
  *
+ * 【两种任务形态】
+ *  1) 单流（mode='single'）：HLS / 直链。只有一条轨道，行为与重构前完全一致。
+ *  2) 分轨（mode='dash'）：DASH 的高码率视频普遍音视频分离，一个 .mpd 里有若干视频
+ *     Representation 与音频 Representation。这里先用 ffprobe 枚举 MPD 的流，按用户所选
+ *     Representation 精确选中（tags.id = Representation id），**分别下载视频轨与音频轨**，
+ *     最后用 ffmpeg 把两条本地轨道 mux 成成品。
+ *     每条轨道各自保留分段与断点，因此暂停 / 恢复 / 重试对分轨任务同样有效。
+ *
  * 【暂停 / 恢复 / 重试的实现方式】
  * ffmpeg 是我们自己 spawn 的子进程：Windows 上没有 SIGSTOP，ffmpeg 拉流时自己管 HTTP 连接，
  * 也无法从外部注入 Range 头。所以「暂停」只能是**杀进程 + 记住所下载到的秒数 + 恢复时用
- * 输入侧 -ss 从该秒数续下**。
+ * 输入侧 -ss 从该秒数续下**。实测输入侧 -ss 在 dash demuxer 上同样可用。
  *
  * 【为什么暂停时丢弃当前分段，而不是留作续传】
  * 被 SIGTERM 打断的 ffmpeg **写不出可用的 MP4**：moov box 是 ffmpeg 收尾时才写的，
@@ -25,7 +33,7 @@
  * 所以语义是：
  *   暂停 = 记下断点秒数 + 丢弃当前半成品分段
  *   恢复 = 从断点秒数重新下载（该段会重下，但已完成的更早分段不重下）
- *   完成 = concat 全部分段 → 最终 .mp4
+ *   完成 = concat 全部分段 → 最终 .mp4（分轨任务还要再 mux 一次）
  *
  * 代价：暂停点所在的那一段要重下一次。因此**分段粒度**决定重下的代价，
  * 而 ffmpeg 无法在下载中途"干净地结束一段"，所以本实现只在「暂停 / 失败重试」时
@@ -46,11 +54,15 @@ const {
   safeBaseName,
   parseProxyResult,
   withScheme,
+  buildRequestHeaders,
   buildFfmpegArgs,
+  buildTrackArgs,
+  buildMuxArgs,
   buildConcatArgs,
   resumePointFrom,
   ffmpegCandidates
 } = require('./video-ffmpeg');
+const dash = require('./video-dash');
 
 /**
  * id -> 任务记录。完成/取消后不立即删除：面板上的「打开 / 打开文件夹」还要用，
@@ -102,6 +114,21 @@ function findFfmpeg() {
   return 'ffmpeg';
 }
 
+/** ffprobe 通常与 ffmpeg 同目录；找不到就退回 PATH 里的 'ffprobe'。 */
+function findFfprobe() {
+  const ffmpeg = findFfmpeg();
+  if (ffmpeg && ffmpeg !== 'ffmpeg' && /ffmpeg(\.exe)?$/i.test(ffmpeg)) {
+    const p = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+  if (process.env && process.env.MB_FFPROBE) return process.env.MB_FFPROBE;
+  return 'ffprobe';
+}
+
 function downloadDir() {
   return getSetting('downloadDir') || app.getPath('downloads');
 }
@@ -139,10 +166,91 @@ async function cookieHeaderFor(url) {
   }
 }
 
+/**
+ * 新建一条轨道的下载状态。
+ *
+ * 轨道（track）是「一条独立下载的流」：单流任务只有 1 条（key='main'），
+ * DASH 分轨任务有视频轨 + 音频轨。每条轨道各自维护分段与断点，
+ * 这样暂停 / 恢复 / 重试只需要作用于「当前正在跑的那条轨道」。
+ */
+function makeTrack(o) {
+  const opt = o || {};
+  return {
+    key: opt.key || 'main',
+    // 'main' = 单流（走 buildFfmpegArgs）；'video' / 'audio' = 分轨（走 buildTrackArgs）
+    kind: opt.kind || 'main',
+    label: opt.label || '',
+    // -map 用的流说明符（分轨任务用，single 恒为 ''）
+    mapSpec: opt.mapSpec || '',
+    // 该轨道的最终文件路径。单流任务 = 成品路径（零额外拷贝）；
+    // 分轨任务 = 临时轨道文件，mux 之后删除。
+    savePath: opt.savePath || '',
+    // 音频轨是「可选」的：下不到就跳过，只保留视频（并在完成事件里说明）
+    optional: !!opt.optional,
+    parts: [],
+    // 当前正在写的分段序号（0 起）
+    partIndex: 0,
+    // 上一段累计下载到的秒数，作为下一段的 -ss 起点
+    downloadedSeconds: 0,
+    // 已完成的分段覆盖到源时间轴的末尾秒数。暂停/失败时断点要回退到这里
+    // （当前段的半成品已被丢弃，那部分内容并不存在）。
+    partsEndSeconds: 0,
+    // 当前分段的绝对起始秒数（用于把分段内进度换算成整体进度）
+    partStartSeconds: 0,
+    // 本段开头与上一段末尾重叠的秒数（拼接时用 inpoint 裁掉）
+    partTrimHead: 0,
+    // 该轨道已探到的总时长（秒），0 = 未知
+    duration: 0,
+    // 是否已经尝试过「转封装 → 重编码」降级（降级只在第一次失败时做一次）
+    triedReencode: false,
+    currentPath: '',
+    done: false
+  };
+}
+
+/** 当前是否已有可用的分段（用于判断能否续传）。 */
+function hasParts(track) {
+  return !!(track && track.parts && track.parts.length);
+}
+
+/** 当前正在跑的轨道。 */
+function currentTrack(rec) {
+  if (!rec || !rec.tracks || !rec.tracks.length) return null;
+  return rec.tracks[Math.min(rec.trackIndex, rec.tracks.length - 1)] || null;
+}
+
+/**
+ * 整体进度百分比：已完成轨道按满额算，当前轨道按已下载秒数折算。
+ * 单流任务只有 1 条轨道且未完成，公式退化为 downloadedSeconds / duration，与重构前一致。
+ */
+function overallPct(rec, track) {
+  const tracks = (rec && rec.tracks) || [];
+  const total = tracks.length || 1;
+  let doneCount = 0;
+  tracks.forEach((t) => {
+    if (t.done) doneCount++;
+  });
+  const dur = (track && track.duration) || 0;
+  const frac = dur > 0 ? Math.min(1, Math.max(0, (track.downloadedSeconds || 0) / dur)) : 0;
+  return Math.min(100, Math.round(((doneCount + frac) / total) * 100));
+}
+
+/** 已完成轨道数 + 当前轨道，用于在界面上显示「正在下载音频轨」这类说明。 */
+function trackNote(rec, track) {
+  if (!rec || rec.mode !== 'dash' || !track) return '';
+  if (rec.phase === 'mux') return '正在合并音视频';
+  return '正在下载' + (track.label || (track.kind === 'audio' ? '音频轨' : '视频轨'));
+}
+
 async function startVideoDownload(event, descriptor) {
   const win = BrowserWindow.fromWebContents(event.sender);
   const url = descriptor && descriptor.url;
   if (!url) return { ok: false, error: '缺少视频地址' };
+
+  const isDash = !!(descriptor && descriptor.kind === 'dash');
+  if (isDash && descriptor.dashEncrypted) {
+    return { ok: false, error: '该 DASH 流带加密（DRM），无法下载' };
+  }
 
   const dir = downloadDir();
   try {
@@ -165,25 +273,19 @@ async function startVideoDownload(event, descriptor) {
     descriptor,
     proxy: '',
     state: 'progressing',
-    // 已完成的分段（按序）。元素为 { path, trimHead }：
-    // trimHead = 该段开头与上一段末尾重叠的秒数，拼接时用 inpoint 裁掉。
-    parts: [],
-    // 当前正在写的分段序号（0 起）
-    partIndex: 0,
-    // 上一段累计下载到的秒数，作为下一段的 -ss 起点
-    downloadedSeconds: 0,
-    // 已完成的分段覆盖到源时间轴的末尾秒数。暂停/失败时断点要回退到这里
-    // （当前段的半成品已被丢弃，那部分内容并不存在）。
-    partsEndSeconds: 0,
-    // 当前分段的绝对起始秒数（用于把分段内进度换算成整体进度）
-    partStartSeconds: 0,
-    // 已探到的总时长（秒），0 = 未知
-    duration: 0,
-    // 是否已经尝试过「转封装 → 重编码」降级（降级只在第一次失败时做一次）
-    triedReencode: false,
+    mode: isDash ? 'dash' : 'single',
+    tracks: [],
+    trackIndex: 0,
+    // 'download' 逐轨下载；'mux' 两条轨道都好了，正在合成成品
+    phase: 'download',
     child: null,
     // 合并阶段（concat）也会用到 child，用阶段标记区分
-    merging: false
+    merging: false,
+    muxing: false,
+    duration: 0,
+    pendingPause: false,
+    stoppedByUser: false,
+    settled: false
   });
 
   send(win, {
@@ -212,16 +314,146 @@ async function startVideoDownload(event, descriptor) {
   const rec = active.get(id);
   if (!rec) return { ok: true, id, canceled: true };
   rec.proxy = proxy;
-  // 把 Cookie 并入 descriptor（runFfmpeg 用 rec.descriptor 构造请求头）
+  // 把 Cookie 并入 descriptor（runTrack 用 rec.descriptor 构造请求头）
   rec.descriptor = Object.assign({}, descriptor, { cookie: descriptor.cookie || cookie });
 
-  runFfmpeg(id);
+  if (!isDash) {
+    rec.tracks = [makeTrack({ key: 'main', kind: 'main', savePath })];
+    runTrack(id);
+    return { ok: true, id };
+  }
+
+  // ---- DASH：先枚举 MPD 的流，才能按用户所选 Representation 精确选流 ----
+  const want = (descriptor && descriptor.dash) || {};
+  const streams = await probeStreams(url, rec.descriptor, proxy);
+  const again = active.get(id);
+  if (!again) return { ok: true, id, canceled: true };
+
+  let videoStream = null;
+  let audioStream = null;
+  if (streams && streams.length) {
+    const pick = dash.pickDashStreams(streams, want);
+    videoStream = pick.video;
+    audioStream = pick.audio;
+    if (pick.videoFallback) {
+      send(win, {
+        type: 'updated',
+        id,
+        pct: 0,
+        state: 'progressing',
+        kind: 'video',
+        note: '未找到所选清晰度，已改用最接近的一档'
+      });
+    }
+  }
+  if (!videoStream && streams && streams.length) {
+    active.delete(id);
+    return { ok: false, error: 'MPD 里没有可下载的视频流' };
+  }
+
+  const ext = path.extname(savePath) || '.mp4';
+  const base = savePath.slice(0, savePath.length - ext.length);
+  if (audioStream || !streams) {
+    // 有音频轨（或探测失败、只能盲试）→ 两条轨道分别下临时文件，最后 mux
+    again.tracks = [
+      makeTrack({
+        key: 'video',
+        kind: 'video',
+        label: '视频轨',
+        mapSpec: dash.mapSpecOf(videoStream, 'video'),
+        savePath: uniquePath(dir, path.basename(base) + '.track-v.mp4')
+      })
+    ];
+    if (audioStream || !streams) {
+      again.tracks.push(
+        makeTrack({
+          key: 'audio',
+          kind: 'audio',
+          label: '音频轨',
+          mapSpec: dash.mapSpecOf(audioStream, 'audio'),
+          savePath: uniquePath(dir, path.basename(base) + '.track-a.mp4'),
+          optional: true
+        })
+      );
+    }
+  } else {
+    // 只有视频轨：直接写成品路径，省掉一次 mux 拷贝
+    again.tracks = [
+      makeTrack({
+        key: 'video',
+        kind: 'video',
+        label: '视频轨',
+        mapSpec: dash.mapSpecOf(videoStream, 'video'),
+        savePath
+      })
+    ];
+  }
+
+  runTrack(id);
   return { ok: true, id };
 }
 
-/** 当前是否已有可用的分段（用于判断能否续传）。 */
-function hasParts(rec) {
-  return !!(rec && rec.parts && rec.parts.length);
+/**
+ * 用 ffprobe 枚举 MPD 的流（带 UA / Cookie / 代理，与下载时一致）。
+ *
+ * @returns {Promise<Array|null>} 失败返回 null —— 调用方退化为「ffmpeg 自动选流」。
+ */
+function probeStreams(url, descriptor, proxy) {
+  return new Promise((resolve) => {
+    const { ua, headers } = buildRequestHeaders(descriptor || {});
+    const args = ['-v', 'error', '-show_streams', '-of', 'json', '-user_agent', ua];
+    if (headers.length) args.push('-headers', headers.join('\r\n'));
+    if (proxy) args.push('-http_proxy', withScheme(proxy));
+    args.push(url);
+
+    let child;
+    try {
+      child = spawn(findFfprobe(), args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (_) {
+      resolve(null);
+      return;
+    }
+    let out = '';
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch (_) {
+        /* ignore */
+      }
+      finish(null);
+    }, 20000);
+    child.stdout.on('data', (b) => {
+      out += b.toString();
+      if (out.length > 4 * 1024 * 1024) {
+        clearTimeout(timer);
+        try {
+          child.kill('SIGTERM');
+        } catch (_) {
+          /* ignore */
+        }
+        finish(null);
+      }
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      finish(null);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      const list = dash.parseProbeStreams(out);
+      finish(list.length ? list : null);
+    });
+  });
 }
 
 /**
@@ -229,13 +461,8 @@ function hasParts(rec) {
  * ffprobe 通常与 ffmpeg 同目录；探测失败按「有音轨」处理，保持原有行为不误伤。
  */
 function hasAudioStream(file) {
-  let ffprobe = 'ffprobe';
-  const ffmpeg = findFfmpeg();
-  if (ffmpeg && ffmpeg !== 'ffmpeg' && /ffmpeg(\.exe)?$/i.test(ffmpeg)) {
-    ffprobe = ffmpeg.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
-  }
   try {
-    const r = require('node:child_process').spawnSync(ffprobe,
+    const r = require('node:child_process').spawnSync(findFfprobe(),
       ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=index',
         '-of', 'csv=p=0', String(file)],
       { encoding: 'utf8', timeout: 5000, windowsHide: true });
@@ -255,15 +482,15 @@ function unlinkQuiet(p) {
 }
 
 /**
- * 删除任务的全部分段（取消 / 彻底失败时用；重试时**不**删）。
+ * 删除某条轨道的全部分段（取消 / 彻底失败时用；重试时**不**删）。
  *
- * @param {object} rec
+ * @param {object} rec 轨道记录（单流任务传 rec 本身，见 makeTrack 的字段说明）
  * @param {string} [keep] 需要保留、不删除的路径。
  *   【为什么必须有这个参数】一次跑到底的下载只有一个分段，而这个分段是**直接写在成品
- *   路径 savePath 上的**（见 runFfmpeg：没有分段时 outPath = rec.savePath，省一次拷贝）。
+ *   路径 savePath 上的**（见 runTrack：没有分段时 outPath = track.savePath，省一次拷贝）。
  *   完成时若无脑清掉所有分段，就会把刚下好的成品一起删掉 —— 用户看到「下载完成」，
  *   但下载目录里什么都没有。实测复现：diag-video-sniff 里任务报 completed，目录为空。
- *   因此 completeDownload 必须传 keep=rec.savePath。
+ *   因此完成时必须传 keep=成品路径。
  */
 function clearParts(rec, keep) {
   if (!rec || !rec.parts) return;
@@ -277,38 +504,37 @@ function clearParts(rec, keep) {
   rec.parts = [];
 }
 
-/**
- * 启动（或继续）一次下载。
- *
- * @param {string} id
- * @param {object} [opts]
- *   attempt：第几次尝试。首次用 -c copy 直接转封装；失败后降级为重编码再试一次
- *     （见 buildFfmpegArgs 的 reencode 选项），保证最终产物仍是 MP4。
- *   startSeconds：本段在源时间轴上的起点，缺省取 rec.partStartSeconds。
- */
-function runFfmpeg(id, opts) {
+/** 启动（或继续）下载当前轨道。 */
+function runTrack(id, opts) {
   const rec = active.get(id);
   if (!rec) return; // 已被取消 / 已清理
+  const track = currentTrack(rec);
+  if (!track) return;
   const options = opts || {};
   const ffmpeg = findFfmpeg();
 
   // 续传起点：有已完成分段时，从上一段断点回退 SEEK_OVERLAP 秒接上；
   // 没有分段（首次或重试）则从 0 开始。
-  const startSeconds = hasParts(rec) ? resumePointFrom(rec.downloadedSeconds) : 0;
-  rec.partStartSeconds = startSeconds;
+  const startSeconds = hasParts(track) ? resumePointFrom(track.downloadedSeconds) : 0;
+  track.partStartSeconds = startSeconds;
   // 本段开头与上一段末尾重叠多少秒（拼接时用 inpoint 裁掉重复的头部）
-  rec.partTrimHead = hasParts(rec) ? Math.max(0, rec.downloadedSeconds - startSeconds) : 0;
+  track.partTrimHead = hasParts(track) ? Math.max(0, track.downloadedSeconds - startSeconds) : 0;
 
-  // 当前分段的目标路径：首次下载直接写成品路径（零额外拷贝）；
+  // 当前分段的目标路径：首次下载直接写该轨道的最终路径（零额外拷贝）；
   // 一旦发生过中断/续传，各分段写各自的 .part-N.mp4，最后再 concat。
-  const outPath = hasParts(rec) ? partPathOf(rec.savePath, rec.partIndex) : rec.savePath;
-  rec.currentPath = outPath;
+  const outPath = hasParts(track) ? partPathOf(track.savePath, track.partIndex) : track.savePath;
+  track.currentPath = outPath;
 
-  const reencode = !!options.reencode || rec.triedReencode;
-  const args = buildFfmpegArgs(rec.url, outPath, rec.descriptor, rec.proxy, {
-    reencode,
-    startSeconds
-  });
+  const reencode = !!options.reencode || track.triedReencode;
+  const args =
+    track.kind === 'main'
+      ? buildFfmpegArgs(rec.url, outPath, rec.descriptor, rec.proxy, { reencode, startSeconds })
+      : buildTrackArgs(rec.url, outPath, rec.descriptor, rec.proxy, {
+          reencode,
+          startSeconds,
+          trackKind: track.kind,
+          mapSpec: track.mapSpec
+        });
 
   const env = Object.assign({}, process.env);
   if (rec.proxy) {
@@ -327,7 +553,7 @@ function runFfmpeg(id, opts) {
     return;
   }
   rec.child = child;
-  // 重入保护：一次 runFfmpeg 内 'error' 与 'close' 可能都触发，只结算一次
+  // 重入保护：一次 runTrack 内 'error' 与 'close' 可能都触发，只结算一次
   rec.settled = false;
   // 本段是否因「暂停」而被主动杀掉——暂停不是失败，分段要保留供下次拼接
   rec.stoppedByUser = false;
@@ -350,25 +576,28 @@ function runFfmpeg(id, opts) {
     const dm = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(txt);
     if (dm) {
       duration = +dm[1] * 3600 + +dm[2] * 60 + parseFloat(dm[3]);
-      if (duration > 0) rec.duration = duration;
+      if (duration > 0) {
+        track.duration = duration;
+        if (duration > (rec.duration || 0)) rec.duration = duration;
+      }
     }
     const tm = /time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(txt);
     if (tm) {
       const t = +tm[1] * 3600 + +tm[2] * 60 + parseFloat(tm[3]);
       // 分段内的 t 是**相对本段起点**的时间，换算成源时间轴上的绝对秒数
-      const absolute = rec.partStartSeconds + t;
-      if (absolute > rec.downloadedSeconds) rec.downloadedSeconds = absolute;
-      const total = rec.duration || duration;
+      const absolute = track.partStartSeconds + t;
+      if (absolute > track.downloadedSeconds) track.downloadedSeconds = absolute;
+      const total = track.duration || duration;
       if (total > 0) {
-        const pct = Math.min(100, Math.round((absolute / total) * 100));
         send(rec.win, {
           type: 'updated',
           id,
-          pct,
+          pct: overallPct(rec, track),
           state: 'progressing',
           receivedBytes: 0,
           totalBytes: 0,
-          kind: 'video'
+          kind: 'video',
+          note: trackNote(rec, track)
         });
       }
     }
@@ -399,76 +628,101 @@ function runFfmpeg(id, opts) {
     if (cur.pendingPause) {
       cur.pendingPause = false;
       unlinkQuiet(outPath);
-      cur.partIndex = cur.parts.length;
+      track.partIndex = track.parts.length;
       // 断点 = 最后一个已完成分段覆盖到的位置；没有分段则从头开始
-      cur.downloadedSeconds = hasParts(cur) ? cur.partsEndSeconds : 0;
-      const pct =
-        cur.duration > 0 ? Math.min(100, Math.round((cur.downloadedSeconds / cur.duration) * 100)) : 0;
-      send(cur.win, { type: 'updated', id, pct, state: 'paused', paused: true, kind: 'video' });
+      track.downloadedSeconds = hasParts(track) ? track.partsEndSeconds : 0;
+      send(cur.win, {
+        type: 'updated',
+        id,
+        pct: overallPct(cur, track),
+        state: 'paused',
+        paused: true,
+        kind: 'video'
+      });
       cur.state = 'paused';
       return;
     }
 
     if (code === 0 && exists) {
       // 本段完整跑完：登记为分段（连同它开头要裁掉的重叠秒数），随后交给 concat 收尾
-      cur.parts.push({ path: outPath, trimHead: cur.partTrimHead || 0 });
+      track.parts.push({ path: outPath, trimHead: track.partTrimHead || 0 });
       // 本段覆盖到源时间轴的 absolute 秒（用进度条最后报到的位置；取整避免浮点毛刺）
-      cur.partsEndSeconds = Math.max(cur.partsEndSeconds || 0, Math.round(cur.downloadedSeconds));
-      concatParts(id);
+      track.partsEndSeconds = Math.max(track.partsEndSeconds || 0, Math.round(track.downloadedSeconds));
+      concatTrackParts(id, track);
       return;
     }
 
     // 失败：清掉本段的半成品（已完成的分段保留，供「重试」续传）
     unlinkQuiet(outPath);
-    cur.partIndex = cur.parts.length;
+    track.partIndex = track.parts.length;
     // 同暂停：断点回退到最后已完成分段的末尾（半成品内容已丢弃）
-    cur.downloadedSeconds = hasParts(cur) ? cur.partsEndSeconds : 0;
+    track.downloadedSeconds = hasParts(track) ? track.partsEndSeconds : 0;
 
     // 首次失败 → 降级为「重编码」再试一次（应对 webm/VP9+Opus 等无法 -c copy 进 MP4 的源）
-    if (!cur.triedReencode) {
-      cur.triedReencode = true;
+    if (!track.triedReencode) {
+      track.triedReencode = true;
       send(cur.win, {
         type: 'updated',
         id,
-        pct: 0,
+        pct: overallPct(cur, track),
         state: 'progressing',
         kind: 'video',
         note: '直接转封装失败，正在转码重试'
       });
-      runFfmpeg(id, { reencode: true });
+      runTrack(id, { reencode: true });
       return;
     }
 
-    // 重编码也失败：记为 interrupted，**保留已完成分段**，用户可点「重试」从断点继续
+    // 重编码也失败：可选轨道（音频轨）直接跳过，保住已下好的视频轨
+    if (track.optional && cur.mode === 'dash') {
+      skipTrack(cur, track, '音频轨下载失败，已只保留视频');
+      return;
+    }
+
+    // 记为 interrupted，**保留已完成分段**，用户可点「重试」从断点继续
     send(cur.win, {
       type: 'done',
       id,
       state: 'interrupted',
       kind: 'video',
-      error: 'ffmpeg 退出码 ' + code + (hasParts(cur) ? '（已下载的分段已保留，可点重试继续）' : '（可能该地址需要登录态/签名，或 ffmpeg 未安装）')
+      error: 'ffmpeg 退出码 ' + code + (hasParts(track) ? '（已下载的分段已保留，可点重试继续）' : '（可能该地址需要登录态/签名，或 ffmpeg 未安装）')
     });
     cur.state = 'interrupted';
   });
 }
 
 /**
- * 把已下载的全部分段拼成最终 .mp4，然后清理分段文件。
+ * 跳过一条可选轨道（音频轨下不到时）：清掉它的分段与临时文件，继续后面的阶段。
+ */
+function skipTrack(rec, track, note) {
+  clearParts(track);
+  unlinkQuiet(track.currentPath);
+  unlinkQuiet(track.savePath);
+  track.done = true;
+  track.skipped = true;
+  if (note) rec.skipNote = note;
+  advance(rec.id);
+}
+
+/**
+ * 把某条轨道已下载的全部分段拼成该轨道的最终文件。
  * 只有 1 个分段时直接改名（省掉一次无意义的 concat 拷贝）。
  */
-function concatParts(id) {
+function concatTrackParts(id, track) {
   const rec = active.get(id);
   if (!rec) return;
 
-  if (rec.parts.length === 1) {
-    const only = rec.parts[0].path;
+  if (track.parts.length === 1) {
+    const only = track.parts[0].path;
     try {
-      if (only !== rec.savePath) fs.renameSync(only, rec.savePath);
+      if (only !== track.savePath) fs.renameSync(only, track.savePath);
     } catch (e) {
-      // 成品都落不了盘，分段留着也没用（而且会变成下载目录里的垃圾）
+      // 轨道文件都落不了盘，分段留着也没用（而且会变成下载目录里的垃圾）
       finishError(id, '重命名成品失败：' + (e && e.message), false);
       return;
     }
-    completeDownload(id);
+    track.done = true;
+    advance(id);
     return;
   }
 
@@ -477,12 +731,19 @@ function concatParts(id) {
   try {
     // 每段登记时已记下自己的 trimHead（与上一段重叠的秒数），拼接时用 inpoint 裁掉，
     // 否则重叠部分会让成品时长一段段虚长（实测 60s 源拼出 63s）。
-    built = buildConcatArgs(rec.parts, rec.savePath, {
-      reencode: rec.triedReencode,
-      audioModes: rec.parts.map((p) => hasAudioStream(p.path))
-    });
+    const opts = { reencode: track.triedReencode };
+    if (track.kind === 'audio') {
+      // 音频轨只有音频流，走纯音频 concat
+      opts.audioOnly = true;
+    } else if (track.kind === 'video') {
+      // 视频轨只有视频流，不能让 concat filter 去 map 不存在的音轨
+      opts.audioModes = track.parts.map(() => false);
+    } else {
+      opts.audioModes = track.parts.map((p) => hasAudioStream(p.path));
+    }
+    built = buildConcatArgs(track.parts, track.savePath, opts);
   } catch (e) {
-    // 成品都落不了盘，分段留着也没用（而且会变成下载目录里的垃圾）
+    // 轨道文件都落不了盘，分段留着也没用（而且会变成下载目录里的垃圾）
     finishError(id, '拼接参数构造失败：' + (e && e.message), false);
     return;
   }
@@ -490,7 +751,7 @@ function concatParts(id) {
   send(rec.win, {
     type: 'updated',
     id,
-    pct: 99,
+    pct: overallPct(rec, track),
     state: 'progressing',
     kind: 'video',
     note: '正在合并分段'
@@ -524,6 +785,116 @@ function concatParts(id) {
     rec.child = null;
     const okSize = (() => {
       try {
+        return fs.existsSync(track.savePath) && fs.statSync(track.savePath).size > 0;
+      } catch (_) {
+        return false;
+      }
+    })();
+    if (code === 0 && okSize) {
+      track.done = true;
+      advance(id);
+      return;
+    }
+    unlinkQuiet(track.savePath);
+    finishError(id, '合并分段失败（ffmpeg 退出码 ' + code + '），已下载的分段仍保留，可点重试');
+  });
+}
+
+/**
+ * 当前轨道完成后推进：下一条轨道 → 或进入 mux → 或收尾完成。
+ */
+function advance(id) {
+  const rec = active.get(id);
+  if (!rec) return;
+  const next = rec.trackIndex + 1;
+  if (next < rec.tracks.length) {
+    rec.trackIndex = next;
+    const track = currentTrack(rec);
+    send(rec.win, {
+      type: 'updated',
+      id,
+      pct: overallPct(rec, track),
+      state: 'progressing',
+      kind: 'video',
+      note: trackNote(rec, track)
+    });
+    runTrack(id);
+    return;
+  }
+
+  // 全部轨道就绪。分轨任务且确实有音频轨 → mux；否则直接收尾。
+  const video = rec.tracks.find((t) => t.kind === 'video' || t.kind === 'main');
+  const audio = rec.tracks.find((t) => t.kind === 'audio' && !t.skipped);
+  const needMux = rec.mode === 'dash' && video && audio && video.savePath !== rec.savePath;
+  if (!needMux) {
+    // 只有视频轨时，它的最终路径就是成品路径（见 startVideoDownload 的分支）
+    if (video && video.savePath !== rec.savePath) {
+      try {
+        fs.renameSync(video.savePath, rec.savePath);
+        video.savePath = rec.savePath;
+      } catch (e) {
+        finishError(id, '重命名成品失败：' + (e && e.message), false);
+        return;
+      }
+    }
+    completeDownload(id);
+    return;
+  }
+  muxTracks(id, video, audio);
+}
+
+/**
+ * mux 阶段：把视频轨与音频轨（都是本地文件）用 -c copy 合成成品。
+ * 失败时两条轨道都保留，用户点「重试」只需重跑这一步，不用重新下载。
+ */
+function muxTracks(id, video, audio) {
+  const rec = active.get(id);
+  if (!rec) return;
+  rec.phase = 'mux';
+  send(rec.win, {
+    type: 'updated',
+    id,
+    pct: 99,
+    state: 'progressing',
+    kind: 'video',
+    note: '正在合并音视频'
+  });
+
+  let args;
+  try {
+    args = buildMuxArgs(video.savePath, audio.savePath, rec.savePath, {
+      reencode: video.triedReencode || audio.triedReencode
+    });
+  } catch (e) {
+    finishError(id, '合成参数构造失败：' + (e && e.message), false);
+    return;
+  }
+
+  let child;
+  try {
+    child = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  } catch (e) {
+    finishError(id, '无法启动 ffmpeg 合成音视频：' + (e && e.message), false);
+    return;
+  }
+  rec.child = child;
+  rec.muxing = true;
+  let settled = false;
+  child.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    rec.muxing = false;
+    if (!active.has(id) || rec.state === 'cancelled') return;
+    finishError(id, '合成音视频失败：' + (err && err.message));
+  });
+  child.on('close', (code) => {
+    if (settled) return;
+    settled = true;
+    rec.muxing = false;
+    rec.child = null;
+    if (!active.has(id) || rec.state === 'cancelled') return;
+    const okSize = (() => {
+      try {
         return fs.existsSync(rec.savePath) && fs.statSync(rec.savePath).size > 0;
       } catch (_) {
         return false;
@@ -534,18 +905,30 @@ function concatParts(id) {
       return;
     }
     unlinkQuiet(rec.savePath);
-    finishError(id, '合并分段失败（ffmpeg 退出码 ' + code + '），已下载的分段仍保留，可点重试');
+    finishError(id, '合成音视频失败（ffmpeg 退出码 ' + code + '），两条轨道仍保留，可点重试');
   });
 }
 
-/** 收尾成功：清分段、发 done。 */
+/** 收尾成功：清分段与临时轨道文件、发 done。 */
 function completeDownload(id) {
   const rec = active.get(id);
   if (!rec) return;
-  // 单段直写的成品路径必须保留（详见 clearParts 的说明）
-  clearParts(rec, rec.savePath);
+  const tracks = rec.tracks || [];
+  tracks.forEach((t) => {
+    // 单段直写的成品路径必须保留（详见 clearParts 的说明）
+    clearParts(t, t.savePath === rec.savePath ? rec.savePath : undefined);
+    // 分轨任务的临时轨道文件（.track-v / .track-a）用完即删
+    if (t.savePath && t.savePath !== rec.savePath) unlinkQuiet(t.savePath);
+  });
   rec.state = 'completed';
-  send(rec.win, { type: 'done', id, state: 'completed', kind: 'video', savePath: rec.savePath });
+  send(rec.win, {
+    type: 'done',
+    id,
+    state: 'completed',
+    kind: 'video',
+    savePath: rec.savePath,
+    note: rec.skipNote || ''
+  });
 }
 
 /**
@@ -560,8 +943,11 @@ function finishError(id, message, keepParts) {
   if (!rec) return;
   const keep = keepParts !== false;
   if (!keep) {
-    clearParts(rec);
-    unlinkQuiet(rec.currentPath);
+    (rec.tracks || []).forEach((t) => {
+      clearParts(t);
+      unlinkQuiet(t.currentPath);
+      unlinkQuiet(t.savePath);
+    });
     unlinkQuiet(rec.savePath);
   }
   rec.state = 'interrupted';
@@ -604,13 +990,20 @@ function setupVideoDownloads() {
 
 /**
  * 暂停：杀掉当前 ffmpeg 分段进程，把已写出的内容留作分段。
- * 合并阶段（merging）不接受暂停——那时已经是本地文件操作，几秒内就结束，点了反而语义混乱。
+ * 合并阶段（merging / muxing）不接受暂停——那时已经是本地文件操作，几秒内就结束，
+ * 点了反而语义混乱。
  */
 function pauseDownload(id) {
   const rec = active.get(id);
   if (!rec) return;
-  if (rec.merging) {
-    send(rec.win, { type: 'updated', id, state: 'progressing', kind: 'video', note: '正在合并分段，请稍候' });
+  if (rec.merging || rec.muxing) {
+    send(rec.win, {
+      type: 'updated',
+      id,
+      state: 'progressing',
+      kind: 'video',
+      note: rec.muxing ? '正在合并音视频，请稍候' : '正在合并分段，请稍候'
+    });
     return;
   }
   if (rec.state !== 'progressing' || !rec.child) return;
@@ -622,7 +1015,7 @@ function pauseDownload(id) {
 }
 
 /**
- * 恢复 / 重试：从最后一个分段的断点继续（输入侧 -ss），下出新的一段，最后统一 concat。
+ * 恢复 / 重试：从当前轨道的断点继续（输入侧 -ss），下出新的一段，最后统一 concat。
  *
  * 两个入口共用一段实现，区别只在允许的起始状态：
  *  - resume 来自 paused；
@@ -636,24 +1029,36 @@ function continueDownload(id, fromState) {
   if (!rec) return;
   if (rec.state !== fromState) return;
 
-  if (fromState === 'interrupted' && hasParts(rec)) {
-    rec.triedReencode = false;
+  const track = currentTrack(rec);
+  if (fromState === 'interrupted' && track && hasParts(track)) {
+    track.triedReencode = false;
   }
 
   rec.pendingPause = false;
   rec.stoppedByUser = false;
   rec.state = 'progressing';
-  rec.partIndex = rec.parts.length;
+  if (track) track.partIndex = track.parts.length;
 
   send(rec.win, {
     type: 'updated',
     id,
-    pct: rec.duration > 0 ? Math.min(100, Math.round((rec.downloadedSeconds / rec.duration) * 100)) : 0,
+    pct: overallPct(rec, track),
     state: 'progressing',
     paused: false,
-    kind: 'video'
+    kind: 'video',
+    note: trackNote(rec, track)
   });
-  runFfmpeg(id);
+
+  // mux 阶段失败后的重试：两条轨道都在，直接重跑合成，不必重新下载
+  if (rec.phase === 'mux') {
+    const video = rec.tracks.find((t) => t.kind === 'video' || t.kind === 'main');
+    const audio = rec.tracks.find((t) => t.kind === 'audio' && !t.skipped);
+    if (video && audio) {
+      muxTracks(id, video, audio);
+      return;
+    }
+  }
+  runTrack(id);
 }
 
 function resumeDownload(id) {
@@ -670,8 +1075,11 @@ function cancelDownload(id) {
   // 必须先从 active 移除：ffmpeg 的 close 回调会把「记录还在」当作失败，
   // 首次失败还会触发重编码重试 —— 点取消反而重新下载一遍。
   active.delete(id);
-  clearParts(rec);
-  unlinkQuiet(rec.currentPath);
+  (rec.tracks || []).forEach((t) => {
+    clearParts(t);
+    unlinkQuiet(t.currentPath);
+    unlinkQuiet(t.savePath);
+  });
   unlinkQuiet(rec.savePath);
   rec.state = 'cancelled';
   if (rec.child) rec.child.kill('SIGTERM');
@@ -683,5 +1091,5 @@ module.exports = {
   startVideoDownload,
   // 仅供单测：分段清理的「保留成品」语义是踩过坑的（见 clearParts 说明），
   // 必须有回归守卫，但它是模块内部函数，导出成 _internals 供测试直接驱动。
-  _internals: { clearParts }
+  _internals: { clearParts, makeTrack, overallPct }
 };
