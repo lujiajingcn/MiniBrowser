@@ -1010,6 +1010,138 @@ body.full-transparent .toolbar .icon {
   color: var(--btn-ghost-hover-fg);
 }
 
+/* ---------- 已保存页面面板 ---------- */
+.saved-pages-panel {
+  position: absolute;
+  top: 116px;
+  right: 12px;
+  width: 400px;
+  max-height: 62%;
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px var(--surface-shadow);
+  display: flex;
+  flex-direction: column;
+  z-index: 17;
+  overflow: hidden;
+}
+
+.saved-pages-panel.hidden {
+  display: none;
+}
+
+.saved-pages-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--surface-head-border);
+  font-weight: 600;
+}
+
+.saved-pages-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.saved-pages-actions button {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 400;
+  padding: 2px 4px;
+}
+
+.saved-pages-actions button:hover {
+  text-decoration: underline;
+}
+
+.saved-pages-dirpath {
+  padding: 5px 12px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--divider);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-pages-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.saved-pages-list li.saved-page-item {
+  padding: 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.saved-pages-list li.saved-page-item:hover {
+  background: var(--hover-bg);
+}
+
+.saved-pages-list li.saved-page-item + li.saved-page-item {
+  border-top: 1px solid var(--divider);
+}
+
+.saved-pages-list li.saved-page-empty {
+  color: var(--fg-muted);
+  padding: 12px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: default;
+}
+
+.sp-name {
+  font-size: 13px;
+  color: var(--fg-app);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-meta {
+  font-size: 11px;
+  color: var(--fg-secondary);
+  margin-top: 3px;
+}
+
+.sp-source {
+  font-size: 11px;
+  color: var(--fg-muted);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.sp-actions button {
+  border: none;
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-fg);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.sp-actions button:hover {
+  background: var(--btn-ghost-hover-bg);
+  color: var(--btn-ghost-hover-fg);
+}
+
 /* 工具栏下载按钮上的「进行中数量」角标 */
 .toolbar .extra-buttons #downloads {
   position: relative;
@@ -1157,6 +1289,7 @@ body.full-transparent .toolbar .icon {
 .zoom-menu,
 .history-panel,
 .downloads-panel,
+.saved-pages-panel,
 .settings-panel,
 .bm-popover,
 .video-picker,

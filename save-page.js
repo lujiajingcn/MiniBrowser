@@ -1,14 +1,12 @@
 'use strict';
 
-const { ipcMain, webContents, app } = require('electron');
+const { ipcMain, webContents } = require('electron');
 const fs = require('node:fs');
-const { getSetting } = require('./settings-store');
 const { uniquePath } = require('./downloads');
+const { ensureSavedPagesDir } = require('./saved-pages');
 
-// 保存目录与「下载」复用同一设置（用户可在设置里改下载目录）
-function saveDir() {
-  return getSetting('downloadDir') || app.getPath('downloads');
-}
+// 存档目录由 saved-pages.js 统一管理：程序同级的 SavedPages/，
+// 与「下载目录」设置完全解耦（设置里改下载目录不影响这里）。
 
 // 把页面标题清洗成合法文件名（截断避免过长）
 function safeBaseName(title, fallback) {
@@ -54,12 +52,11 @@ function setupSavePage() {
     const saveType = type === 'MHTML' ? 'MHTML' : 'HTMLComplete';
     const ext = saveType === 'MHTML' ? '.mhtml' : '.html';
 
-    const dir = saveDir();
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-    } catch (_) {
-      /* ignore */
+    const ensured = ensureSavedPagesDir();
+    if (ensured.error) {
+      return { ok: false, error: '无法创建存档目录：' + ensured.error };
     }
+    const dir = ensured.dir;
 
     const title = (wc.getTitle && wc.getTitle()) || wc.getURL() || 'page';
     const base = safeBaseName(title, 'page');

@@ -135,6 +135,7 @@ const { setupDownloads } = require('./downloads');
 const { setupSettingsIpc } = require('./settings-store');
 const { setupVideoDownloads } = require('./video-download');
 const { setupSavePage } = require('./save-page');
+const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
 
@@ -569,6 +570,7 @@ app.whenReady().then(() => {
   // 视频下载兜底：无 DRM 捕获原始分片 / 有 DRM 区域录屏
   require('./video-fallback').setupVideoFallback();
   setupSavePage();
+  setupSavedPages();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
 
@@ -679,7 +681,6 @@ app.on('web-contents-created', (event, contents) => {
     // 安全加固：强制关闭危险能力。preload 只允许本应用自带的 webview-preload.js，
     // 任何 guest 试图注入的其它 preload（理论上 guest 无法设置本宿主 webview 的属性，
     // 但为稳妥仍做校验）一律剥离，避免任意代码执行。
-    void params;
     const wpPreload = webPreferences.preloadURL || webPreferences.preload || '';
     if (wpPreload && !/webview-preload\.js$/.test(wpPreload)) {
       delete webPreferences.preloadURL;
@@ -694,6 +695,8 @@ app.on('web-contents-created', (event, contents) => {
     // 页面 JS 仍被 contextIsolation 隔离，无法触达预加载。
     webPreferences.sandbox = false;
     webPreferences.allowRunningInsecureContent = false;
+    // 存档是静态快照：原站点脚本在 file:// 下会反复重载同一 URL，必须关掉。
+    applySavedPagePolicy(webPreferences, params);
   });
 
   // 页面 window.open() / target="_blank" 弹窗：

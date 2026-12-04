@@ -53,6 +53,12 @@ const setDlChooseBtn = document.getElementById('set-dl-choose');
 const setAskSaveChk = document.getElementById('set-ask-save');
 const videoDlBtn = document.getElementById('video-dl');
 const savePageBtn = document.getElementById('save-page');
+const savedPagesBtn = document.getElementById('saved-pages');
+const savedPagesPanel = document.getElementById('saved-pages-panel');
+const savedPagesList = document.getElementById('saved-pages-list');
+const savedPagesRefreshBtn = document.getElementById('saved-pages-refresh');
+const savedPagesDirBtn = document.getElementById('saved-pages-dir');
+const savedPagesDirPath = document.getElementById('saved-pages-dirpath');
 const eraserBtn = document.getElementById('eraser');
 const setImportBookmarksBtn = document.getElementById('set-import-bookmarks');
 const setExportBookmarksBtn = document.getElementById('set-export-bookmarks');
@@ -2774,6 +2780,150 @@ async function doSavePage(type) {
   }
 }
 
+// ---------- 已保存页面（离线存档） ----------
+// 存档由主进程 doSavePage 落到程序同级的 SavedPages/ 目录，这里只读列出 + 用 file:// 在新标签打开。
+// 注意：MHTML 走 Chromium 独立 MimeHandler，executeJavaScript 注不进页面上下文，
+// 判定能否打开要看 did-finish-load / 截图，不能靠 JS 注入结果（见 diag-saved-pages.js）。
+
+/** 本地路径 → file:// URL（Windows 反斜杠转正斜杠；UNC 路径保留双斜杠） */
+function fileUrlOf(p) {
+  const s = String(p || '').replace(/\\/g, '/');
+  if (!s) return '';
+  return s.startsWith('//') ? 'file:' + s : 'file:///' + s.replace(/^\/+/, '');
+}
+
+function savedPageTypeLabel(type) {
+  if (type === 'mhtml') return 'MHTML 单文件';
+  if (type === 'html-complete') return '完整网页';
+  return 'HTML';
+}
+
+function savedPagePlaceholder(text) {
+  const li = document.createElement('li');
+  li.className = 'saved-page-empty';
+  li.textContent = text;
+  savedPagesList.appendChild(li);
+}
+
+async function renderSavedPages() {
+  if (!savedPagesList) return;
+  savedPagesList.innerHTML = '';
+  savedPagePlaceholder('扫描中…');
+
+  if (!window.electronAPI || !window.electronAPI.listSavedPages) {
+    savedPagesList.innerHTML = '';
+    savedPagePlaceholder('当前环境不支持查看已保存页面');
+    return;
+  }
+
+  let res;
+  try {
+    res = await window.electronAPI.listSavedPages();
+  } catch (e) {
+    savedPagesList.innerHTML = '';
+    savedPagePlaceholder('扫描失败：' + ((e && e.message) || e));
+    return;
+  }
+
+  savedPagesDirPath.textContent = res && res.dir ? res.dir : '';
+  savedPagesDirPath.title = res && res.dir ? res.dir : '';
+  savedPagesList.innerHTML = '';
+
+  if (!res || !res.ok) {
+    savedPagePlaceholder('扫描失败：' + ((res && res.error) || '未知错误'));
+    return;
+  }
+  if (!res.files || !res.files.length) {
+    savedPagePlaceholder('还没有已保存的页面。用工具栏的「保存页面」按钮存档后，会出现在这里。');
+    return;
+  }
+
+  res.files.forEach((rec) => {
+    const li = document.createElement('li');
+    li.className = 'saved-page-item';
+    li.title = rec.path || '';
+
+    const name = document.createElement('div');
+    name.className = 'sp-name';
+    name.textContent = rec.name;
+    li.appendChild(name);
+
+    const meta = document.createElement('div');
+    meta.className = 'sp-meta';
+    meta.textContent = [savedPageTypeLabel(rec.type), rec.sizeText, rec.timeText]
+      .filter(Boolean)
+      .join(' · ');
+    li.appendChild(meta);
+
+    if (rec.sourceUrl) {
+      const src = document.createElement('div');
+      src.className = 'sp-source';
+      src.textContent = rec.sourceUrl;
+      src.title = rec.sourceUrl;
+      li.appendChild(src);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'sp-actions';
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.textContent = '打开';
+    openBtn.title = '在新标签中打开此存档';
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const url = fileUrlOf(rec.path);
+      if (url) createTab(url);
+    });
+    const locateBtn = document.createElement('button');
+    locateBtn.type = 'button';
+    locateBtn.textContent = '定位';
+    locateBtn.title = '在文件管理器中定位（不改动文件）';
+    locateBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!window.electronAPI || !window.electronAPI.revealSavedPage) return;
+      try {
+        const r = await window.electronAPI.revealSavedPage(rec.path);
+        if (r && r.ok === false) toast('定位失败：' + (r.error || '未知错误'));
+      } catch (err) {
+        toast('定位失败：' + ((err && err.message) || err));
+      }
+    });
+    actions.appendChild(openBtn);
+    actions.appendChild(locateBtn);
+    li.appendChild(actions);
+
+    // 点击整行也能打开，符合「列表项可直接点」的预期
+    li.addEventListener('click', () => {
+      const url = fileUrlOf(rec.path);
+      if (url) createTab(url);
+    });
+    savedPagesList.appendChild(li);
+  });
+}
+
+savedPagesBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  renderSavedPages();
+  showPanel(savedPagesPanel);
+});
+
+savedPagesRefreshBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  renderSavedPages();
+});
+
+savedPagesDirBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const dir = savedPagesDirPath.textContent;
+  if (!dir || !window.electronAPI || !window.electronAPI.revealSavedPage) return;
+  try {
+    const r = await window.electronAPI.revealSavedPage(dir);
+    if (r && r.ok === false) toast('打开目录失败：' + (r.error || '未知错误'));
+  } catch (err) {
+    toast('打开目录失败：' + ((err && err.message) || err));
+  }
+});
+
 // ---------- 下载管理 ----------
 const downloadsMap = new Map(); // id -> 下载记录
 
@@ -3085,9 +3235,9 @@ function openUrlFromPage(url) {
   }
 }
 
-// 三个浮层面板互斥：打开一个时收起其它
+// 浮层面板互斥：打开一个时收起其它
 function showPanel(panel) {
-  [historyPanel, downloadsPanel, settingsPanel].forEach((p) => {
+  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel].forEach((p) => {
     if (p !== panel) p.classList.add('hidden');
   });
   panel.classList.toggle('hidden');
@@ -3099,7 +3249,7 @@ function showPanel(panel) {
 // mb-page-pointer-down 转发到这里。三个面板共用 showPanel 做互斥，
 // 关闭行为也应一致（都只是加 hidden，不需要额外清理）。
 function closePanelsOnOutsideClick() {
-  [settingsPanel, historyPanel, downloadsPanel].forEach((p) => {
+  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel].forEach((p) => {
     if (p) p.classList.add('hidden');
   });
 }
