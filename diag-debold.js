@@ -8,7 +8,7 @@
  *   B 页面里的 <b> / <strong> / <h1> / 内联 font-weight:700 都变成常规字重
  *   C 非粗体元素不受影响
  *   D 再次点击恢复粗体（且 aria-pressed 回到 false）
- *   E 切标签后各自状态独立，按钮态跟随当前标签
+ *   E 全局生效：新标签继承、切标签按钮态一致、关闭时所有页面一起恢复
  *   F 页面导航后样式仍在（insertCSS 的样式会被导航清除，必须重新注入）
  *
  * 用法：node diag-debold.js
@@ -99,8 +99,7 @@ app.whenReady().then(async () => {
     (() => {
       const b = document.getElementById('debold');
       if (!b) return 'no-btn';
-      const t = activeTab();
-      return JSON.stringify({ pressed: b.getAttribute('aria-pressed'), tabDebold: t ? t.debold : null });
+      return JSON.stringify({ pressed: b.getAttribute('aria-pressed'), deboldOn: deboldEnabled });
     })();
   `);
 
@@ -121,7 +120,7 @@ app.whenReady().then(async () => {
   log.push(['去粗后 字重', JSON.stringify(w1)]);
   log.push(['去粗后 按钮', JSON.stringify(b1)]);
   exp(b1.pressed === 'true', '场景A：点击后 aria-pressed 应为 true');
-  exp(b1.tabDebold === true, '场景A：点击后 tab.debold 应为 true');
+  exp(b1.deboldOn === true, '场景A：点击后全局 deboldEnabled 应为 true');
   exp(w1.b === '400', '场景B：<b> 应变为常规，实际 ' + w1.b);
   exp(w1.s === '400', '场景B：<strong> 应变为常规，实际 ' + w1.s);
   exp(w1.h1 === '400', '场景B：<h1> 应变为常规，实际 ' + w1.h1);
@@ -177,26 +176,51 @@ app.whenReady().then(async () => {
   log.push(['导航后 iframe 字重', JSON.stringify(f3)]);
   exp(f3.fb === '400', '场景F：导航后 iframe 内 <b> 仍应去粗体，实际 ' + f3.fb);
 
-  // ---------- E. 切标签状态独立 ----------
+  // ---------- E. 全局生效：新标签继承 + 关闭时所有页面一起恢复 ----------
+  // 此时 F 场景已把去粗体重新打开。新建第二个标签并切过去，
+  // 它必须自动去粗体，按钮也必须保持激活。
   const tabState = await wc.executeJavaScript(`
     (() => {
       const t1 = activeTab();
-      const t2 = createTab('about:blank', false);
+      const t2 = createTab(${JSON.stringify(TEST_HTML)}, false);
       setActiveTab(t2.id);
-      const btn = document.getElementById('debold');
-      const r = JSON.stringify({
-        t1Debold: t1.debold, t2Debold: t2.debold,
-        pressed: btn.getAttribute('aria-pressed'),
+      return JSON.stringify({
+        t1Id: t1.id, t2Id: t2.id,
+        deboldOn: deboldEnabled,
+        pressed: document.getElementById('debold').getAttribute('aria-pressed'),
       });
-      // 切回第一个标签
-      setActiveTab(t1.id);
-      return r;
     })();
   `);
-  log.push(['切标签 状态', tabState]);
   const ts = JSON.parse(tabState);
-  exp(ts.t1Debold === true && ts.t2Debold === false, '场景E：两个标签的开关应互相独立');
-  exp(ts.pressed === 'false', '场景E：切到未开启的标签时按钮应显示未激活');
+  log.push(['新标签 状态', JSON.stringify(ts)]);
+  await wait(2200); // 等新标签的 file:// 页面加载并走完 dom-ready
+  const wT2 = JSON.parse(await weights());
+  log.push(['新标签 字重', JSON.stringify(wT2)]);
+  exp(ts.deboldOn === true, '场景E：去粗体应是全局开关');
+  exp(ts.pressed === 'true', '场景E：切到新标签时按钮仍应显示激活');
+  exp(wT2.b === '400', '场景E：新标签的 <b> 也应去粗体，实际 ' + wT2.b);
+  exp(wT2.h1 === '400', '场景E：新标签的 <h1> 也应去粗体，实际 ' + wT2.h1);
+
+  // 从新标签关闭：两个页面必须一起恢复粗体
+  await wc.executeJavaScript(`document.getElementById('debold').click();`);
+  await wait(800);
+  const wT2off = JSON.parse(await weights());
+  log.push(['关闭后 新标签字重', JSON.stringify(wT2off)]);
+  exp(wT2off.b === '700', '场景E：关闭后新标签 <b> 应恢复粗体，实际 ' + wT2off.b);
+
+  await wc.executeJavaScript(`
+    (() => {
+      const t = tabs.find((x) => x.id === ${ts.t1Id});
+      if (t) setActiveTab(t.id);
+    })();
+  `);
+  await wait(500);
+  const wT1off = JSON.parse(await weights());
+  const bE = JSON.parse(await btnState());
+  log.push(['关闭后 原标签字重', JSON.stringify(wT1off)]);
+  log.push(['关闭后 按钮', JSON.stringify(bE)]);
+  exp(wT1off.b === '700', '场景E：关闭后原标签 <b> 也应恢复粗体，实际 ' + wT1off.b);
+  exp(bE.pressed === 'false' && bE.deboldOn === false, '场景E：关闭后按钮应回到未激活');
 
   console.log('\n======== 去粗体按钮 验证 ========');
   log.forEach(([k, v]) => console.log('  ' + String(k).padEnd(18, ' ') + v));
@@ -206,7 +230,7 @@ app.whenReady().then(async () => {
     fails.forEach((f) => console.error('  X ' + f));
     process.exitCode = 1;
   } else {
-    console.log('\n全部通过：粗体全部去除、恢复、导航后保持、各标签独立。');
+    console.log('\n全部通过：粗体全部去除、恢复、导航后保持、所有标签统一生效。');
   }
   app.quit();
 }).catch((e) => { console.error(e && e.stack); app.quit(); });

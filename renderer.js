@@ -102,6 +102,9 @@ let tabSeq = 0;
 let tabs = [];
 let activeTabId = null;
 let closedTabs = []; // 最近关闭的标签（用于 Ctrl+Shift+T 恢复）
+// 「去除粗体」是全局开关，对所有标签页（含后台标签、之后新建的标签）生效，
+// 不再按标签各自保存状态；与透明模式一样持久化到 localStorage。
+let deboldEnabled = false;
 
 // 常驻「新建标签页」按钮
 const newTabBtn = document.createElement('button');
@@ -230,7 +233,6 @@ function createTab(url, setActive = true) {
     favicon: '',
     loading: false,
     zoomLevel: 0,
-    debold: false, // 是否已开启「去粗体」
     plainText: false, // 是否已开启「纯文本视图」
     webview: null
   };
@@ -246,6 +248,8 @@ function createTab(url, setActive = true) {
   tab.webview = webview;
   tabs.push(tab);
   wireWebview(tab);
+  // 全局去粗体已开启时，新建标签也要立即套用；否则新页面会保持粗体。
+  if (deboldEnabled) applyPageDebold(webview, true);
   renderTabElement(tab);
   if (setActive) setActiveTab(id);
   else saveTabs();
@@ -648,7 +652,7 @@ html, body, body * {
 }`;
 
 // ---------- 去粗体 ----------
-// 把当前页面的粗体字全部降为常规字重。
+// 把页面里的粗体字全部降为常规字重（开关是全局的，作用到所有标签页）。
 //
 // 用 * 通配 + !important，而不是只挑 b/strong/h1 这类语义标签：
 //   语义标签会漏掉大量用 class 加粗的元素（.fw-bold、.text-bold、
@@ -723,6 +727,18 @@ function setInjectedCss(webview, name, css, on, force) {
     return;
   }
   if (key != null && !force) return;
+  // 强制重注入时，旧 key 多数会随导航失效；但 did-navigate 与 dom-ready
+  // 可能各自注入一次，两次样式都落在同一个新文档上。此时旧 key 仍然有效，
+  // 只把它从 Map 里丢掉会残留一份样式 —— 关闭开关后页面依旧是粗体/透明。
+  // 所以移除旧 key 要 best-effort 做一次，失败（已失效）才忽略。
+  if (force && key != null) {
+    try {
+      const r = webview.removeInsertedCSS(key);
+      if (r && typeof r.catch === 'function') r.catch(() => {});
+    } catch (_) {
+      /* ignore */
+    }
+  }
   store.delete(name); // 强制重注入：旧 key 已失效
   try {
     const p = webview.insertCSS(css);
@@ -1277,7 +1293,7 @@ function wireWebview(tab) {
     // insertCSS 注入的样式在导航后会被清除，
     // 所有开着的注入类开关都要强制重新注入一次（force=true，
     // 因为旧 key 已随导航失效，不能因为「已注入过」就跳过）。
-    if (tab.debold) applyPageDebold(tab.webview, true, true);
+    if (deboldEnabled) applyPageDebold(tab.webview, true, true);
     if (isTransparent()) applyPageTransparent(tab.webview, true, true);
     if (isFullTransparent()) applyPageFullTransparent(tab.webview, true, true);
     if (tab.id === activeTabId) {
@@ -1447,7 +1463,7 @@ function wireWebview(tab) {
     // 去粗体：preload 此刻才刚就绪，之前发的 mb-debold-frames 消息它听不到
     // （webview.send 在 preload 加载完成前发出会丢失），这里补发一次。
     // 用 force=true 让主文档的 insertCSS 也重新注入一遍 —— 导航会清掉旧样式。
-    if (tab.debold) applyPageDebold(wv, true, true);
+    if (deboldEnabled) applyPageDebold(wv, true, true);
     // 纯文本覆盖层是 DOM 节点，导航后随旧文档一起消失，必须在 dom-ready 重建。
     // 不能放在 did-navigate：那时新页面尚未加载，会提取到空白文档的文本。
     if (tab.plainText) applyPagePlainText(wv, true);
@@ -4347,28 +4363,38 @@ try {
 
 // ---------- 去粗体 ----------
 /**
- * 更新去粗体按钮的激活态（反映当前标签页的状态）。
+ * 更新去粗体按钮的激活态。
+ * 全局开关对所有标签一致，切标签时按钮态不再随标签变化。
  */
 function updateDeboldButton() {
   if (!deboldBtn) return;
-  const t = activeTab();
-  const on = !!(t && t.debold);
-  deboldBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  deboldBtn.setAttribute('aria-pressed', deboldEnabled ? 'true' : 'false');
 }
 
 /**
- * 切换当前标签页的「去粗体」。
+ * 设置全局「去粗体」开关，并作用到所有已打开的 webview。
  *
- * 状态挂在 tab 对象上，因此切标签时各自的开关互不影响；
- * 页面导航后 insertCSS 的样式会被清除，需要在 did-navigate 里重新注入。
+ * 后台标签也要一并处理：否则切过去才注入，用户会看到「按钮已开、页面还是粗体」。
+ * 状态与透明模式一样写入 localStorage，重启后保持；之后新建的标签由
+ * createTab() 按 deboldEnabled 套用，导航后由 did-navigate/dom-ready 强制重注入。
  */
-function toggleDebold() {
-  const t = activeTab();
-  if (!t || !t.webview) return;
-  t.debold = !t.debold;
-  applyPageDebold(t.webview, t.debold);
+function applyDebold(on) {
+  deboldEnabled = !!on;
+  try {
+    localStorage.setItem('mb_debold', deboldEnabled ? '1' : '0');
+  } catch (_) {
+    /* ignore */
+  }
+  tabs.forEach((t) => {
+    if (t.webview) applyPageDebold(t.webview, deboldEnabled);
+  });
   updateDeboldButton();
-  toast(t.debold ? '已去除粗体' : '已恢复粗体');
+}
+
+/** 切换全局「去粗体」：所有页面一起生效 / 一起恢复。 */
+function toggleDebold() {
+  applyDebold(!deboldEnabled);
+  toast(deboldEnabled ? '已去除粗体（所有页面）' : '已恢复粗体（所有页面）');
 }
 
 if (deboldBtn) {
@@ -4436,6 +4462,14 @@ try {
   } else if (localStorage.getItem('mb_transparent') === '1') {
     setTransparentLevel(1);
   }
+} catch (_) {
+  /* ignore */
+}
+
+// 恢复上次的「去除粗体」全局开关。此时标签尚未创建，
+// 后续 createTab() 会按 deboldEnabled 给每个新 webview 套用。
+try {
+  if (localStorage.getItem('mb_debold') === '1') applyDebold(true);
 } catch (_) {
   /* ignore */
 }
