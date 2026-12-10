@@ -48,7 +48,7 @@ function resolveElectron() {
   return null;
 }
 
-function main() {
+async function main() {
   const electron = resolveElectron();
   if (!electron) {
     writeErrLine('[start] 找不到 electron 可执行文件，请先执行 npm install');
@@ -82,6 +82,23 @@ function main() {
   // 透传常用参数（如 --disable-gpu）
   const extraArgs = process.argv.slice(2);
   const args = extraArgs.length ? extraArgs : [ROOT];
+
+  // GitHub DNS 劫持修复：若 github.com 被解析到非官方 IP，追加
+  // --host-resolver-rules 强制映射到官方 IP（仅影响本 Electron 进程）。
+  // 解析正常或显式关闭（MB_GITHUB_DNS_FIX=0）时不注入任何参数。
+  let dnsFixArgs = [];
+  try {
+    dnsFixArgs = await require('./github-dns-fix').buildHostResolverArgs();
+    if (dnsFixArgs.length) {
+      // 参数必须在 app 路径（ROOT）之前，否则会被当作应用参数而非 Electron 开关。
+      args.unshift(...dnsFixArgs);
+      if (!QUIET) {
+        writeLine('[start] 检测到 github.com DNS 被劫持，已注入：' + dnsFixArgs[0]);
+      }
+    }
+  } catch (_) {
+    /* DNS 检测失败不能阻断启动 */
+  }
 
   const startedAt = Date.now();
   const child = spawn(electron, args, {
