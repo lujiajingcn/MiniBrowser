@@ -36,6 +36,7 @@ const settingsBtn = document.getElementById('settings');
 const zoomBtn = document.getElementById('zoom');
 const pinBtn = document.getElementById('pin');
 const deboldBtn = document.getElementById('debold');
+const grayscaleBtn = document.getElementById('grayscale');
 const plainTextBtn = document.getElementById('plain-text');
 const zoomMenu = document.getElementById('zoom-menu');
 const zoomMenuList = document.getElementById('zoom-menu-list');
@@ -105,6 +106,9 @@ let closedTabs = []; // 最近关闭的标签（用于 Ctrl+Shift+T 恢复）
 // 「去除粗体」是全局开关，对所有标签页（含后台标签、之后新建的标签）生效，
 // 不再按标签各自保存状态；与透明模式一样持久化到 localStorage。
 let deboldEnabled = false;
+// 「黑白模式」同样是全局开关：给宿主侧所有 webview 加灰度滤镜，
+// 新建标签自动继承，不需要逐页注入 CSS。
+let grayscaleEnabled = false;
 
 // 常驻「新建标签页」按钮
 const newTabBtn = document.createElement('button');
@@ -250,6 +254,7 @@ function createTab(url, setActive = true) {
   wireWebview(tab);
   // 全局去粗体已开启时，新建标签也要立即套用；否则新页面会保持粗体。
   if (deboldEnabled) applyPageDebold(webview, true);
+  if (grayscaleEnabled) applyPageGrayscale(webview, true);
   renderTabElement(tab);
   if (setActive) setActiveTab(id);
   else saveTabs();
@@ -309,6 +314,7 @@ function setActiveTab(id) {
   refreshBookmarkStar();
   updateZoomIndicator();
   updateDeboldButton();
+  updateGrayscaleButton();
   updatePlainTextButton();
   // 切标签后缩放菜单里的档位就不再对应当前标签了，直接收起。
   hideZoomMenu();
@@ -839,6 +845,145 @@ function applyPageDebold(webview, on, force) {
   }
 }
 
+// ---------- 黑白模式（页面内颜色改写） ----------
+//
+// 不用 filter: grayscale() 盖在整个 webview 上：那样会把文字也放进被滤镜
+// 处理的合成层，Chromium 会切换抗锯齿路径，黑色文字看起来变灰、变淡。
+// 这里改为只改写**颜色值**：把有彩色的 CSS 颜色转成等亮度灰色，
+// 中性色（黑、白、灰）原样保留 —— 黑色文字的像素和渲染路径都不变。
+// 图片/视频/canvas 这类没有文字的元素才用 grayscale 滤镜。
+const GRAYSCALE_SCRIPT = `(function(on) {
+  var FLAG = '__mbGrayOn';
+  var ORIG = '__mbGrayOrig';
+  // 必须是 kebab-case：CSSStyleDeclaration.setProperty/getPropertyValue
+  // 不接受 camelCase（'backgroundColor' 会静默失败，颜色根本改不上）
+  var PROPS = [
+    'color', 'background-color',
+    'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+    'outline-color', 'text-decoration-color', 'column-rule-color', 'caret-color',
+    'fill', 'stroke',
+    // 值为「字符串里含颜色」的属性，走 grayColors 逐个替换
+    'background-image', 'box-shadow', 'text-shadow'
+  ];
+  var MEDIA = /^(IMG|VIDEO|CANVAS|PICTURE)$/;
+  var timer = null;
+
+  function gray(c) {
+    var m = /^rgba?\\(([^)]+)\\)$/.exec(c || '');
+    if (!m) return null;
+    var p = m[1].split(',').map(function(s) { return parseFloat(s); });
+    if (p.length < 3 || isNaN(p[0]) || isNaN(p[1]) || isNaN(p[2])) return null;
+    var r = p[0], g = p[1], b = p[2], a = p.length > 3 ? p[3] : 1;
+    // 中性色（含纯黑）不动，保证黑色文字完全不变
+    if (r === g && g === b) return null;
+    var l = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    return a === 1
+      ? 'rgb(' + l + ',' + l + ',' + l + ')'
+      : 'rgba(' + l + ',' + l + ',' + l + ',' + a + ')';
+  }
+
+  /** 背景渐变 / 阴影里的颜色逐个转灰；中性色原样保留。 */
+  function grayColors(v) {
+    if (!v || v === 'none') return null;
+    var out = v.replace(/rgba?\\([^)]+\\)/g, function(m) {
+      var g = gray(m);
+      return g || m;
+    });
+    return out === v ? null : out;
+  }
+
+  function applyTo(doc) {
+    if (!doc || !doc.defaultView) return;
+    var win = doc.defaultView;
+    var all = doc.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      if (!el.style) continue;
+      var orig = el[ORIG];
+      if (on && !orig) {
+        orig = {};
+        for (var k = 0; k < PROPS.length; k++) {
+          var prop = PROPS[k];
+          var v = el.style.getPropertyValue(prop);
+          // 即使原本没有内联值也要记下来：关闭时要 removeProperty，
+          // 否则我们加上的 !important 灰色会一直留着，页面恢复不了彩色。
+          orig[prop] = { value: v || null, priority: el.style.getPropertyPriority(prop) };
+        }
+        if (MEDIA.test(el.tagName)) {
+          var f = el.style.getPropertyValue('filter');
+          orig.filter = { value: f || null, priority: el.style.getPropertyPriority('filter') };
+        }
+        el[ORIG] = orig;
+      }
+      if (on) {
+        var cs = win.getComputedStyle(el);
+        for (var j = 0; j < PROPS.length; j++) {
+          var p2 = PROPS[j];
+          var raw = cs.getPropertyValue(p2);
+          var stringProp = (p2 === 'background-image' || p2 === 'box-shadow' || p2 === 'text-shadow');
+          var nv = stringProp ? grayColors(raw) : gray(raw);
+          // 已经是灰色就别再写，避免 MutationObserver 自激
+          if (nv && el.style.getPropertyValue(p2) !== nv) {
+            try { el.style.setProperty(p2, nv, 'important'); } catch (e) {}
+          }
+        }
+        if (MEDIA.test(el.tagName) && el.style.getPropertyValue('filter') !== 'grayscale(1)') {
+          try { el.style.setProperty('filter', 'grayscale(1)', 'important'); } catch (e) {}
+        }
+      } else if (orig) {
+        Object.keys(orig).forEach(function(prop) {
+          var o = orig[prop];
+          if (o.value) el.style.setProperty(prop, o.value, o.priority);
+          else el.style.removeProperty(prop);
+        });
+        delete el[ORIG];
+      }
+    }
+    // 同源 iframe：主文档脚本进不去，递归处理可访问的 iframe 文档
+    var frames = doc.querySelectorAll('iframe, frame');
+    for (var n = 0; n < frames.length; n++) {
+      try { applyTo(frames[n].contentDocument); } catch (e) {}
+    }
+  }
+
+  function schedule() {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function() { timer = null; if (winOn()) applyTo(document); }, 120);
+  }
+  function winOn() { return !!window[FLAG]; }
+
+  window[FLAG] = !!on;
+  if (on) {
+    applyTo(document);
+    if (!window[FLAG + 'Observer']) {
+      window[FLAG + 'Observer'] = new MutationObserver(schedule);
+      window[FLAG + 'Observer'].observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class']
+      });
+    }
+  } else {
+    if (window[FLAG + 'Observer']) {
+      window[FLAG + 'Observer'].disconnect();
+      window[FLAG + 'Observer'] = null;
+    }
+    applyTo(document); // 还原原有内联样式
+  }
+  return { on: !!on, flag: window[FLAG] };
+})(ON_FLAG)`;
+
+/** 对单个 webview 开启/关闭黑白模式（页面内颜色改写，不动文字层滤镜）。 */
+function applyPageGrayscale(webview, on) {
+  if (!webview || typeof webview.executeJavaScript !== 'function') return;
+  try {
+    const p = webview.executeJavaScript(
+      GRAYSCALE_SCRIPT.replace('ON_FLAG', on ? 'true' : 'false')
+    );
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 // ---------- 纯文本视图 ----------
 // 把当前页面渲染成「只有文字」的视图：提取 innerText 后放进一个铺满视口的
 // <pre> 覆盖层，原页面 DOM 保持不动（关闭时移除覆盖层即可完整恢复）。
@@ -1294,6 +1439,7 @@ function wireWebview(tab) {
     // 所有开着的注入类开关都要强制重新注入一次（force=true，
     // 因为旧 key 已随导航失效，不能因为「已注入过」就跳过）。
     if (deboldEnabled) applyPageDebold(tab.webview, true, true);
+    if (grayscaleEnabled) applyPageGrayscale(tab.webview, true);
     if (isTransparent()) applyPageTransparent(tab.webview, true, true);
     if (isFullTransparent()) applyPageFullTransparent(tab.webview, true, true);
     if (tab.id === activeTabId) {
@@ -1464,6 +1610,7 @@ function wireWebview(tab) {
     // （webview.send 在 preload 加载完成前发出会丢失），这里补发一次。
     // 用 force=true 让主文档的 insertCSS 也重新注入一遍 —— 导航会清掉旧样式。
     if (deboldEnabled) applyPageDebold(wv, true, true);
+    if (grayscaleEnabled) applyPageGrayscale(wv, true);
     // 纯文本覆盖层是 DOM 节点，导航后随旧文档一起消失，必须在 dom-ready 重建。
     // 不能放在 did-navigate：那时新页面尚未加载，会提取到空白文档的文本。
     if (tab.plainText) applyPagePlainText(wv, true);
@@ -4404,6 +4551,50 @@ if (deboldBtn) {
   });
 }
 
+// ---------- 黑白模式 ----------
+/**
+ * 更新黑白模式按钮的激活态（全局状态，切标签不变）。
+ */
+function updateGrayscaleButton() {
+  if (!grayscaleBtn) return;
+  grayscaleBtn.setAttribute('aria-pressed', grayscaleEnabled ? 'true' : 'false');
+}
+
+/**
+ * 设置全局黑白模式。
+ *
+ * 通过页面内颜色改写实现（见 GRAYSCALE_SCRIPT）：只把有彩色的颜色值转成
+ * 灰色，中性色（黑/白/灰）原样保留；不给文字加任何滤镜，因此对黑色文字的
+ * 渲染和像素零影响。所有已打开的标签、后台标签一起处理；新建标签与导航后
+ * 由 createTab / did-navigate / dom-ready 补做。
+ */
+function applyGrayscale(on) {
+  grayscaleEnabled = !!on;
+  document.body.classList.toggle('grayscale', grayscaleEnabled);
+  try {
+    localStorage.setItem('mb_grayscale', grayscaleEnabled ? '1' : '0');
+  } catch (_) {
+    /* ignore */
+  }
+  tabs.forEach((t) => {
+    if (t.webview) applyPageGrayscale(t.webview, grayscaleEnabled);
+  });
+  updateGrayscaleButton();
+}
+
+/** 切换全局黑白模式：所有页面一起变黑白 / 一起恢复彩色。 */
+function toggleGrayscale() {
+  applyGrayscale(!grayscaleEnabled);
+  toast(grayscaleEnabled ? '已切换为黑白模式（所有页面）' : '已恢复彩色（所有页面）');
+}
+
+if (grayscaleBtn) {
+  grayscaleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleGrayscale();
+  });
+}
+
 // ---------- 纯文本视图 ----------
 /** 更新纯文本按钮的激活态（反映当前标签页的状态）。 */
 function updatePlainTextButton() {
@@ -4470,6 +4661,13 @@ try {
 // 后续 createTab() 会按 deboldEnabled 给每个新 webview 套用。
 try {
   if (localStorage.getItem('mb_debold') === '1') applyDebold(true);
+} catch (_) {
+  /* ignore */
+}
+
+// 恢复上次的「黑白模式」全局开关（宿主 CSS 类，标签创建前后都可生效）。
+try {
+  if (localStorage.getItem('mb_grayscale') === '1') applyGrayscale(true);
 } catch (_) {
   /* ignore */
 }

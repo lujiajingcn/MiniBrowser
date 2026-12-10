@@ -27,7 +27,8 @@ app.whenReady().then(async () => {
   await wc.loadURL('about:blank');
   await wc.executeJavaScript(`
     try {
-      ['mb_transparent','mb_full_transparent','mb_frameless','mb_frameless2','mb_bookmarks','mb_tabs']
+      ['mb_transparent','mb_full_transparent','mb_frameless','mb_frameless2','mb_bookmarks','mb_tabs',
+       'mb_debold','mb_grayscale']
         .forEach(k => localStorage.removeItem(k));
     } catch (e) {}
   `);
@@ -40,7 +41,7 @@ app.whenReady().then(async () => {
   const BUTTON_IDS = [
     'back', 'forward', 'reload', 'home', 'go', 'bookmark', 'find', 'history',
     'devtools', 'downloads', 'video-dl', 'save-page', 'eraser', 'debold',
-    'pin', 'settings', 'win-min', 'win-max', 'win-close'
+    'grayscale', 'pin', 'settings', 'win-min', 'win-max', 'win-close'
   ];
   const icons = await wc.executeJavaScript(`(ids => ids.map(id => {
     const b = document.getElementById(id);
