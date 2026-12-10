@@ -190,6 +190,36 @@ function updateLock(url) {
   lockEl.title = secure ? '安全连接 (HTTPS)' : '未加密连接';
 }
 
+// ---------- 加载状态兜底 ----------
+// 现象：页面正文已完整渲染，但某个子资源请求被挂起（本机代理会「既不成功也不失败」），
+// Chromium 的 did-stop-loading 因此永不触发，标签图标和工具栏一直转圈。
+// 对策：主文档就绪后只给短宽限；另设硬超时兜底（防止 did-finish-load 也不来的情况）。
+// 只清 UI 加载态，不调用 webview.stop() —— 页面内容已可用，后台请求挂着不影响阅读。
+const LOADING_HARD_TIMEOUT_MS = 20000;
+const LOADING_FINISH_GRACE_MS = 3000;
+
+function clearLoadingTimer(tab) {
+  if (tab._loadingTimer) {
+    clearTimeout(tab._loadingTimer);
+    tab._loadingTimer = null;
+  }
+}
+
+function settleLoading(tab) {
+  clearLoadingTimer(tab);
+  if (!tab.loading) return;
+  tab.loading = false;
+  if (tab.id === activeTabId) {
+    loadingBar.classList.remove('active');
+    setButtonIcon(reloadBtn, 'i-reload');
+  }
+}
+
+function scheduleLoadingSettle(tab, ms) {
+  clearLoadingTimer(tab);
+  tab._loadingTimer = setTimeout(() => settleLoading(tab), ms);
+}
+
 // ---------- 标签页管理 ----------
 function createTab(url, setActive = true) {
   const id = ++tabSeq;
@@ -296,6 +326,7 @@ function closeTab(id) {
   if (idx < 0) return;
   const wasActive = id === activeTabId;
   const t = tabs[idx];
+  clearLoadingTimer(t);
   if (t.url && t.url !== homeUrl()) {
     closedTabs.push({ url: t.url, title: t.title || t.url });
     if (closedTabs.length > 20) closedTabs.shift();
@@ -1229,13 +1260,16 @@ function wireWebview(tab) {
       loadingBar.classList.add('active');
       setButtonIcon(reloadBtn, 'i-stop');
     }
+    // 硬超时：无论 did-stop-loading 来不来，最多转 20 秒就收起加载态。
+    scheduleLoadingSettle(tab, LOADING_HARD_TIMEOUT_MS);
+  });
+  wv.addEventListener('did-finish-load', () => {
+    // 主文档就绪 = 用户已经能看到页面内容。若此时还在 loading，
+    // 说明是子资源挂起，给 3 秒宽限后收起，避免一直转圈。
+    if (tab.loading) scheduleLoadingSettle(tab, LOADING_FINISH_GRACE_MS);
   });
   wv.addEventListener('did-stop-loading', () => {
-    tab.loading = false;
-    if (tab.id === activeTabId) {
-      loadingBar.classList.remove('active');
-      setButtonIcon(reloadBtn, 'i-reload');
-    }
+    settleLoading(tab);
   });
   wv.addEventListener('did-navigate', (e) => {
     tab.url = e.url;

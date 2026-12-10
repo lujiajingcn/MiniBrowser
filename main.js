@@ -148,8 +148,8 @@ function createWindow(offscreen) {
   const win = new BrowserWindow({
     width: 1280,
     height: 820,
-    minWidth: 640,
-    minHeight: 480,
+    minWidth: 320,
+    minHeight: 240,
     show: !offscreen,
     icon: APP_ICON, // 任务栏/Alt+Tab 显示应用图标，而非 Electron 默认图标
     // transparent:true 让窗口本身支持透明合成（透明模式下桌面可透出）。
