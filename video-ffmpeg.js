@@ -40,45 +40,122 @@ function originOf(u) {
  * 由 descriptor 构造「请求头部分」：UA + 需要额外发送的头。
  * 抽出来是为了让单流下载（buildFfmpegArgs）与分轨下载（buildTrackArgs）共用同一套鉴权逻辑。
  *
+ * 两种模式：
+ *   1. **有嗅探到的原请求头**（descriptor.extraHeaders，来自 video-sniff-core.pickRequestHeaders）：
+ *      Referer / Origin / Cookie 一律用浏览器真实发出的值，**不凭空虚构**。
+ *      真机实测（2026-12-05 missav.ws → c.surrit.com/playlist.m3u8）：只发 UA + origin 形式
+ *      Referer 时 ffmpeg 直接 403，复现真实头才放行。
+ *   2. 没有原请求头（DOM 上报的 <video> 源）：退回 origin 形式的 Referer + Origin，
+ *      与浏览器 strict-origin-when-cross-origin 的默认行为一致（该策略下 CDN 实测放行）。
+ *
  * @returns {{ua: string, headers: string[]}}
  */
 function buildRequestHeaders(descriptor) {
-  const ua = (descriptor && descriptor.ua) || 'Mozilla/5.0';
+  const d = descriptor || {};
+  const ua = d.ua || 'Mozilla/5.0';
   const headers = [];
 
-  // Referer / Origin 统一用「源（origin）」形式，与浏览器默认的 referrer policy 一致：
-  // 跨源请求（页面域名 → 独立 CDN 域名）时浏览器只发 origin（strict-origin-when-cross-origin），
-  // 不带路径；Origin 头本身也从不含路径。照搬浏览器行为，兼容性最好（实测该 CDN 按此放行）。
-  const origin = originOf((descriptor && (descriptor.referer || descriptor.pageUrl)) || '');
-  if (origin) {
-    headers.push('Referer: ' + origin + '/');
-    headers.push('Origin: ' + origin);
+  // 规整 extraHeaders（数组 [{name,value}] 或对象两种形态都收）
+  const extra = [];
+  if (Array.isArray(d.extraHeaders)) {
+    d.extraHeaders.forEach((h) => {
+      if (h && h.name && h.value != null) extra.push({ name: String(h.name), value: String(h.value) });
+    });
+  } else if (d.extraHeaders && typeof d.extraHeaders === 'object') {
+    Object.keys(d.extraHeaders).forEach((k) => extra.push({ name: k, value: String(d.extraHeaders[k]) }));
+  }
+  const pickExtra = (name) => {
+    const want = name.toLowerCase();
+    const hit = extra.find((h) => h.name.toLowerCase() === want);
+    return hit ? hit.value.replace(/[\r\n]+/g, ' ').trim() : '';
+  };
+  const hasSniffed = extra.length > 0;
+
+  // 允许透传的头：鉴权相关 + 浏览器特征头。
+  // 刻意不透传 Accept-Encoding（ffmpeg 自己处理压缩，乱传会拿到 gzip 字节流导致解不开），
+  // 也不透传 Range / If-* （会让 ffmpeg 只拿到半截或 304 空响应）。
+  // referer / origin / cookie 单独处理（它们要覆盖下面兜底构造的值）。
+  const allow = /^(authorization|x-[a-z0-9-]+|sec-[a-z0-9-]+|accept-language|accept)$/i;
+
+  const refExtra = pickExtra('referer');
+  const originExtra = pickExtra('origin');
+  const cookieExtra = pickExtra('cookie');
+
+  if (refExtra) {
+    headers.push('Referer: ' + refExtra);
+  } else {
+    const origin = originOf(d.referer || d.pageUrl || '');
+    if (origin) headers.push('Referer: ' + origin + '/');
+  }
+
+  if (originExtra) {
+    headers.push('Origin: ' + originExtra);
+  } else if (!hasSniffed) {
+    // 有嗅探头时浏览器没发 Origin 就别编一个 —— 多余的 Origin 反而可能触发 CORS 拒绝。
+    const origin = originOf(d.referer || d.pageUrl || '');
+    if (origin) headers.push('Origin: ' + origin);
   }
 
   // Cookie：登录态 / 会员视频站的关键。浏览器发请求时必然带上，而 ffmpeg 是独立进程，
-  // 不给就是「浏览器里能播、ffmpeg 403」。由 video-download.js 从 session.cookies 取好后传入。
-  if (descriptor && descriptor.cookie) {
-    headers.push('Cookie: ' + String(descriptor.cookie).replace(/[\r\n]+/g, ' '));
-  }
+  // 不给就是「浏览器里能播、ffmpeg 403」。优先用嗅探到的原值（与浏览器完全一致），
+  // 否则用主进程从 session.cookies 取到的该域 Cookie。
+  const cookie = cookieExtra || (d.cookie ? String(d.cookie).replace(/[\r\n]+/g, ' ') : '');
+  if (cookie) headers.push('Cookie: ' + cookie);
 
-  // 嗅探到的原请求头：只放行「安全且可能影响鉴权」的几个。
-  // 刻意不透传 Accept-Encoding（ffmpeg 自己处理压缩，乱传会拿到 gzip 字节流导致解不开），
-  // 也不透传 Range / If-* （会让 ffmpeg 只拿到半截或 304 空响应）。
-  if (descriptor && descriptor.extraHeaders) {
-    const allow = /^(authorization|x-[a-z0-9-]+|sec-[a-z0-9-]+|accept-language|accept)$/i;
-    const src = descriptor.extraHeaders;
-    const push = (name, value) => {
-      const n = String(name || '');
-      if (!allow.test(n)) return;
-      const v = String(value == null ? '' : value).replace(/[\r\n]+/g, ' ');
-      if (!v) return;
-      headers.push(n + ': ' + v);
-    };
-    if (Array.isArray(src)) src.forEach((h) => h && push(h.name, h.value));
-    else if (typeof src === 'object') Object.keys(src).forEach((k) => push(k, src[k]));
-  }
+  extra.forEach((h) => {
+    if (!allow.test(h.name)) return;
+    const v = h.value.replace(/[\r\n]+/g, ' ').trim();
+    if (!v) return;
+    headers.push(h.name + ': ' + v);
+  });
 
   return { ua, headers };
+}
+
+/**
+ * 把 URL 里的 `range` 查询参数改写成「从 0 到文件末尾」（Vimeo 实测）。
+ *
+ * Vimeo 播放器请求 progressive MP4 时会把字节范围写进 URL：
+ *   ...mp4?pathsig=...&r=dXM%3D&range=2426-7075
+ * 嗅探器抓到的正是这个「片段 URL」。下载器刻意不透传 HTTP Range 头
+ * （避免只拿到半截），但 URL 里的 query 参数依然生效 —— CDN 只返回那
+ * 4650 字节的中间片段，ffmpeg 读不到 ftyp/moov，报
+ * `error reading header` / `Invalid data found when processing input`。
+ * 真机二次实测：删掉 range → 403（CDN 要求该参数存在）。所以既不删、也不用小片段值，
+ * 而是保留参数形式，把区间放大到整段；签名参数 pathsig/r 原样保留。
+ *
+ * 只处理标准 URL（带 scheme）；blob: / data: 等原样返回。
+ */
+const FULL_RANGE_END = '2147483647'; // 2GB，足够覆盖绝大多数视频且不溢出
+function normalizeRangeQuery(url) {
+  if (typeof url !== 'string' || !url || !/^https?:\/\//i.test(url)) return url;
+  const hashIdx = url.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const qIdx = beforeHash.indexOf('?');
+  if (qIdx < 0) return url;
+  const parts = beforeHash.slice(qIdx + 1).split('&');
+  let changed = false;
+  const rewritten = parts.map((part) => {
+    const eq = part.indexOf('=');
+    const rawKey = eq < 0 ? part : part.slice(0, eq);
+    let key = rawKey;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+    } catch (_) {
+      /* 用原始 key 判断 */
+    }
+    if (eq >= 0 && /^range$/i.test(key)) {
+      changed = true;
+      return rawKey + '=0-' + FULL_RANGE_END;
+    }
+    return part;
+  });
+  // 【关键】不能用 new URL + searchParams.set + toString()：URLSearchParams 会
+  // 重新序列化所有参数，把签名里的 `~` 编成 `%7E`，Vimeo 的 pathsig 会因此对不上。
+  // 只在原始字符串上替换 range 的值，其它参数保持逐字节不变。
+  if (!changed) return url;
+  return beforeHash.slice(0, qIdx) + '?' + rewritten.join('&') + hash;
 }
 
 /**
@@ -101,7 +178,12 @@ function buildInputArgs(url, descriptor, proxy, opts) {
   if (opts && typeof opts.startSeconds === 'number' && opts.startSeconds > 0) {
     args.push('-ss', formatSeekTime(opts.startSeconds));
   }
-  args.push('-i', url);
+  // 去掉 ffmpeg 自带的 Range 头（实测它对 HLS 清单也会发 `Range: bytes=0-`，而浏览器
+  // 用 XHR 拉 m3u8 不带 Range）。个别 CDN 见到 Range 直接 403 —— 只在「补齐请求头仍被拒、
+  // 且浏览器内核能正常取到」时由 video-download.js 触发重试，正常路径不用。
+  // 代价：失去输入侧 seek 能力（moov 在文件尾的 MP4 会读不到索引），所以不做默认行为。
+  if (opts && opts.noRange) args.push('-seekable', '0');
+  args.push('-i', normalizeRangeQuery(url));
   return args;
 }
 
@@ -355,6 +437,7 @@ module.exports = {
   parseProxyResult,
   withScheme,
   originOf,
+  normalizeRangeQuery,
   buildRequestHeaders,
   buildInputArgs,
   buildFfmpegArgs,

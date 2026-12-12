@@ -396,7 +396,13 @@ function restoreTabs() {
   }
 }
 
+// 异步视频菜单的代次：showVideoContextMenu 里 await 嗅探结果期间，
+// 用户可能点了页面（hideContextMenu）或又右键了别处，旧结果必须作废，
+// 否则会出现「点了页面菜单又冒出来」/后一次右键被前一次结果覆盖。
+let videoMenuSeq = 0;
+
 function hideContextMenu() {
+  videoMenuSeq++;
   contextMenu.classList.add('hidden');
 }
 
@@ -1577,7 +1583,8 @@ function wireWebview(tab) {
     }
     if (e.channel === 'mb-video-context-menu') {
       const payload = e.args && e.args[0] ? e.args[0] : {};
-      showVideoContextMenu(payload, wv);
+      // async：内部 await 嗅探结果；异常要接住，避免 unhandled rejection
+      showVideoContextMenu(payload, wv).catch(() => {});
       return;
     }
   });
@@ -2917,9 +2924,13 @@ findBtn.addEventListener('click', () => {
 let lastPageVideos = []; // 最近一次上报的页面视频列表
 let videoReportWaiters = []; // 等待「guest 上报视频列表」的回调
 
-// 从一组源里挑「最适合下载」的那个：HLS 优先（能转封装为 MP4），其次 mp4，最后兜底
+// 从一组源里挑「最适合下载」的那个：Vimeo config 最优先，其次 HLS，再次 mp4，最后兜底
 function pickVideoSource(sources) {
   if (!sources || !sources.length) return null;
+  // Vimeo config 优先：主进程会把它的 JSON 换出官方签名的完整直链。
+  // 播放器那个带 range 的分片 mp4 URL 反而下不了整段（pathsig 绑定了 range 值）。
+  const cfg = sources.find((s) => s.kind === 'vimeo-config');
+  if (cfg) return cfg;
   const hls = sources.find((s) => s.kind === 'hls');
   if (hls) return hls;
   const mp4 = sources.find((s) => s.kind === 'mp4');
@@ -2948,7 +2959,9 @@ function invokeDownloadVideo(source, title) {
   window.electronAPI
     .downloadVideo({
       url: source.url,
-      kind: source.kind === 'hls' ? 'hls' : source.kind === 'dash' ? 'dash' : 'direct',
+      kind: source.kind === 'hls' ? 'hls' :
+            source.kind === 'dash' ? 'dash' :
+            source.kind === 'vimeo-config' ? 'vimeo-config' : 'direct',
       title: title || 'video',
       // 优先用嗅探到的原请求头：那是浏览器真实发出的，最能通过防盗链校验
       referer: source.referer || pageUrl,
@@ -3035,6 +3048,9 @@ function buildVideoEntries(domVideos, sniffed, pageTitle) {
     const base = {
       referer: c.referer || '',
       ua: c.ua || '',
+      // 嗅探到的原请求头（sec-fetch-* / accept / 完整 Referer / Cookie 等）：
+      // 防盗链站点（实测 missav.ws 的 c.surrit.com）没有它就是 403
+      extraHeaders: c.extraHeaders || null,
       sizeText: c.sizeText || '',
       durationText: c.durationText || '',
       title: pageTitle
@@ -3129,6 +3145,7 @@ function buildVideoEntries(domVideos, sniffed, pageTitle) {
 function kindLabel(kind) {
   if (kind === 'hls') return 'HLS 流';
   if (kind === 'dash') return 'DASH 流';
+  if (kind === 'vimeo-config') return 'Vimeo 配置';
   if (kind === 'mp4') return 'MP4';
   if (kind === 'webm') return 'WebM';
   if (kind === 'flv') return 'FLV';
@@ -3269,39 +3286,72 @@ function showVideoPicker(entries, pageTitle) {
   videoPickerEl.classList.remove('hidden');
 }
 
-// 右键视频弹出的菜单
-function showVideoContextMenu(payload, wv) {
-  const sources = (payload && payload.sources) || [];
-  const chosen = pickVideoSource(sources);
+// 右键视频弹出的菜单。
+// 【为什么要合并两路源】原先这里只读 payload.sources（DOM 扫描结果），
+// 而 Vimeo 这类用 MSE/DASH 播放的站点 DOM 上只有 blob:，DOM 路径恒定为空，
+// 于是永远显示「无可下载的视频源」。工具栏的「下载视频」按钮走的是
+// requestAndDownloadVideo()，它会把网络嗅探候选一起合并进来。这里改成复用
+// 同一套 buildVideoEntries，让右键菜单与工具栏拿到完全一致的候选列表。
+async function showVideoContextMenu(payload, wv) {
+  const p = payload || {};
+  // 自己占一个代次：连续右键时后一次会让前一次的异步结果作废。
+  // hideContextMenu（点页面 / 点菜单项）也会递增，同样能作废尚未渲染的菜单。
+  const seq = ++videoMenuSeq;
+
+  // DOM 源直接用右键当刻 guest 实时算出的 p.sources（webview-preload 已穿透
+  // 覆盖层与同源 iframe）。不再走 requestDomVideos：那是全局最近一次上报，
+  // 既多等 300~400ms，又可能串进页面上其它视频的源。
+  const domVideos = [{ sources: p.sources || [], title: p.title, pageUrl: p.pageUrl }];
+
+  let sniffed = [];
+  try {
+    if (window.electronAPI && window.electronAPI.listSniffedVideos) {
+      const r = await window.electronAPI.listSniffedVideos(guestIdOf(wv));
+      sniffed = (r && r.candidates) || [];
+    }
+  } catch (_) {
+    /* 嗅探不可用时退化为仅 DOM 来源 */
+  }
+
+  // await 期间用户可能点了页面或再次右键 → 本次结果作废，避免菜单闪回/串味
+  if (seq !== videoMenuSeq) return;
+
+  const entries = buildVideoEntries(domVideos, sniffed, p.title || 'video');
   contextMenuList.innerHTML = '';
-  if (!chosen) {
+  if (!entries.length) {
     const li = document.createElement('li');
     li.className = 'disabled';
     li.textContent = '无可下载的视频源';
     contextMenuList.appendChild(li);
   } else {
+    const chosen = pickVideoSource(entries);
     const main = document.createElement('li');
-    // 文案统一以「下载」开头，并显式说明产物始终是 MP4（HLS 流会转封装为 MP4）
-    main.textContent =
-      '下载（' + (chosen.kind === 'hls' ? 'HLS 流 → MP4' : '保存为 MP4') + '）' +
-      (payload && payload.playing ? ' · 正在播放' : '');
+    // 文案统一以「下载」开头，并显式说明产物始终是 MP4（HLS/DASH 流会转封装为 MP4）。
+    // 带上清晰度（chosen.quality 来自清单变体），否则 1080p/720p 只能去完整面板看。
+    const chosenQuality = chosen.quality ? ' · ' + chosen.quality : '';
+    const kindText = chosen.kind === 'hls' ? 'HLS 流' + chosenQuality + ' → MP4'
+      : chosen.kind === 'dash' ? 'DASH 流' + chosenQuality + ' → MP4'
+      : chosen.kind === 'vimeo-config' ? 'Vimeo 官方直链 → MP4'
+      : '保存为 MP4';
+    main.textContent = '下载（' + kindText + '）' + (p.playing ? ' · 正在播放' : '');
     main.addEventListener('click', () => {
-      invokeDownloadVideo(chosen, payload.title);
+      invokeDownloadVideo(chosen, chosen.title || p.title);
       hideContextMenu();
     });
     contextMenuList.appendChild(main);
     // 多个源时逐个列出，便于选择清晰度/线路
-    sources.forEach((s) => {
-      if (s === chosen) return;
+    entries.forEach((e) => {
+      if (e === chosen) return;
       const li = document.createElement('li');
-      li.textContent = '下载：' + (s.kind === 'hls' ? 'HLS 流' : '视频') + ' · ' + hostOf(s.url);
+      // e.label 已含 kindLabel（如「HLS 流 · 720p · 800 Kbps」），不要再重复拼一次
+      li.textContent = '下载：' + (e.label || kindLabel(e.kind)) + ' · ' + hostOf(e.url);
       li.addEventListener('click', () => {
-        invokeDownloadVideo(s, payload.title);
+        invokeDownloadVideo(e, e.title || p.title);
         hideContextMenu();
       });
       contextMenuList.appendChild(li);
     });
-    // DOM 上只看得到一个源时，清晰度信息在网络层：给一条入口去打开「合并嗅探结果」的完整面板
+    // 菜单里始终保留完整面板入口：那里有大小/时长/清晰度标注，信息更全
     const more = document.createElement('li');
     more.textContent = '查看全部清晰度 / 其它源…';
     more.addEventListener('click', () => {
@@ -3311,14 +3361,13 @@ function showVideoContextMenu(payload, wv) {
     contextMenuList.appendChild(more);
   }
   const rect = wv ? wv.getBoundingClientRect() : { left: 0, top: 0 };
-  const x = rect.left + (payload.x || 0);
-  const y = rect.top + (payload.y || 0);
+  const x = rect.left + (p.x || 0);
+  const y = rect.top + (p.y || 0);
   positionContextMenu(contextMenu, x, y);
 }
 
 // 保存页面（离线查看）：把当前活动 webview 的页面存为本地文件，断网可双击打开
-function activeGuestId() {
-  const wv = activeWebview();
+function guestIdOf(wv) {
   if (!wv) return 0;
   try {
     if (typeof wv.getWebContentsId === 'function') return wv.getWebContentsId();
@@ -3328,6 +3377,10 @@ function activeGuestId() {
     /* ignore */
   }
   return 0;
+}
+
+function activeGuestId() {
+  return guestIdOf(activeWebview());
 }
 
 function fileNameOf(p) {

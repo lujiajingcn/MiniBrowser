@@ -44,12 +44,15 @@
  * 失败时**已完成的分段保留**，用户点「重试」从断点继续，不从头再来。
  */
 
-const { app, BrowserWindow, session, shell, ipcMain } = require('electron');
+const { app, BrowserWindow, session, shell, ipcMain, net } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { getSetting } = require('./settings-store');
 const { uniquePath } = require('./downloads');
+const vimeo = require('./video-vimeo');
+const kernelProxy = require('./video-proxy');
+const proxyCore = require('./video-proxy-core');
 const {
   safeBaseName,
   parseProxyResult,
@@ -167,6 +170,152 @@ async function cookieHeaderFor(url) {
 }
 
 /**
+ * 用 Electron 的 net 模块拉一个 JSON（走当前 session，自带 Cookie）。
+ *
+ * 【为什么不用 ffmpeg 直接下 config】config 是 JSON 不是媒体；ffmpeg 会报
+ * Invalid data。需要的是「带登录态地读一份 JSON」，net.request 正好干这个。
+ */
+function fetchJson(url, descriptor) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      resolve(v);
+    };
+    try {
+      const req = net.request({ url, session: session.defaultSession });
+      const d = descriptor || {};
+      const ua = d.ua || 'Mozilla/5.0';
+      try {
+        req.setHeader('User-Agent', ua);
+        if (d.referer || d.pageUrl) req.setHeader('Referer', d.referer || d.pageUrl);
+        req.setHeader('Accept', 'application/json, text/plain, */*');
+      } catch (_) {
+        /* 个别头不允许设置，忽略即可 */
+      }
+      let body = '';
+      let statusCode = 0;
+      req.on('response', (res) => {
+        statusCode = res.statusCode;
+        res.on('data', (chunk) => {
+          // config 一般几十 KB；超长就放弃，避免异常响应把内存吃满
+          if (body.length < 8 * 1024 * 1024) body += chunk.toString();
+        });
+        res.on('end', () => {
+          if (statusCode !== 200) {
+            finish({ ok: false, error: 'config 接口返回 HTTP ' + statusCode });
+            return;
+          }
+          try {
+            finish({ ok: true, json: JSON.parse(body) });
+          } catch (e) {
+            finish({ ok: false, error: 'config 不是合法 JSON：' + (e && e.message) });
+          }
+        });
+      });
+      req.on('error', (e) => {
+        finish({ ok: false, error: '拉取 config 失败：' + ((e && e.message) || e) });
+      });
+      req.end();
+    } catch (e) {
+      finish({ ok: false, error: '拉取 config 失败：' + ((e && e.message) || e) });
+    }
+  });
+}
+
+/**
+ * 预检：用**浏览器内核**（与页面同一条网络栈、同样的头）探一次该地址，只看状态码。
+ *
+ * 【为什么需要】403 有三种完全不同的成因，光看 ffmpeg 的 stderr 分不出来：
+ *   - 内核也 403      → 地址已过期 / 需要页面内的动态令牌（重新播放再点下载）
+ *   - 内核 200 而 ffmpeg 403 → 站点按 TLS/HTTP 指纹或连接特征拦截，补请求头无效，
+ *                        只能改用内核下载（net.request → 管道喂 ffmpeg）
+ *   - 内核网络错误    → 代理 / DNS 问题
+ * 拿到状态码就立刻 abort，不读 body，几乎不耗流量。
+ *
+ * @returns {Promise<{status: number, error: string}>}
+ */
+function preflightStatus(url, descriptor) {
+  return new Promise((resolve) => {
+    let done = false;
+    let req = null;
+    let timer = null;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(v);
+    };
+    timer = setTimeout(() => {
+      try {
+        if (req) req.abort();
+      } catch (_) {
+        /* ignore */
+      }
+      finish({ status: 0, error: '预检超时' });
+    }, 8000);
+    try {
+      const { ua, headers } = buildRequestHeaders(descriptor || {});
+      // sec-fetch-* 不能手工交给 net.request（实测 ERR_INVALID_ARGUMENT），丢掉让内核自己生成
+      const safe = proxyCore.filterNetRequestHeaders(
+        headers
+          .map((line) => {
+            const i = String(line).indexOf(':');
+            return i > 0
+              ? { name: String(line).slice(0, i).trim(), value: String(line).slice(i + 1).trim() }
+              : null;
+          })
+          .filter(Boolean)
+      );
+      const h = { 'User-Agent': ua };
+      safe.forEach((x) => {
+        if (x.name.toLowerCase() === 'referer') {
+          // 跨源只允许发 origin 形式，否则内核直接 ERR_BLOCKED_BY_CLIENT（见 safeReferer）
+          const ref = proxyCore.safeReferer(x.value, url);
+          if (ref) h[x.name] = ref;
+          return;
+        }
+        h[x.name] = x.value;
+      });
+      req = net.request({ url, method: 'GET', session: session.defaultSession, headers: h });
+      req.on('response', (res) => {
+        const status = res.statusCode;
+        try {
+          req.abort();
+        } catch (_) {
+          /* ignore */
+        }
+        finish({ status, error: '' });
+      });
+      req.on('error', (e) => finish({ status: 0, error: (e && e.message) || String(e) }));
+      req.end();
+    } catch (e) {
+      finish({ status: 0, error: (e && e.message) || String(e) });
+    }
+  });
+}
+
+/**
+ * 把预检结果翻译成一句可判断的提示（失败时附到错误文案里）。
+ */
+function preflightHint(pre, stderrTail) {
+  if (!pre) return '';
+  const denied = /\b(401|403|forbidden|denied|unauthor\w*)\b/i.test(stderrTail || '');
+  if (pre.status >= 200 && pre.status < 300) {
+    return denied
+      ? ' · 预检：浏览器内核请求该地址返回 ' + pre.status +
+          '，ffmpeg 却被拒 ⇒ 站点按 TLS/HTTP 指纹或连接特征拦截（补请求头无效，需改用内核下载）'
+      : '';
+  }
+  if (pre.status === 401 || pre.status === 403) {
+    return ' · 预检：浏览器内核请求同样返回 ' + pre.status + ' ⇒ 地址已过期或需要页面内的动态令牌（重新播放后再点下载）';
+  }
+  if (pre.status) return ' · 预检：浏览器内核请求返回 ' + pre.status;
+  return pre.error ? ' · 预检失败：' + pre.error : '';
+}
+
+/**
  * 新建一条轨道的下载状态。
  *
  * 轨道（track）是「一条独立下载的流」：单流任务只有 1 条（key='main'），
@@ -247,6 +396,38 @@ async function startVideoDownload(event, descriptor) {
   const url = descriptor && descriptor.url;
   if (!url) return { ok: false, error: '缺少视频地址' };
 
+  // ---- Vimeo：先把 config 换成带官方签名的完整直链，再走正常下载 ----
+  // 播放器的分片请求 URL 不能用：pathsig 绑定了 range 值，删掉或放大都 403。
+  // config 的 request.files.progressive 才是自带匹配签名、且不带 range 的完整直链。
+  if (descriptor && descriptor.kind === 'vimeo-config') {
+    const r = await fetchJson(url, descriptor);
+    if (!r.ok) return { ok: false, error: r.error };
+    const parsed = vimeo.extractVimeoSources(r.json);
+    if (!parsed.sources.length) return { ok: false, error: 'Vimeo ' + parsed.note };
+    // 已按「直链 > HLS > DASH，清晰度高的优先」排好，取第一档
+    const best = parsed.sources[0];
+    // 清单（m3u8 / mpd）是由播放器 iframe 发出的，真实请求的 Referer 是 player.vimeo.com；
+    // 用页面地址（vimeo.com/xxx）也能过，但与真实行为一致更稳。
+    let playerOrigin = '';
+    try {
+      playerOrigin = new URL(url).origin;
+    } catch (_) {
+      /* 非法地址就不覆盖 referer */
+    }
+    return startVideoDownload(
+      event,
+      Object.assign({}, descriptor, {
+        url: best.url,
+        kind: best.kind,
+        // 自适应流没有具体清晰度（由 ffmpeg / ffprobe 选最高档），不写进文件名
+        quality: best.kind === 'mp4' ? best.quality || descriptor.quality || '' : '',
+        referer: playerOrigin || descriptor.referer || descriptor.pageUrl || '',
+        dash: null,
+        dashEncrypted: false
+      })
+    );
+  }
+
   const isDash = !!(descriptor && descriptor.kind === 'dash');
   if (isDash && descriptor.dashEncrypted) {
     return { ok: false, error: '该 DASH 流带加密（DRM），无法下载' };
@@ -317,6 +498,13 @@ async function startVideoDownload(event, descriptor) {
   // 把 Cookie 并入 descriptor（runTrack 用 rec.descriptor 构造请求头）
   rec.descriptor = Object.assign({}, descriptor, { cookie: descriptor.cookie || cookie });
 
+  // 预检：只拿状态码，用于失败时区分「头不够 / 地址过期 / 指纹拦截」。
+  // await 期间用户可能已取消，因此之后要重新确认记录还在。
+  const pre = await preflightStatus(url, rec.descriptor);
+  const afterPre = active.get(id);
+  if (!afterPre) return { ok: true, id, canceled: true };
+  afterPre.preflight = pre;
+
   if (!isDash) {
     rec.tracks = [makeTrack({ key: 'main', kind: 'main', savePath })];
     runTrack(id);
@@ -347,6 +535,7 @@ async function startVideoDownload(event, descriptor) {
     }
   }
   if (!videoStream && streams && streams.length) {
+    closeKernelProxy(again);
     active.delete(id);
     return { ok: false, error: 'MPD 里没有可下载的视频流' };
   }
@@ -526,12 +715,21 @@ function runTrack(id, opts) {
   track.currentPath = outPath;
 
   const reencode = !!options.reencode || track.triedReencode;
+  const noRange = !!options.noRange || track.triedNoRange;
+  // 内核代理一旦建好就**一直用它**（暂停 / 恢复 / 重试都走同一条路），
+  // 否则续传时又会被 403 打回原形。
+  const viaProxy = !!(rec.kernelProxy && rec.kernelProxyUrl);
+  const inputUrl = viaProxy ? rec.kernelProxyUrl : rec.url;
+  const inputDesc = viaProxy ? { kind: rec.descriptor && rec.descriptor.kind } : rec.descriptor;
+  // 本地回环地址不能再挂 -http_proxy，否则 ffmpeg 会把请求发给外部代理
+  const inputProxy = viaProxy ? '' : rec.proxy;
   const args =
     track.kind === 'main'
-      ? buildFfmpegArgs(rec.url, outPath, rec.descriptor, rec.proxy, { reencode, startSeconds })
-      : buildTrackArgs(rec.url, outPath, rec.descriptor, rec.proxy, {
+      ? buildFfmpegArgs(inputUrl, outPath, inputDesc, inputProxy, { reencode, startSeconds, noRange })
+      : buildTrackArgs(inputUrl, outPath, inputDesc, inputProxy, {
           reencode,
           startSeconds,
+          noRange,
           trackKind: track.kind,
           mapSpec: track.mapSpec
         });
@@ -570,9 +768,14 @@ function runTrack(id, opts) {
     finishError(id, msg, !(err && err.code === 'ENOENT'));
   });
 
+  // stderr 过去只用来解析进度，ffmpeg 真正的失败原因（403 / Invalid data / TLS 等）
+  // 被整段丢掉，面板上只剩「ffmpeg 退出码 1」，既没法自查也没法报障。
+  // 这里按行保留一份有界缓冲区，失败时提取关键行附到错误文案里。
+  // 同一 track 重编码重试会复用它，因此两次尝试的错误都能留下。
   let duration = 0;
   child.stderr.on('data', (buf) => {
     const txt = buf.toString();
+    track.stderrTail = ((track.stderrTail || '') + txt).slice(-64 * 1024);
     const dm = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(txt);
     if (dm) {
       duration = +dm[1] * 3600 + +dm[2] * 60 + parseFloat(dm[3]);
@@ -657,38 +860,126 @@ function runTrack(id, opts) {
     track.partIndex = track.parts.length;
     // 同暂停：断点回退到最后已完成分段的末尾（半成品内容已丢弃）
     track.downloadedSeconds = hasParts(track) ? track.partsEndSeconds : 0;
+    // 收尾文案在 retryReencode 里拼（可能跨多次尝试），退出码要留在轨道上
+    track.lastExitCode = code;
 
-    // 首次失败 → 降级为「重编码」再试一次（应对 webm/VP9+Opus 等无法 -c copy 进 MP4 的源）
-    if (!track.triedReencode) {
-      track.triedReencode = true;
+    // 403/401 且浏览器内核能取到（预检 2xx）⇒ 多半是 ffmpeg 自带的 `Range: bytes=0-`
+    // 被 CDN 拒绝（浏览器用 XHR 拉 m3u8 不带 Range）。去掉 Range 再试一次。
+    // 必须排在「重编码重试」之前：403 跟编码无关，先试这个更可能一击命中。
+    const denied = /\b(401|403|forbidden|denied)\b/i.test(track.stderrTail || '');
+    const preOk = !!(cur.preflight && cur.preflight.status >= 200 && cur.preflight.status < 300);
+    if (denied && preOk && !track.triedNoRange) {
+      track.triedNoRange = true;
       send(cur.win, {
         type: 'updated',
         id,
         pct: overallPct(cur, track),
         state: 'progressing',
         kind: 'video',
-        note: '直接转封装失败，正在转码重试'
+        note: '补齐请求头仍被拒，改用「不带 Range」重试'
       });
-      runTrack(id, { reencode: true });
+      runTrack(id, { noRange: true });
       return;
     }
 
-    // 重编码也失败：可选轨道（音频轨）直接跳过，保住已下好的视频轨
-    if (track.optional && cur.mode === 'dash') {
-      skipTrack(cur, track, '音频轨下载失败，已只保留视频');
+    // 还是 403/401，而浏览器内核能取到 ⇒ 站点按 TLS/HTTP 指纹或连接特征拦截，补头已无解。
+    // 升级为「内核代理」：起一个本地回环服务，用 Chromium 网络栈取流再喂给 ffmpeg。
+    if (denied && preOk && !track.triedKernel) {
+      track.triedKernel = true;
+      send(cur.win, {
+        type: 'updated',
+        id,
+        pct: overallPct(cur, track),
+        state: 'progressing',
+        kind: 'video',
+        note: '站点按连接特征拦截，改用浏览器内核取流'
+      });
+      ensureKernelProxy(cur).then((ok) => {
+        if (ok) runTrack(id, { viaProxy: true });
+        else retryReencode(id, track);
+      });
       return;
     }
 
-    // 记为 interrupted，**保留已完成分段**，用户可点「重试」从断点继续
-    send(cur.win, {
-      type: 'done',
-      id,
-      state: 'interrupted',
-      kind: 'video',
-      error: 'ffmpeg 退出码 ' + code + (hasParts(track) ? '（已下载的分段已保留，可点重试继续）' : '（可能该地址需要登录态/签名，或 ffmpeg 未安装）')
-    });
-    cur.state = 'interrupted';
+    retryReencode(id, track);
   });
+}
+
+/**
+ * 确保该任务有一个内核代理（已建则复用）。
+ * @returns {Promise<boolean>} 是否可用
+ */
+async function ensureKernelProxy(rec) {
+  if (rec.kernelProxy && rec.kernelProxyUrl) return true;
+  try {
+    const p = await kernelProxy.startKernelProxy({
+      entryUrl: rec.url,
+      descriptor: rec.descriptor
+    });
+    rec.kernelProxy = p;
+    rec.kernelProxyUrl = p.urlFor(rec.url);
+    return !!rec.kernelProxyUrl;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 关闭内核代理（任务进入终态时调用，避免本地端口与上游连接泄漏）。 */
+function closeKernelProxy(rec) {
+  if (!rec || !rec.kernelProxy) return;
+  try {
+    rec.kernelProxy.close();
+  } catch (_) {
+    /* ignore */
+  }
+  rec.kernelProxy = null;
+  rec.kernelProxyUrl = '';
+}
+
+/**
+ * 下载失败后的收尾：先降级为「重编码」重试一次（应对无法 -c copy 进 MP4 的源），
+ * 仍失败则记为 interrupted（保留已完成分段，用户可点「重试」续传）。
+ */
+function retryReencode(id, track) {
+  const cur = active.get(id);
+  if (!cur) return;
+
+  if (!track.triedReencode) {
+    track.triedReencode = true;
+    send(cur.win, {
+      type: 'updated',
+      id,
+      pct: overallPct(cur, track),
+      state: 'progressing',
+      kind: 'video',
+      note: '直接转封装失败，正在转码重试'
+    });
+    runTrack(id, { reencode: true });
+    return;
+  }
+
+  // 重编码也失败：可选轨道（音频轨）直接跳过，保住已下好的视频轨
+  if (track.optional && cur.mode === 'dash') {
+    skipTrack(cur, track, '音频轨下载失败，已只保留视频');
+    return;
+  }
+
+  // 记为 interrupted，**保留已完成分段**，用户可点「重试」从断点继续
+  const detail = ffmpegErrorDetail(track.stderrTail);
+  send(cur.win, {
+    type: 'done',
+    id,
+    state: 'interrupted',
+    kind: 'video',
+    error:
+      'ffmpeg 退出码 ' + track.lastExitCode +
+      // 能拿到退出码就说明 ffmpeg 已启动，「未安装」这句是误导
+      (hasParts(track) ? '（已下载的分段已保留，可点重试继续）' : '（地址可能已过期，或需要登录态/签名）') +
+      (detail ? ' · 详情：' + detail : '') +
+      preflightHint(cur.preflight, track.stderrTail) +
+      (cur.kernelProxyUrl ? ' · 已尝试浏览器内核取流' : '')
+  });
+  cur.state = 'interrupted';
 }
 
 /**
@@ -921,6 +1212,7 @@ function completeDownload(id) {
     if (t.savePath && t.savePath !== rec.savePath) unlinkQuiet(t.savePath);
   });
   rec.state = 'completed';
+  closeKernelProxy(rec);
   send(rec.win, {
     type: 'done',
     id,
@@ -929,6 +1221,32 @@ function completeDownload(id) {
     savePath: rec.savePath,
     note: rec.skipNote || ''
   });
+}
+
+/**
+ * 从 ffmpeg stderr 中提取可读的失败原因。
+ *
+ * stderr 里绝大多数是 banner 与逐帧进度，直接整段塞进面板会刷屏；这里只挑
+ * 真正说明「为什么失败」的行（HTTP 4xx/5xx、Invalid data、TLS、权限等），
+ * 去重后取最后 3 行。两次尝试（直连 + 重编码）的 stderr 会累积在同一缓冲区，
+ * 所以最终文案能同时交代两条路径的结果。
+ */
+function ffmpegErrorDetail(text) {
+  if (!text) return '';
+  const key =
+    /\b(?:error|invalid|failed|failure|forbidden|denied|unauthor\w*|refused|reset|timeout|timed out|unable|server returned|connection|ssl|tls|certificate|protocol|no such file|permission|http\s+\d{3})\b/i;
+  const noise = /^(?:frame=|built with|configuration:|ffmpeg version|libav|libsw)/i;
+  const picked = [];
+  String(text)
+    .split(/[\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((line) => {
+      if (noise.test(line) || !key.test(line)) return;
+      const clean = line.length > 160 ? line.slice(-160) : line;
+      if (picked[picked.length - 1] !== clean) picked.push(clean);
+    });
+  return picked.slice(-3).join(' | ').slice(0, 300);
 }
 
 /**
@@ -1075,6 +1393,7 @@ function cancelDownload(id) {
   // 必须先从 active 移除：ffmpeg 的 close 回调会把「记录还在」当作失败，
   // 首次失败还会触发重编码重试 —— 点取消反而重新下载一遍。
   active.delete(id);
+  closeKernelProxy(rec);
   (rec.tracks || []).forEach((t) => {
     clearParts(t);
     unlinkQuiet(t.currentPath);

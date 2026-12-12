@@ -236,6 +236,38 @@ ok('reencode: no aac_adtstoasc', a4.indexOf('-bsf:a') === -1);
 ok('reencode: -sn -dn 丢弃附加流', a4.indexOf('-sn') >= 0 && a4.indexOf('-dn') >= 0);
 ok('reencode: outPath last', a4[a4.length - 1] === '/out/v.mp4');
 
+console.log('[7b] normalizeRangeQuery (Vimeo 片段 URL 修正)');
+// 真机两次反馈：range=2426-7075 → 206 但仅 4650 字节片段（error reading header）；
+// 删掉 range → 403。故保留参数形式、把区间放大到整段。
+const vimeoFrag =
+  'https://vod-progressive.akamaized.net/exp=1/vimeo/1234/abc-993e-4a5f.mp4' +
+  '?pathsig=deadbeef~SIGNATURE&r=dXM%3D&range=2426-7075';
+const vimeoFull = ffmpeg.normalizeRangeQuery(vimeoFrag);
+ok('range 被放大到 0-2147483647', vimeoFull.indexOf('range=0-2147483647') >= 0, vimeoFull);
+ok('不再有原来的片段区间', vimeoFull.indexOf('2426-7075') === -1, vimeoFull);
+ok('保留 pathsig 签名（~ 不被重编码）', vimeoFull.indexOf('pathsig=deadbeef~SIGNATURE') >= 0, vimeoFull);
+ok('保留 r 参数', vimeoFull.indexOf('r=dXM%3D') >= 0, vimeoFull);
+ok('路径不变', vimeoFull.indexOf('/abc-993e-4a5f.mp4') >= 0, vimeoFull);
+ok('参数顺序不变', vimeoFull.indexOf('pathsig=deadbeef~SIGNATURE&r=dXM%3D&range=') >= 0, vimeoFull);
+ok(
+  '大小写 RANGE 也改写',
+  ffmpeg.normalizeRangeQuery('https://x.com/a.mp4?RANGE=0-10&t=1') ===
+    'https://x.com/a.mp4?RANGE=0-2147483647&t=1'
+);
+ok('多个 range 全改写',
+  ffmpeg.normalizeRangeQuery('https://x.com/a.mp4?range=1-2&x=3&range=4-5') ===
+    'https://x.com/a.mp4?range=0-2147483647&x=3&range=0-2147483647');
+ok('无 range 时原样返回',
+  ffmpeg.normalizeRangeQuery('https://x.com/a.mp4?token=1') === 'https://x.com/a.mp4?token=1');
+ok('非标准 URL 原样返回',
+  ffmpeg.normalizeRangeQuery('blob:https://x.com/abc') === 'blob:https://x.com/abc');
+ok('空值原样返回', ffmpeg.normalizeRangeQuery('') === '');
+// 关键回归：ffmpeg 的 -i 必须拿到改写后的 URL
+const aVimeo = ffmpeg.buildFfmpegArgs(vimeoFrag, '/out/v.mp4', null, '');
+ok('buildFfmpegArgs 的 -i 已放大 range',
+  aVimeo[aVimeo.indexOf('-i') + 1].indexOf('range=0-2147483647') >= 0,
+  JSON.stringify(aVimeo[aVimeo.indexOf('-i') + 1]));
+
 console.log('[8] ffmpegCandidates (ffmpeg 路径发现)');
 const wc = ffmpeg.ffmpegCandidates('win32');
 const nc = ffmpeg.ffmpegCandidates('linux');
@@ -342,6 +374,288 @@ const c2 = ffmpeg.buildConcatArgs(["C://out//it's v.mp4"], 'C://out//v.mp4');
 ok('含单引号与反斜杠的路径原样传入 -i',
   c2.args[c2.args.indexOf('-i') + 1] === "C://out//it's v.mp4",
   JSON.stringify(c2.args.slice(0, 4)));
+
+console.log('[14] video-vimeo (Vimeo config 解析)');
+const vimeo = require('./video-vimeo');
+ok('识别 config URL', vimeo.isVimeoConfigUrl('https://player.vimeo.com/video/1234190827/config'));
+ok('识别带查询串的 config URL',
+  vimeo.isVimeoConfigUrl('https://player.vimeo.com/video/1234190827/config?h=abc&autoplay=1'));
+ok('同域非 config 路径不误判',
+  !vimeo.isVimeoConfigUrl('https://player.vimeo.com/video/1234190827'));
+ok('主站域名不误判', !vimeo.isVimeoConfigUrl('https://vimeo.com/1234190827/config'));
+ok('CDN 分片 URL 不误判',
+  !vimeo.isVimeoConfigUrl('https://vod-progressive.akamaized.net/vf/abc.mp4?range=1-2'));
+ok('非字符串不抛错', !vimeo.isVimeoConfigUrl(null));
+
+// 结构取自 yt-dlp 的 Vimeo extractor：config.request.files.{progressive,hls,dash}
+const vimeoCfg = {
+  request: {
+    files: {
+      progressive: [
+        { url: 'https://cdn/540.mp4?pathsig=a', quality: '540p', width: 960, height: 540 },
+        { url: 'https://cdn/1080.mp4?pathsig=b', quality: '1080p', width: 1920, height: 1080 },
+        { url: 'https://cdn/720.mp4?pathsig=c', quality: '720p', width: 1280, height: 720 }
+      ],
+      hls: { cdn_url: 'https://cdn/master.m3u8' },
+      dash: { cdn_url: 'https://cdn/manifest.mpd' }
+    }
+  }
+};
+const vimeoEx = vimeo.extractVimeoSources(vimeoCfg);
+ok('解析出 5 个源', vimeoEx.sources.length === 5, JSON.stringify(vimeoEx.sources.map((s) => s.quality)));
+ok('解析成功时 note 为空', vimeoEx.note === '', vimeoEx.note);
+ok('最高清晰度排第一', vimeoEx.sources[0].quality === '1080p', vimeoEx.sources[0].quality);
+ok('直链 kind 为 mp4', vimeoEx.sources[0].kind === 'mp4');
+ok('次高为 720p', vimeoEx.sources[1].quality === '720p', vimeoEx.sources[1].quality);
+ok('最低为 540p', vimeoEx.sources[2].quality === '540p', vimeoEx.sources[2].quality);
+ok('HLS 兜底排在直链之后', vimeoEx.sources[3].kind === 'hls', vimeoEx.sources[3].kind);
+ok('DASH 兜底排在最后', vimeoEx.sources[4].kind === 'dash', vimeoEx.sources[4].kind);
+ok('直链 label 带清晰度', /1080p/.test(vimeoEx.sources[0].label), vimeoEx.sources[0].label);
+
+// 只有 HLS 时也要能用（progressive 可能为空数组）
+const onlyHls = vimeo.extractVimeoSources({ request: { files: { progressive: [], hls: { cdn_url: 'https://cdn/x.m3u8' } } } });
+ok('仅 HLS 时返回 1 条', onlyHls.sources.length === 1 && onlyHls.sources[0].kind === 'hls');
+// 旧版结构：files 直接挂在顶层
+const legacy = vimeo.extractVimeoSources({ files: { progressive: [{ url: 'https://cdn/a.mp4', quality: '720p' }] } });
+ok('兼容顶层 files 结构', legacy.sources.length === 1 && legacy.sources[0].quality === '720p');
+// 重复 URL 去重
+const dup = vimeo.extractVimeoSources({
+  request: { files: { progressive: [{ url: 'https://cdn/a.mp4', quality: '720p' }, { url: 'https://cdn/a.mp4', quality: '720p' }] } }
+});
+ok('重复 URL 去重', dup.sources.length === 1, JSON.stringify(dup.sources.length));
+// 没有 height 时从 quality 字符串推高度
+const byQuality = vimeo.extractVimeoSources({
+  request: { files: { progressive: [{ url: 'https://cdn/l.mp4', quality: '1080p' }, { url: 'https://cdn/s.mp4', quality: '480p' }] } }
+});
+ok('无 height 时按 quality 字符串排序', byQuality.sources[0].quality === '1080p', byQuality.sources[0].quality);
+
+// ---- 真机反馈结构（2026-12-04）：顶层键 cdn_url/vimeo_api_url/request/player_url/video/user/view/vimeo_url，
+// files 里只有 dash 和 hls、没有 progressive，且用 cdns 映射 + default_cdn ----
+const realShape = vimeo.extractVimeoSources({
+  cdn_url: 'https://f.vimeocdn.com',
+  vimeo_api_url: 'https://api.vimeo.com',
+  player_url: 'https://player.vimeo.com/video/1234190827',
+  video: { id: 1234190827 },
+  user: {},
+  view: 1,
+  vimeo_url: 'https://vimeo.com/1234190827',
+  request: {
+    files: {
+      hls: {
+        cdns: {
+          akfire: { url: 'https://vod/ak/master.m3u8?pathsig=a~b', origin: 'https://vod' },
+          fastly: { url: 'https://vod/fa/master.m3u8?pathsig=c~d', origin: 'https://vod' }
+        },
+        default_cdn: 'akfire'
+      },
+      dash: {
+        cdns: { akfire: { url: 'https://vod/ak/master.mpd?pathsig=e~f' } },
+        default_cdn: 'akfire'
+      }
+    }
+  }
+});
+ok('真机结构能解析出源', realShape.sources.length > 0, realShape.note);
+ok('真机结构 note 为空', realShape.note === '', realShape.note);
+ok('真机结构 HLS 排第一（直链缺失时）', realShape.sources[0].kind === 'hls', realShape.sources[0].kind);
+ok('HLS 取 default_cdn 的地址', /ak\/master\.m3u8/.test(realShape.sources[0].url), realShape.sources[0].url);
+ok('HLS 签名参数未被改写', realShape.sources[0].url.indexOf('pathsig=a~b') >= 0, realShape.sources[0].url);
+ok('备用 CDN 也被收集', realShape.sources.some((s) => /fa\/master\.m3u8/.test(s.url)));
+ok('DASH 清单被收集', realShape.sources.some((s) => s.kind === 'dash' && /\.mpd/.test(s.url)));
+
+// cdns 形态的各种变体
+ok(
+  'cdns 值直接是字符串',
+  vimeo.collectManifestUrls({ cdns: { a: 'https://x/1.m3u8' }, default_cdn: 'a' })[0].url === 'https://x/1.m3u8'
+);
+ok(
+  'default_cdn 不存在时按原顺序',
+  vimeo.collectManifestUrls({ cdns: { a: { url: 'https://x/1.m3u8' }, b: { url: 'https://x/2.m3u8' } }, default_cdn: 'zzz' })[0].url ===
+    'https://x/1.m3u8'
+);
+ok(
+  'default_cdn 提到最前',
+  vimeo.collectManifestUrls({ cdns: { a: { url: 'https://x/1.m3u8' }, b: { url: 'https://x/2.m3u8' } }, default_cdn: 'b' })[0].url ===
+    'https://x/2.m3u8'
+);
+ok('link 字段也认', vimeo.collectManifestUrls({ link: 'https://x/l.mpd' })[0].url === 'https://x/l.mpd');
+ok('节点本身是映射也认', vimeo.collectManifestUrls({ ak: { url: 'https://x/m.m3u8' } })[0].url === 'https://x/m.m3u8');
+ok('数组形态也认', vimeo.collectManifestUrls([{ url: 'https://x/a.m3u8' }])[0].url === 'https://x/a.m3u8');
+ok('字符串形态也认', vimeo.collectManifestUrls('https://x/s.m3u8')[0].url === 'https://x/s.m3u8');
+ok('相同 URL 去重', vimeo.collectManifestUrls({ cdns: { a: { url: 'https://x/1.m3u8' }, b: { url: 'https://x/1.m3u8' } } }).length === 1);
+ok('非 http 地址被丢弃', vimeo.collectManifestUrls({ url: 'blob:https://x/abc' }).length === 0);
+ok('空节点返回空数组', vimeo.collectManifestUrls(null).length === 0);
+
+// progressive 的对象映射形态
+const progMap = vimeo.extractVimeoSources({
+  request: { files: { progressive: { '1080p': { url: 'https://cdn/h.mp4', height: 1080 }, '720p': 'https://cdn/m.mp4' } } }
+});
+ok('progressive 对象映射可解析', progMap.sources.length === 2, JSON.stringify(progMap.sources));
+ok('progressive 映射按高度排序', progMap.sources[0].height === 1080, String(progMap.sources[0].height));
+
+// 类型优先级：直链 > HLS > DASH（即使 HLS 高度未知）
+const prio = vimeo.extractVimeoSources({
+  request: {
+    files: {
+      progressive: [{ url: 'https://cdn/360.mp4', quality: '360p', height: 360 }],
+      hls: { cdn_url: 'https://cdn/m.m3u8' },
+      dash: { cdn_url: 'https://cdn/m.mpd' }
+    }
+  }
+});
+ok('直链优先于 HLS/DASH', prio.sources[0].kind === 'mp4', prio.sources[0].kind);
+ok('HLS 优先于 DASH', prio.sources[1].kind === 'hls' && prio.sources[2].kind === 'dash');
+
+// 解析不出源时必须给出可诊断的 note（含键名）
+const empty = vimeo.extractVimeoSources({ request: { files: {} }, video: { id: 1 } });
+ok('无源时 note 非空', empty.sources.length === 0 && !!empty.note, empty.note);
+ok('note 含 files 键信息', /files/.test(empty.note), empty.note);
+ok('非对象输入不抛错', vimeo.extractVimeoSources(null).sources.length === 0);
+// 真机失败形态：files 有 hls/dash 但内部结构完全不认识时，note 要带上下一层键名
+const weird = vimeo.extractVimeoSources({ request: { files: { hls: { foo: 1, bar: 2 }, dash: { baz: 3 } } } });
+ok('未知结构时 note 含 hls/dash 内部键', /hls 键: foo\/bar/.test(weird.note) && /dash 键: baz/.test(weird.note), weird.note);
+ok('未知结构时 sources 为空', weird.sources.length === 0);
+
+// ---- 请求头构造：真机 missav.ws 403 的根因就在这里 ----
+// 浏览器真实发出的头（嗅探层 pickRequestHeaders 存下来的）必须**原样复现**，
+// 而不是拿 origin 拼一个 Referer、再凭空虚构一个 Origin。
+console.log('[15] buildRequestHeaders（原请求头复现）');
+const sniffed = [
+  { name: 'Referer', value: 'https://missav.ws/en/fc2-ppv-4744291' },
+  { name: 'Origin', value: 'https://missav.ws' },
+  { name: 'Cookie', value: 'sid=abc' },
+  { name: 'Accept', value: '*/*' },
+  { name: 'Sec-Fetch-Mode', value: 'cors' },
+  { name: 'Sec-Fetch-Site', value: 'cross-site' },
+  { name: 'Range', value: 'bytes=0-100' },
+  { name: 'Accept-Encoding', value: 'gzip' }
+];
+const h1 = ffmpeg.buildRequestHeaders({
+  ua: 'MB-UA/9',
+  referer: 'https://missav.ws/en/fc2-ppv-4744291',
+  pageUrl: 'https://missav.ws/en/fc2-ppv-4744291',
+  cookie: 'session-from-store=zzz',
+  extraHeaders: sniffed
+});
+eq('UA 来自 descriptor', h1.ua, 'MB-UA/9');
+ok('Referer 用嗅探到的完整地址（带路径）',
+  h1.headers.indexOf('Referer: https://missav.ws/en/fc2-ppv-4744291') >= 0, JSON.stringify(h1.headers));
+ok('Origin 用嗅探到的值', h1.headers.indexOf('Origin: https://missav.ws') >= 0, JSON.stringify(h1.headers));
+ok('Cookie 优先用嗅探到的原值', h1.headers.indexOf('Cookie: sid=abc') >= 0, JSON.stringify(h1.headers));
+ok('session Cookie 不再重复发送', h1.headers.filter((x) => /^Cookie:/i.test(x)).length === 1, JSON.stringify(h1.headers));
+ok('透传 sec-fetch-*', h1.headers.indexOf('Sec-Fetch-Mode: cors') >= 0 && h1.headers.indexOf('Sec-Fetch-Site: cross-site') >= 0);
+ok('透传 Accept', h1.headers.indexOf('Accept: */*') >= 0);
+ok('不透传 Range', !h1.headers.some((x) => /^Range:/i.test(x)));
+ok('不透传 Accept-Encoding', !h1.headers.some((x) => /^Accept-Encoding:/i.test(x)));
+
+// 浏览器没发 Origin 时不要编一个（多余的 Origin 可能触发 CORS 拒绝）
+const h2 = ffmpeg.buildRequestHeaders({
+  ua: 'UA',
+  pageUrl: 'https://missav.ws/en/x',
+  extraHeaders: [{ name: 'Referer', value: 'https://missav.ws/en/x' }]
+});
+ok('有嗅探头但无 Origin 时不虚构', !h2.headers.some((x) => /^Origin:/i.test(x)), JSON.stringify(h2.headers));
+
+// 没有嗅探头（DOM 上报的 <video> 源）：保持原有 origin 形式行为，不能回归
+const h3 = ffmpeg.buildRequestHeaders({
+  ua: 'UA',
+  referer: 'https://site.com/watch/1',
+  pageUrl: 'https://site.com/watch/1',
+  cookie: 'c=1'
+});
+ok('无嗅探头时 Referer 为 origin 形式', h3.headers.indexOf('Referer: https://site.com/') >= 0, JSON.stringify(h3.headers));
+ok('无嗅探头时带 Origin（与旧行为一致）', h3.headers.indexOf('Origin: https://site.com') >= 0, JSON.stringify(h3.headers));
+ok('无嗅探头时用 session Cookie', h3.headers.indexOf('Cookie: c=1') >= 0);
+
+// 对象形态的 extraHeaders 也收
+const h4 = ffmpeg.buildRequestHeaders({ extraHeaders: { Referer: 'https://a/b', 'X-Tok': 't' } });
+ok('对象形态 extraHeaders 生效',
+  h4.headers.indexOf('Referer: https://a/b') >= 0 && h4.headers.indexOf('X-Tok: t') >= 0, JSON.stringify(h4.headers));
+ok('空 descriptor 不抛错', ffmpeg.buildRequestHeaders(null).headers.length === 0);
+
+// ---- 内核代理的路径映射与清单重写（纯逻辑）----
+console.log('[16] video-proxy-core（内核代理 URL 映射 / 清单重写）');
+const proxy = require('./video-proxy-core');
+const ENTRY = 'https://c.surrit.com';
+ok('同源保留目录结构与 query',
+  proxy.proxyPathFor('https://c.surrit.com/41fc/playlist.m3u8?a=1&b=2', ENTRY) === '/41fc/playlist.m3u8?a=1&b=2');
+ok('跨源带协议与主机',
+  proxy.proxyPathFor('https://other.cdn.net/x/seg.ts?k=v', ENTRY) === '/__mb/https/other.cdn.net/x/seg.ts?k=v');
+ok('跨源 http 也保留协议',
+  proxy.proxyPathFor('http://other.cdn.net/x.ts', ENTRY) === '/__mb/http/other.cdn.net/x.ts');
+ok('非法地址返回空', proxy.proxyPathFor('not a url', ENTRY) === '');
+ok('非 http 协议返回空', proxy.proxyPathFor('blob:https://x/abc', ENTRY) === '');
+ok('同源映射可逆',
+  proxy.targetUrlFor('/41fc/playlist.m3u8?a=1', ENTRY) === 'https://c.surrit.com/41fc/playlist.m3u8?a=1');
+ok('跨源映射可逆',
+  proxy.targetUrlFor('/__mb/https/other.cdn.net/x/seg.ts?k=v', ENTRY) === 'https://other.cdn.net/x/seg.ts?k=v');
+ok('未知前缀返回空', proxy.targetUrlFor('/__mb/ftp/x', ENTRY) === '');
+ok('相对路径返回空', proxy.targetUrlFor('x.ts', ENTRY) === '');
+
+// m3u8 重写
+const m3u8 = [
+  '#EXTM3U',
+  '#EXT-X-VERSION:3',
+  '#EXT-X-KEY:METHOD=AES-128,URI="https://c.surrit.com/k.key"',
+  '#EXT-X-MAP:URI="init.mp4"',
+  'seg-01.ts',
+  'https://c.surrit.com/41fc/seg-02.ts',
+  'https://cdn2.surrit.com/41fc/seg-03.ts',
+  '#EXT-X-ENDLIST'
+].join('\n');
+const rw = proxy.rewriteM3u8(m3u8, 'https://c.surrit.com/41fc/playlist.m3u8', ENTRY);
+ok('相对分片按原始清单地址解析并改写', /^\/41fc\/seg-01\.ts$/m.test(rw), rw);
+ok('同源绝对地址去掉 origin', /^\/41fc\/seg-02\.ts$/m.test(rw), rw);
+ok('跨源绝对地址带前缀', /^\/__mb\/https\/cdn2\.surrit\.com\/41fc\/seg-03\.ts$/m.test(rw), rw);
+ok('KEY 的 URI 被改写', /URI="\/k\.key"/.test(rw), rw);
+ok('MAP 的相对 URI 被解析', /URI="\/41fc\/init\.mp4"/.test(rw), rw);
+ok('注释与标签行保持不变', /#EXTM3U/.test(rw) && /#EXT-X-ENDLIST/.test(rw) && /#EXT-X-VERSION:3/.test(rw));
+
+// MPD 重写
+const mpd = [
+  '<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">',
+  '<BaseURL>https://cdn2.surrit.com/v/</BaseURL>',
+  '<SegmentTemplate media="seg-$Number$.m4s" initialization="init.mp4"/>',
+  '<SegmentURL media="https://c.surrit.com/v/a.ts"/>'
+].join('\n');
+const rwMpd = proxy.rewriteMpd(mpd, 'https://c.surrit.com/v/manifest.mpd', ENTRY);
+ok('BaseURL 被改写', /<BaseURL>\/__mb\/https\/cdn2\.surrit\.com\/v\/<\/BaseURL>/.test(rwMpd), rwMpd);
+ok('相对 media 按 BaseURL 所在目录解析', /media="\/v\/seg-\$Number\$\.m4s"/.test(rwMpd), rwMpd);
+ok('relative initialization 被解析', /initialization="\/v\/init\.mp4"/.test(rwMpd), rwMpd);
+ok('绝对 media 被改写', /media="\/v\/a\.ts"/.test(rwMpd), rwMpd);
+ok('XML 命名空间不被改写', /xmlns:xsi="http:\/\/www\.w3\.org\/2001\/XMLSchema-instance"/.test(rwMpd), rwMpd);
+
+// 清单类型判定
+eq('m3u8 后缀', proxy.playlistKind('https://x/a.m3u8?token=1', ''), 'm3u8');
+eq('mpegurl Content-Type', proxy.playlistKind('https://x/a', 'application/vnd.apple.mpegurl'), 'm3u8');
+eq('mpd 后缀', proxy.playlistKind('https://x/a.mpd', ''), 'mpd');
+eq('dash+xml Content-Type', proxy.playlistKind('https://x/a', 'application/dash+xml; charset=utf-8'), 'mpd');
+eq('分片不是清单', proxy.playlistKind('https://x/seg.ts', 'video/mp2t'), '');
+eq('非清单原样返回', proxy.rewritePlaylist('abc', '', 'https://x/', ENTRY), 'abc');
+
+// net.request 不接受的头
+const unsafe = proxy.filterNetRequestHeaders([
+  { name: 'Referer', value: 'https://a/b' },
+  { name: 'Sec-Fetch-Mode', value: 'cors' },
+  { name: 'sec-fetch-site', value: 'cross-site' },
+  { name: 'Accept', value: '*/*' }
+]);
+ok('sec-fetch-* 被丢弃', unsafe.length === 2 && unsafe.every((h) => !/^sec-fetch-/i.test(h.name)), JSON.stringify(unsafe));
+ok('其余头保留', unsafe.some((h) => h.name === 'Referer') && unsafe.some((h) => h.name === 'Accept'));
+ok('非数组输入返回空数组', proxy.filterNetRequestHeaders(null).length === 0);
+
+// Referer 必须按内核的 referrer policy 归一化（实测：跨源带路径 → ERR_BLOCKED_BY_CLIENT）
+eq('跨源只发 origin', proxy.safeReferer('https://missav.ws/en/fc2-ppv-4744291', 'https://c.surrit.com/x/playlist.m3u8'),
+  'https://missav.ws/');
+eq('同源保留完整路径', proxy.safeReferer('https://c.surrit.com/a/b', 'https://c.surrit.com/x/y.m3u8'),
+  'https://c.surrit.com/a/b');
+eq('同源不同端口算跨源', proxy.safeReferer('https://c.surrit.com/a/b', 'https://c.surrit.com:8443/x'),
+  'https://c.surrit.com/');
+eq('https→http 降级不发', proxy.safeReferer('https://missav.ws/en/x', 'http://c.surrit.com/x'), '');
+eq('http→http 跨源只发 origin', proxy.safeReferer('http://missav.ws/en/x', 'http://127.0.0.1:8080/x'), 'http://missav.ws/');
+eq('已是 origin 形式则不变', proxy.safeReferer('https://missav.ws/', 'https://c.surrit.com/x'), 'https://missav.ws/');
+eq('空值返回空', proxy.safeReferer('', 'https://x/y'), '');
+eq('非法地址返回空', proxy.safeReferer('not a url', 'https://x/y'), '');
 
 console.log('\n==== RESULT: ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail === 0 ? 0 : 1);

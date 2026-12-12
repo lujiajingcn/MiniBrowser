@@ -107,14 +107,55 @@ const cand2 = core.buildCandidate(
 );
 eq('referrer 缺失时退回请求头', cand2.referer, 'https://site.com/p');
 
+// ---- 原请求头复现（真机 missav.ws 403 的根因：候选里此前根本没存头）----
+console.log('[6b] pickRequestHeaders —— 下载时要原样复现的头');
+const realHeaders = [
+  { name: 'Referer', value: 'https://missav.ws/en/fc2-ppv-4744291' },
+  { name: 'Origin', value: 'https://missav.ws' },
+  { name: 'Cookie', value: 'a=1; b=2' },
+  { name: 'Accept', value: '*/*' },
+  { name: 'Accept-Language', value: 'zh-CN,zh;q=0.9' },
+  { name: 'Sec-Fetch-Mode', value: 'cors' },
+  { name: 'Sec-Fetch-Site', value: 'cross-site' },
+  { name: 'X-Custom-Token', value: 'tok' },
+  { name: 'Authorization', value: 'Bearer x' },
+  // 以下必须被丢弃
+  { name: 'Range', value: 'bytes=0-100' },
+  { name: 'If-None-Match', value: 'W/"x"' },
+  { name: 'Accept-Encoding', value: 'gzip, deflate' },
+  { name: 'User-Agent', value: 'MB-UA/9' }
+];
+const picked = core.pickRequestHeaders(realHeaders);
+const names = picked.map((h) => h.name.toLowerCase());
+ok('保留 Referer', names.indexOf('referer') >= 0);
+ok('保留 Origin', names.indexOf('origin') >= 0);
+ok('保留 Cookie', names.indexOf('cookie') >= 0);
+ok('保留 sec-fetch-*', names.indexOf('sec-fetch-mode') >= 0 && names.indexOf('sec-fetch-site') >= 0);
+ok('保留 accept / accept-language', names.indexOf('accept') >= 0 && names.indexOf('accept-language') >= 0);
+ok('保留 x-* 与 authorization', names.indexOf('x-custom-token') >= 0 && names.indexOf('authorization') >= 0);
+ok('丢弃 Range', names.indexOf('range') < 0);
+ok('丢弃 If-None-Match', names.indexOf('if-none-match') < 0);
+ok('丢弃 Accept-Encoding', names.indexOf('accept-encoding') < 0);
+ok('值原样保留（含路径的完整 Referer）',
+  picked.find((h) => h.name.toLowerCase() === 'referer').value === 'https://missav.ws/en/fc2-ppv-4744291');
+ok('对象形态也支持', core.pickRequestHeaders({ Referer: 'https://x/p', Range: 'bytes=0-1' }).length === 1);
+ok('空输入返回空数组', core.pickRequestHeaders(null).length === 0 && core.pickRequestHeaders([]).length === 0);
+ok('换行被剔除', core.pickRequestHeaders([{ name: 'X-A', value: 'a\r\nX-B: b' }])[0].value === 'a X-B: b');
+ok('buildCandidate 存下 headers',
+  core.buildCandidate(
+    { url: 'https://c.surrit.com/x/playlist.m3u8', resourceType: 'xhr', method: 'GET', requestHeaders: realHeaders },
+    {}
+  ).headers.length === picked.length);
+
 console.log('[7] mergeCandidate —— 后到的响应头补全旧记录');
-const old = { url: 'u', kind: 'other', contentType: '', contentLength: 0, referer: 'r', ua: 'UA', method: 'GET' };
-const fresh = { url: 'u', kind: 'other', contentType: 'video/mp4', contentLength: 999, referer: '', ua: '', method: 'GET' };
+const old = { url: 'u', kind: 'other', contentType: '', contentLength: 0, referer: 'r', ua: 'UA', method: 'GET', headers: [{ name: 'Referer', value: 'r' }] };
+const fresh = { url: 'u', kind: 'other', contentType: 'video/mp4', contentLength: 999, referer: '', ua: '', method: 'GET', headers: [] };
 const merged = core.mergeCandidate(old, fresh);
 eq('补上 Content-Type', merged.contentType, 'video/mp4');
 eq('补上长度', merged.contentLength, 999);
 eq('空值不覆盖已有 referer', merged.referer, 'r');
 eq('空值不覆盖已有 ua', merged.ua, 'UA');
+eq('空数组不覆盖已有 headers', merged.headers.length, 1);
 eq('旧记录不存在时整体采用新记录', core.mergeCandidate(null, fresh).contentType, 'video/mp4');
 
 console.log('[8] 容量上限');

@@ -1,5 +1,7 @@
 'use strict';
 
+const { isVimeoConfigUrl } = require('./video-vimeo');
+
 /**
  * 网络层媒体嗅探的**纯逻辑**部分（不依赖 electron，可在 Node 中直接单测）。
  *
@@ -123,6 +125,53 @@ function headerValue(headers, name) {
   return '';
 }
 
+/**
+ * 下载时值得**原样复现**的请求头白名单。
+ *
+ * 【为什么必须复现】真机实测（2026-12-05，missav.ws → c.surrit.com 的 playlist.m3u8）：
+ * 浏览器能正常播放，ffmpeg 直接请求却 403。原因是下载器此前只发
+ * UA + origin 形式的 Referer + session Cookie，而浏览器真实请求里的
+ * `sec-fetch-*` / `accept` / 完整 Referer 全丢了 —— 渲染层那句
+ * 「优先用嗅探到的原请求头」拿到的 extraHeaders 永远是 null（候选里根本没存）。
+ *
+ * 刻意不收 range / if-* / accept-encoding：前者会让 ffmpeg 只拿到半截或 304 空响应，
+ * accept-encoding 会让 ffmpeg 拿到压缩字节流解不开。
+ */
+const REPLAY_HEADER_RE =
+  /^(authorization|cookie|referer|origin|accept|accept-language|x-[a-z0-9-]+|sec-[a-z0-9-]+)$/i;
+
+/** 单个候选最多保留多少个头 / 单个头最长多少字符（防止异常响应把内存吃满）。 */
+const MAX_REPLAY_HEADERS = 24;
+const MAX_REPLAY_HEADER_LEN = 2048;
+
+/**
+ * 从请求头里挑出可复现的那几个，规整成 [{name, value}]。
+ *
+ * @param {Array|object} headers Electron 的 requestHeaders（数组）或普通对象
+ * @returns {Array<{name: string, value: string}>}
+ */
+function pickRequestHeaders(headers) {
+  if (!headers) return [];
+  const out = [];
+  const push = (name, value) => {
+    if (out.length >= MAX_REPLAY_HEADERS) return;
+    const n = String(name || '');
+    if (!REPLAY_HEADER_RE.test(n)) return;
+    const v = String(value == null ? '' : value).replace(/[\r\n]+/g, ' ').slice(0, MAX_REPLAY_HEADER_LEN);
+    if (!v) return;
+    out.push({ name: n, value: v });
+  };
+  if (Array.isArray(headers)) {
+    headers.forEach((h) => h && push(h.name, h.value));
+  } else if (typeof headers === 'object') {
+    Object.keys(headers).forEach((k) => {
+      const v = headers[k];
+      push(k, Array.isArray(v) ? v[0] : v);
+    });
+  }
+  return out;
+}
+
 /** 该资源类型是否值得判定。 */
 function isSniffableResourceType(resourceType) {
   return SNIFFABLE_RESOURCE_TYPES.indexOf(String(resourceType || '')) >= 0;
@@ -176,6 +225,22 @@ function shouldSniff(details) {
 function buildCandidate(details, extra) {
   if (!shouldSniff(details)) return null;
   const e = extra || {};
+  // Vimeo 的 config 接口本身不是媒体（无扩展名 + application/json，会被 classifyMedia
+  // 排除），但它的 JSON 里带着官方签名的完整直链——从播放器的分片请求反推完整文件
+  // 是走不通的（pathsig 绑定了 range 值），所以必须把 config 单独记为候选。
+  if (isVimeoConfigUrl(details.url)) {
+    return {
+      url: details.url,
+      kind: 'vimeo-config',
+      contentType: e.contentType || '',
+      contentLength: e.contentLength || 0,
+      referer: details.referrer || headerValue(details.requestHeaders, 'referer') || '',
+      ua: headerValue(details.requestHeaders, 'user-agent') || '',
+      // 浏览器真实发出的头：下载时原样复现，防盗链站点（实测 missav.ws）靠它放行
+      headers: pickRequestHeaders(details.requestHeaders),
+      method: String(details.method || 'GET').toUpperCase()
+    };
+  }
   const kind = classifyMedia(details.url, e.contentType || '');
   if (!kind) return null;
   return {
@@ -185,6 +250,7 @@ function buildCandidate(details, extra) {
     contentLength: e.contentLength || 0,
     referer: details.referrer || headerValue(details.requestHeaders, 'referer') || '',
     ua: headerValue(details.requestHeaders, 'user-agent') || '',
+    headers: pickRequestHeaders(details.requestHeaders),
     method: String(details.method || 'GET').toUpperCase()
   };
 }
@@ -199,6 +265,9 @@ function mergeCandidate(old, fresh) {
   const merged = Object.assign({}, old);
   for (const k of Object.keys(fresh)) {
     const v = fresh[k];
+    // 空数组同样算「没有信息」：onHeadersReceived 阶段补录时请求头可能已不在，
+    // 若让 [] 覆盖掉 onBeforeSendHeaders 阶段存下的 headers，复现能力就没了。
+    if (Array.isArray(v) && !v.length) continue;
     if (v !== '' && v !== 0 && v != null) merged[k] = v;
   }
   return merged;
@@ -217,6 +286,8 @@ module.exports = {
   extOf,
   contentTypeOf,
   headerValue,
+  pickRequestHeaders,
+  REPLAY_HEADER_RE,
   isSniffableResourceType,
   classifyMedia,
   shouldSniff,

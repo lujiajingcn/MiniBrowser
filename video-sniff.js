@@ -99,7 +99,7 @@ function schedulePush(webContentsId) {
  * 用 Chromium 网络栈拉文本（走默认 session，**自动带上该域的 Cookie**，
  * 这一点是「直接用 Node fetch」做不到的，也是登录态站点清单能拉到的前提）。
  */
-function fetchText(url, referer, ua) {
+function fetchText(url, referer, ua, extraHeaders) {
   return new Promise((resolve, reject) => {
     let req;
     let done = false;
@@ -121,6 +121,13 @@ function fetchText(url, referer, ua) {
 
     try {
       const headers = {};
+      // 先放嗅探到的原请求头（浏览器真实发出的那套），再让 referer / ua 覆盖同名项。
+      // 跳过 cookie：走 session 的 net.request 会自己带上该域 Cookie，手动再塞一个容易重复。
+      (extraHeaders || []).forEach((h) => {
+        if (!h || !h.name || !h.value) return;
+        if (String(h.name).toLowerCase() === 'cookie') return;
+        headers[h.name] = h.value;
+      });
       if (referer) headers.Referer = referer;
       if (ua) headers['User-Agent'] = ua;
       req = net.request({ url, method: 'GET', session: session.defaultSession, headers });
@@ -173,7 +180,7 @@ async function resolveManifest(cand) {
   if (cand.kind !== 'hls' && cand.kind !== 'dash') return cand;
   let text = '';
   try {
-    text = await fetchText(cand.url, cand.referer, cand.ua);
+    text = await fetchText(cand.url, cand.referer, cand.ua, cand.headers);
   } catch (e) {
     cand.manifestError = (e && e.message) || String(e);
     return cand;
@@ -238,6 +245,8 @@ function publicCandidate(c) {
     contentLength: c.contentLength || 0,
     referer: c.referer || '',
     ua: c.ua || '',
+    // 浏览器真实发出的请求头：下载 / 拉清单时原样复现（防盗链站点靠它放行）
+    extraHeaders: Array.isArray(c.headers) && c.headers.length ? c.headers : null,
     lastSeen: c.lastSeen || 0,
     sizeText: manifest.formatBytes(c.contentLength),
     durationText: c.manifest ? manifest.formatDuration(c.manifest.duration) : ''
