@@ -19,25 +19,25 @@
  *     最后用 ffmpeg 把两条本地轨道 mux 成成品。
  *     每条轨道各自保留分段与断点，因此暂停 / 恢复 / 重试对分轨任务同样有效。
  *
- * 【暂停 / 恢复 / 重试的实现方式】
- * ffmpeg 是我们自己 spawn 的子进程：Windows 上没有 SIGSTOP，ffmpeg 拉流时自己管 HTTP 连接，
- * 也无法从外部注入 Range 头。所以「暂停」只能是**杀进程 + 记住所下载到的秒数 + 恢复时用
- * 输入侧 -ss 从该秒数续下**。实测输入侧 -ss 在 dash demuxer 上同样可用。
+ * 【暂停 / 恢复 / 重试的实现方式：边下边分片】
+ * ffmpeg 是我们自己 spawn 的子进程：Windows 上没有 SIGSTOP，也没有从外部注入 Range 的
+ * 办法，所以「暂停」只能杀进程。旧实现单文件直写，被 kill 的半成品没有 moov（收尾才写），
+ * 只能丢弃 → 用户暂停后再恢复就从头重下。
  *
- * 【为什么暂停时丢弃当前分段，而不是留作续传】
- * 被 SIGTERM 打断的 ffmpeg **写不出可用的 MP4**：moov box 是 ffmpeg 收尾时才写的，
- * 即使加 `-movflags +frag_keyframe+empty_moov`（分片 MP4，moov 一开始就写）也一样——
- * 实测被打断后仍报 `moov atom not found`，文件只有几十字节。半成品既不能播放也不能拼接，
- * 留着只会在下载目录里变成垃圾。
+ * 现在改为**让 ffmpeg 自己边下边切段**（segment muxer，见 video-ffmpeg.withSegmentArgs）：
+ *   - 每 MB_SEGMENT_SECONDS（默认 8s）切出一个独立完整 MP4 段，每段自带 moov；
+ *   - `-reset_timestamps 1` 让每段 PTS 从 0 计时，段间无重叠，可 concat -c copy 无损拼接；
+ *   - `-segment_list *.m3u8` 清单**只登记写完的段**（实测 kill 时未写完的段不进清单），
+ *     暂停/失败后按清单重建分段表 → 已下完的段全部保留，只丢最后那段半成品。
  *
- * 所以语义是：
- *   暂停 = 记下断点秒数 + 丢弃当前半成品分段
- *   恢复 = 从断点秒数重新下载（该段会重下，但已完成的更早分段不重下）
- *   完成 = concat 全部分段 → 最终 .mp4（分轨任务还要再 mux 一次）
+ * 语义：
+ *   暂停 = 清单重建分段表 + 断点停在最后完整段末尾（通常是整段边界，误差 <0.2s）
+ *   恢复 = 从 partsEndSeconds 输入侧 -ss 续下（该秒是分片关键帧边界，无缝衔接）；
+ *          实测 -ss 在 dash demuxer 上同样可用
+ *   完成 = concat -c copy 全部分段 → 最终 .mp4（分轨任务还要再 mux 一次）
  *
- * 代价：暂停点所在的那一段要重下一次。因此**分段粒度**决定重下的代价，
- * 而 ffmpeg 无法在下载中途"干净地结束一段"，所以本实现只在「暂停 / 失败重试」时
- * 才产生多个分段——一次跑到底的下载永远只有一个分段，零额外开销。
+ * 代价：暂停点所在的那一段（最多 8s）要重下一次。分段粒度由 MB_SEGMENT_SECONDS 调节。
+ * 一次跑到底的下载也会切成多段，但拼接是 -c copy 无损、秒级完成，几乎无额外开销。
  *
  * 任务状态（rec.state）：
  *   progressing 下载中 / paused 已暂停 / completed 完成 / interrupted 失败 / cancelled 已取消
@@ -62,10 +62,31 @@ const {
   buildTrackArgs,
   buildMuxArgs,
   buildConcatArgs,
+  buildConcatCopyArgs,
+  withSegmentArgs,
   resumePointFrom,
   ffmpegCandidates
 } = require('./video-ffmpeg');
 const dash = require('./video-dash');
+
+// 分片时长（秒）：暂停最多重下这么多秒的内容。8s 是体积（段数）与重下代价的平衡点。
+// 可用 MB_SEGMENT_SECONDS 覆盖，便于测试用更小粒度。
+const SEGMENT_SECONDS = (() => {
+  const v = parseInt(process.env.MB_SEGMENT_SECONDS || '', 10);
+  return v > 0 && v <= 120 ? v : 8;
+})();
+
+/**
+ * 去掉 buildFfmpegArgs / buildTrackArgs 末尾的 `[-movflags, +faststart, outPath]`。
+ * 分片模式把 outPath 换成 segment 模板，且 movflags 由 withSegmentArgs 统一处理，
+ * 不去掉会让模板被当成普通输出文件、只产出一个文件而不分片。
+ */
+function trimOutputTail(args) {
+  const i = args.indexOf('-movflags');
+  if (i >= 0 && args[i + 1] === '+faststart') args.splice(i, 2);
+  if (args.length && !/^-/.test(args[args.length - 1])) args.pop();
+  return args;
+}
 
 /**
  * id -> 任务记录。完成/取消后不立即删除：面板上的「打开 / 打开文件夹」还要用，
@@ -142,11 +163,90 @@ function send(win, payload) {
   }
 }
 
-/** 分段文件路径：成品名.mp4 → 成品名.mp4.part-1.mp4（与成品同目录，便于原子改名）。 */
-function partPathOf(savePath, index) {
-  const ext = path.extname(savePath) || '.mp4';
-  const base = savePath.slice(0, savePath.length - ext.length);
-  return base + '.part-' + index + ext;
+/**
+ * 读取 segment muxer 写出的 m3u8 清单，返回已完成的完整分段。
+ *
+ * 【为什么清单是可信的】实测：ffmpeg 写完一段才把 `#EXTINF` + 文件名追加进清单；
+ * 被 SIGTERM 打断时最后那个半成品（几十字节、无 moov）**不会**出现在清单里。
+ * 因此暂停/失败后按清单重建分段表 = 只保留有效段，天然不丢已下完的内容。
+ *
+ * @param {string} listPath m3u8 清单路径
+ * @returns {{parts: Array<{path:string,dur:number}>, coveredSeconds:number}}
+ *   parts 按段序号排序；coveredSeconds = 各段 EXTINF 之和（源时间轴覆盖到几秒）。
+ */
+function readSegmentList(listPath) {
+  const out = { parts: [], coveredSeconds: 0 };
+  let txt;
+  try {
+    txt = fs.readFileSync(listPath, 'utf8');
+  } catch (_) {
+    return out;
+  }
+  const lines = txt.split(/\r?\n/);
+  let pendingDur = 0;
+  const dir = path.dirname(listPath);
+  lines.forEach((line) => {
+    const s = String(line).trim();
+    const em = /^#EXTINF:([0-9.]+)/.exec(s);
+    if (em) {
+      pendingDur = parseFloat(em[1]) || 0;
+      return;
+    }
+    if (!s || s.charAt(0) === '#') return;
+    const seg = path.isAbsolute(s) ? s : path.join(dir, s);
+    out.parts.push({ path: seg, dur: pendingDur });
+    out.coveredSeconds += pendingDur;
+    pendingDur = 0;
+  });
+  return out;
+}
+
+/**
+ * 清理分片文件：只删「不在清单里」的半成品段，保留清单登记的完整段。
+ * keepSet 为清单内段的绝对路径集合；不传则全删（彻底失败/取消时用）。
+ */
+function unlinkSegments(listPath, segDir, prefix, keepSet) {
+  try {
+    if (listPath && fs.existsSync(listPath)) fs.unlinkSync(listPath);
+  } catch (_) { /* ignore */ }
+  try {
+    if (!segDir || !fs.existsSync(segDir)) return;
+    fs.readdirSync(segDir).forEach((name) => {
+      if (prefix && name.indexOf(prefix) !== 0) return;
+      if (!/\.mp4$/i.test(name)) return;
+      const full = path.join(segDir, name);
+      if (keepSet && keepSet.has(full)) return;
+      unlinkQuiet(full);
+    });
+  } catch (_) { /* ignore */ }
+}
+
+/**
+ * 按 m3u8 清单重建本轮已完成的分段表，并清掉清单外的半成品。
+ * 暂停 / 失败 / 成功三个分支都走这里——清单是"哪些段有效"的唯一真相源。
+ *
+ * @returns {{count:number, coveredSeconds:number}} 本轮新增的完整段数与覆盖秒数
+ */
+function rebuildPartsFromList(track) {
+  const listPath = track.segListPath;
+  const read = readSegmentList(listPath);
+  // 清单里的段 → 追加进 track.parts（trimHead=0：分片带 reset_timestamps，段间无重叠）
+  read.parts.forEach((p) => {
+    if (!fs.existsSync(p.path)) return;
+    track.parts.push({ path: p.path, trimHead: 0 });
+  });
+  // 本轮覆盖到源时间轴的绝对秒数
+  if (read.parts.length) {
+    const covered = track.partStartSeconds + read.coveredSeconds;
+    track.partsEndSeconds = Math.max(track.partsEndSeconds || 0, Math.round(covered * 100) / 100);
+    track.downloadedSeconds = Math.max(track.downloadedSeconds || 0, track.partsEndSeconds);
+  }
+  // 清掉清单外残留的半成品段（如 kill 瞬间写到一半的 seg-002.mp4）。
+  // keepSet 必须包含**所有历史轮次**已登记的段——清单每轮覆盖写，只含本轮段；
+  // 若只留本轮段，恢复时会把上一轮下好的段全删掉（踩过这个坑）。
+  const keepSet = new Set(track.parts.map((p) => p.path));
+  unlinkSegments(listPath, track.segDir, track.segPrefix, keepSet);
+  return { count: read.parts.length, coveredSeconds: read.coveredSeconds };
 }
 
 /**
@@ -348,6 +448,11 @@ function makeTrack(o) {
     partStartSeconds: 0,
     // 本段开头与上一段末尾重叠的秒数（拼接时用 inpoint 裁掉）
     partTrimHead: 0,
+    // 边下边分片：每轮 runTrack 的 m3u8 清单路径与分片前缀。
+    // 清单只登记写完的完整段，暂停/失败后据此重建 parts。
+    segListPath: '',
+    segPrefix: '',
+    segDir: '',
     // 该轨道已探到的总时长（秒），0 = 未知
     duration: 0,
     // 是否已经尝试过「转封装 → 重编码」降级（降级只在第一次失败时做一次）
@@ -702,17 +807,30 @@ function runTrack(id, opts) {
   const options = opts || {};
   const ffmpeg = findFfmpeg();
 
-  // 续传起点：有已完成分段时，从上一段断点回退 SEEK_OVERLAP 秒接上；
-  // 没有分段（首次或重试）则从 0 开始。
-  const startSeconds = hasParts(track) ? resumePointFrom(track.downloadedSeconds) : 0;
+  // 续传起点：分片是按关键帧切段的，最后一个完整段的结束点本身就是关键帧边界。
+  // 从 partsEndSeconds 直接用 -ss 续下即可无缝衔接——实测误差 <0.2s。
+  // 不再回退 SEEK_OVERLAP：那样会让相邻段重叠，导致 concat -c copy 无法无损拼接
+  // （老式单文件分段没有关键帧边界保证，才需要靠回退 + filter 裁剪）。
+  const startSeconds = hasParts(track) ? (track.partsEndSeconds || 0) : 0;
   track.partStartSeconds = startSeconds;
-  // 本段开头与上一段末尾重叠多少秒（拼接时用 inpoint 裁掉重复的头部）
-  track.partTrimHead = hasParts(track) ? Math.max(0, track.downloadedSeconds - startSeconds) : 0;
+  track.partTrimHead = 0; // 分片续下无重叠，拼接不需要裁剪头部
 
-  // 当前分段的目标路径：首次下载直接写该轨道的最终路径（零额外拷贝）；
-  // 一旦发生过中断/续传，各分段写各自的 .part-N.mp4，最后再 concat。
-  const outPath = hasParts(track) ? partPathOf(track.savePath, track.partIndex) : track.savePath;
-  track.currentPath = outPath;
+  // 【边下边分片】不再等单个 ffmpeg 进程写完整文件——那样中途暂停只会得到没有
+  // moov 的半成品、被迫从头重下。改为让 ffmpeg 自己按固定时长切出完整小段：
+  //   - 输出模板 savePath.seg-%03d.mp4（与成品同目录）
+  //   - 清单 savePath.seg.m3u8 只登记写完的段，暂停后据此重建 parts
+  // currentPath 仍指向本轮"活跃输出"，供原有 unlinkQuiet 兜底清理使用。
+  const ext = path.extname(track.savePath) || '.mp4';
+  const base = track.savePath.slice(0, track.savePath.length - ext.length);
+  const segPrefix = base + '.seg-';
+  const segPattern = segPrefix + '%03d' + ext;
+  // 清单按轮次编号：每轮独立文件，避免新一轮失败时读到上一轮的旧清单导致段重复登记。
+  const segListPath = base + '.seg-' + track.partIndex + '.m3u8';
+  track.segPrefix = segPrefix;
+  track.segListPath = segListPath;
+  track.segDir = path.dirname(track.savePath);
+  const outPath = segPattern; // 实际产出的是 seg-000.mp4 / seg-001.mp4 …
+  track.currentPath = segPattern;
 
   const reencode = !!options.reencode || track.triedReencode;
   const noRange = !!options.noRange || track.triedNoRange;
@@ -723,7 +841,15 @@ function runTrack(id, opts) {
   const inputDesc = viaProxy ? { kind: rec.descriptor && rec.descriptor.kind } : rec.descriptor;
   // 本地回环地址不能再挂 -http_proxy，否则 ffmpeg 会把请求发给外部代理
   const inputProxy = viaProxy ? '' : rec.proxy;
-  const args =
+  // 续下时分段编号从已完成段数继续，避免覆盖上一轮的 seg-000.mp4
+  const segStartNumber = track.parts.length;
+  const segOpts = {
+    segmentPattern: segPattern,
+    segmentList: segListPath,
+    segmentSeconds: SEGMENT_SECONDS,
+    segmentStartNumber: segStartNumber
+  };
+  let args =
     track.kind === 'main'
       ? buildFfmpegArgs(inputUrl, outPath, inputDesc, inputProxy, { reencode, startSeconds, noRange })
       : buildTrackArgs(inputUrl, outPath, inputDesc, inputProxy, {
@@ -733,6 +859,10 @@ function runTrack(id, opts) {
           trackKind: track.kind,
           mapSpec: track.mapSpec
         });
+  // buildFfmpegArgs / buildTrackArgs 末尾追加了 +faststart 与 outPath（模板）；
+  // 去掉这两项，再交给 withSegmentArgs 统一收尾，避免输出路径重复。
+  trimOutputTail(args);
+  args = withSegmentArgs(args, segOpts);
 
   const env = Object.assign({}, process.env);
   if (rec.proxy) {
@@ -816,21 +946,15 @@ function runTrack(id, opts) {
     // pendingPause 结算分支永远走不到（半成品不删、断点不回退）。
     if (cur.state === 'cancelled') return;
 
-    const exists = (() => {
-      try {
-        return fs.existsSync(outPath) && fs.statSync(outPath).size > 0;
-      } catch (_) {
-        return false;
-      }
-    })();
+    // 【分片模式】清单是"哪些段有效"的唯一真相源：按它重建 parts，
+    // 并清掉清单外残留的半成品（被 kill 时写到一半、无 moov 的那一段）。
+    // 已下完的段全部保留 → 恢复时从最后一段末尾续下，不再从头。
+    const rebuilt = rebuildPartsFromList(track);
+    const exists = rebuilt.count > 0;
 
-    // 【暂停路径】本段被用户主动中断。
-    // 半成品没有 moov（见文件头说明），必须丢弃。关键：**断点要回退到最后一个已完成
-    // 分段的末尾**——本段下到的那部分内容已经随着半成品一起删了，若把断点留在
-    // downloadedSeconds（半成品的位置），恢复后 ffmpeg 会从那里续下，凭空丢掉中间一段。
+    // 【暂停路径】本轮被用户主动中断：有效段已由清单重建，断点停在最后完整段末尾。
     if (cur.pendingPause) {
       cur.pendingPause = false;
-      unlinkQuiet(outPath);
       track.partIndex = track.parts.length;
       // 断点 = 最后一个已完成分段覆盖到的位置；没有分段则从头开始
       track.downloadedSeconds = hasParts(track) ? track.partsEndSeconds : 0;
@@ -847,18 +971,15 @@ function runTrack(id, opts) {
     }
 
     if (code === 0 && exists) {
-      // 本段完整跑完：登记为分段（连同它开头要裁掉的重叠秒数），随后交给 concat 收尾
-      track.parts.push({ path: outPath, trimHead: track.partTrimHead || 0 });
-      // 本段覆盖到源时间轴的 absolute 秒（用进度条最后报到的位置；取整避免浮点毛刺）
-      track.partsEndSeconds = Math.max(track.partsEndSeconds || 0, Math.round(track.downloadedSeconds));
+      // 正常跑完：本轮所有完整段已登记，交给 concat 收尾
+      track.partIndex = track.parts.length;
+      track.downloadedSeconds = Math.max(track.downloadedSeconds || 0, track.partsEndSeconds);
       concatTrackParts(id, track);
       return;
     }
 
-    // 失败：清掉本段的半成品（已完成的分段保留，供「重试」续传）
-    unlinkQuiet(outPath);
+    // 失败：有效段已保留（供「重试」续传），只清掉清单外半成品（rebuild 已做）。
     track.partIndex = track.parts.length;
-    // 同暂停：断点回退到最后已完成分段的末尾（半成品内容已丢弃）
     track.downloadedSeconds = hasParts(track) ? track.partsEndSeconds : 0;
     // 收尾文案在 retryReencode 里拼（可能跨多次尝试），退出码要留在轨道上
     track.lastExitCode = code;
@@ -946,13 +1067,21 @@ function retryReencode(id, track) {
 
   if (!track.triedReencode) {
     track.triedReencode = true;
+    // 重编码产出的分段是 H.264/AAC，与之前 -c copy 的分段编码不同，混拼必失败。
+    // 因此降级时清掉旧段、从 0 重新下（这种情况罕见：源编码无法塞进 MP4 时才会发生）。
+    const hadParts = hasParts(track);
+    clearParts(track);
+    unlinkSegments(track.segListPath, track.segDir, track.segPrefix);
+    track.partsEndSeconds = 0;
+    track.downloadedSeconds = 0;
+    track.partIndex = 0;
     send(cur.win, {
       type: 'updated',
       id,
-      pct: overallPct(cur, track),
+      pct: 0,
       state: 'progressing',
       kind: 'video',
-      note: '直接转封装失败，正在转码重试'
+      note: hadParts ? '直接转封装失败，正在转码重试（编码不兼容，需重新下载）' : '直接转封装失败，正在转码重试'
     });
     runTrack(id, { reencode: true });
     return;
@@ -987,6 +1116,7 @@ function retryReencode(id, track) {
  */
 function skipTrack(rec, track, note) {
   clearParts(track);
+  cleanTrackSegArtifacts(track);
   unlinkQuiet(track.currentPath);
   unlinkQuiet(track.savePath);
   track.done = true;
@@ -1019,24 +1149,34 @@ function concatTrackParts(id, track) {
 
   const ffmpeg = findFfmpeg();
   let built;
+  let useCopy = false;
   try {
-    // 每段登记时已记下自己的 trimHead（与上一段重叠的秒数），拼接时用 inpoint 裁掉，
-    // 否则重叠部分会让成品时长一段段虚长（实测 60s 源拼出 63s）。
-    const opts = { reencode: track.triedReencode };
-    if (track.kind === 'audio') {
-      // 音频轨只有音频流，走纯音频 concat
-      opts.audioOnly = true;
-    } else if (track.kind === 'video') {
-      // 视频轨只有视频流，不能让 concat filter 去 map 不存在的音轨
-      opts.audioModes = track.parts.map(() => false);
+    // 边下边分片产出的各段带 `-reset_timestamps 1`，段间无重叠，可直接
+    // concat demuxer + -c copy 无损拼接（实测 60s 源切 12 段拼回 60.16s、解码 OK）。
+    // 只有"曾经走过重编码降级"的轨道才需要重编码 concat（其分段编码不一致）。
+    useCopy = !track.triedReencode;
+    if (useCopy) {
+      built = buildConcatCopyArgs(track.parts, track.savePath);
     } else {
-      opts.audioModes = track.parts.map((p) => hasAudioStream(p.path));
+      const opts = { reencode: true };
+      if (track.kind === 'audio') opts.audioOnly = true;
+      else if (track.kind === 'video') opts.audioModes = track.parts.map(() => false);
+      else opts.audioModes = track.parts.map((p) => hasAudioStream(p.path));
+      built = buildConcatArgs(track.parts, track.savePath, opts);
     }
-    built = buildConcatArgs(track.parts, track.savePath, opts);
   } catch (e) {
     // 轨道文件都落不了盘，分段留着也没用（而且会变成下载目录里的垃圾）
     finishError(id, '拼接参数构造失败：' + (e && e.message), false);
     return;
+  }
+  // 无损拼接需要把分段清单写到磁盘（concat demuxer 从文件读清单）
+  if (useCopy && built.content) {
+    try {
+      fs.writeFileSync(built.listFile, built.content, 'utf8');
+    } catch (e) {
+      finishError(id, '写拼接清单失败：' + (e && e.message), false);
+      return;
+    }
   }
 
   send(rec.win, {
@@ -1082,10 +1222,15 @@ function concatTrackParts(id, track) {
       }
     })();
     if (code === 0 && okSize) {
+      // 成品已生成：清理拼接清单与全部分片（此时 savePath 不在 parts 里，安全）
+      if (useCopy && built.listFile) unlinkQuiet(built.listFile);
+      clearParts(track);
+      track.partsEndSeconds = track.duration || 0;
       track.done = true;
       advance(id);
       return;
     }
+    if (useCopy && built.listFile) unlinkQuiet(built.listFile);
     unlinkQuiet(track.savePath);
     finishError(id, '合并分段失败（ffmpeg 退出码 ' + code + '），已下载的分段仍保留，可点重试');
   });
@@ -1200,6 +1345,21 @@ function muxTracks(id, video, audio) {
   });
 }
 
+/** 清理某条轨道残留的分片清单与半成品段（完成/取消/跳过时用）。 */
+function cleanTrackSegArtifacts(track) {
+  if (!track || !track.segDir || !track.segPrefix) return;
+  const base = path.basename(track.segPrefix).replace(/-$/, ''); // name.seg
+  try {
+    fs.readdirSync(track.segDir).forEach((name) => {
+      if (/\.seg-\d+\.m3u8$/i.test(name) && name.indexOf(base) === 0) {
+        unlinkQuiet(path.join(track.segDir, name));
+      }
+    });
+  } catch (_) { /* ignore */ }
+  // 兜底扫一遍同前缀的残留分片（正常已由 clearParts 按 parts 表删除）
+  unlinkSegments('', track.segDir, path.basename(track.segPrefix), new Set());
+}
+
 /** 收尾成功：清分段与临时轨道文件、发 done。 */
 function completeDownload(id) {
   const rec = active.get(id);
@@ -1208,6 +1368,7 @@ function completeDownload(id) {
   tracks.forEach((t) => {
     // 单段直写的成品路径必须保留（详见 clearParts 的说明）
     clearParts(t, t.savePath === rec.savePath ? rec.savePath : undefined);
+    cleanTrackSegArtifacts(t);
     // 分轨任务的临时轨道文件（.track-v / .track-a）用完即删
     if (t.savePath && t.savePath !== rec.savePath) unlinkQuiet(t.savePath);
   });
@@ -1396,6 +1557,7 @@ function cancelDownload(id) {
   closeKernelProxy(rec);
   (rec.tracks || []).forEach((t) => {
     clearParts(t);
+    cleanTrackSegArtifacts(t);
     unlinkQuiet(t.currentPath);
     unlinkQuiet(t.savePath);
   });
@@ -1409,6 +1571,7 @@ module.exports = {
   setupVideoDownloads,
   startVideoDownload,
   // 仅供单测：分段清理的「保留成品」语义是踩过坑的（见 clearParts 说明），
-  // 必须有回归守卫，但它是模块内部函数，导出成 _internals 供测试直接驱动。
-  _internals: { clearParts, makeTrack, overallPct }
+  // 以及分片清单重建（暂停不丢进度的核心），都是模块内部函数，导出成
+  // _internals 供测试直接驱动。
+  _internals: { clearParts, makeTrack, overallPct, readSegmentList, SEGMENT_SECONDS }
 };

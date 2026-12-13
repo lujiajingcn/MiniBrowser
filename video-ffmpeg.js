@@ -411,6 +411,70 @@ function buildConcatArgs(parts, outPath, options) {
 }
 
 /**
+ * 把一段下载改成「边下边切段」：输出走 segment muxer，按固定时长产出完整 MP4 分段。
+ *
+ * 【为什么必须切段】
+ * 单文件直写时 ffmpeg 的 moov 到收尾才落盘；中途暂停（SIGTERM）得到的半成品
+ * 没有 moov，既不能播放也不能拼接，只能丢弃 → 用户看到「暂停后从头重下」。
+ * segment muxer 每写完一段就正常收尾并写 moov，暂停时只需丢掉最后那段未写完的
+ * 半成品，之前所有段都有效，恢复后从断点续下即可，不再从头。
+ *
+ * 【三个参数缺一不可】
+ *  - `-reset_timestamps 1`：每段 PTS 从 0 计时。不加则每段继承全局时间戳，concat
+ *    拼回时时长一段段累加（实测 60s 源拼出 340s）。
+ *  - `-segment_format mp4`：显式指定容器，不靠扩展名推断。
+ *  - `-segment_list <file> -segment_list_type m3u8`：清单**只登记写完的完整段**
+ *    （实测 kill 时最后那个 48 字节半成品不在清单里）。暂停/失败后按清单重建
+ *    分段表，即可精确知道哪些段有效、覆盖到源时间轴第几秒。
+ *
+ * @param {string[]} args buildFfmpegArgs / buildTrackArgs 的参数数组（含 -i，不含最终输出路径）
+ * @param {object} options
+ *   segmentSeconds：每段时长（秒），默认 8；
+ *   segmentPattern：输出模板（必填，含 %03d），如 `C:\...\name.seg-%03d.mp4`；
+ *   segmentList：m3u8 清单路径（必填）；
+ *   segmentStartNumber：本轮首段编号（续下时避免覆盖旧段）
+ * @returns {string[]} 改造后的参数数组
+ */
+function withSegmentArgs(args, options) {
+  const opts = options || {};
+  const pattern = String(opts.segmentPattern || '');
+  const list = String(opts.segmentList || '');
+  if (!pattern || !list) throw new Error('分片模式需要 segmentPattern 与 segmentList');
+  const seconds = Number(opts.segmentSeconds) > 0 ? Number(opts.segmentSeconds) : 8;
+  args.push('-f', 'segment', '-segment_format', 'mp4', '-segment_time', String(seconds),
+    '-reset_timestamps', '1', '-segment_list', list, '-segment_list_type', 'm3u8');
+  if (Number(opts.segmentStartNumber) > 0) {
+    args.push('-segment_start_number', String(Number(opts.segmentStartNumber)));
+  }
+  args.push(pattern);
+  return args;
+}
+
+/**
+ * 无损拼接分片：concat demuxer + `-c copy`。
+ *
+ * 【为什么这次可以无损】
+ * 分片用 `-reset_timestamps 1` 产出，每段 PTS 从 0 开始、段间无重叠；旧注释里
+ * concat demuxer 的 dts / inpoint 问题出现在「每段继承全局时间戳、段首带重叠」的
+ * 老式分段上。新分片无重叠，实测 60s 源切成 12 段再拼回仍是 60.16s、解码 OK
+ * —— 因此正常下载无需重编码。
+ *
+ * @param {Array<{path:string}>|string[]} parts 分段（按播放顺序）
+ * @param {string} outPath 成品路径
+ * @returns {{args: string[], listFile: string, content: string}}
+ *   listFile 为拼接清单路径，content 为要写入的清单内容，调用方负责落盘与清理。
+ */
+function buildConcatCopyArgs(parts, outPath) {
+  const list = (parts || []).filter(Boolean).map((p) => (typeof p === 'string' ? p : p.path));
+  if (!list.length) throw new Error('没有可拼接的分段');
+  const listFile = String(outPath) + '.concat-list.txt';
+  const content = list.map((p) => "file '" + String(p).replace(/\\/g, '/') + "'").join('\n');
+  const args = ['-y', '-f', 'concat', '-safe', '0', '-i', listFile,
+    '-c', 'copy', '-movflags', '+faststart', String(outPath)];
+  return { args, listFile, content };
+}
+
+/**
  * ffmpeg 可执行文件的候选路径（纯函数，便于单测）。
  * 只返回「除 PATH 兜底以外」的常见安装位置，末尾固定带 'ffmpeg' 作为 PATH 兜底。
  * @param {string} platform process.platform
@@ -444,6 +508,8 @@ module.exports = {
   buildTrackArgs,
   buildMuxArgs,
   buildConcatArgs,
+  buildConcatCopyArgs,
+  withSegmentArgs,
   formatSeekTime,
   resumePointFrom,
   SEEK_OVERLAP,
