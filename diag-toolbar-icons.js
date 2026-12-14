@@ -39,7 +39,7 @@ app.whenReady().then(async () => {
   const exp = (c, m) => { if (!c) fails.push(m); };
 
   const BUTTON_IDS = [
-    'back', 'forward', 'reload', 'home', 'go', 'bookmark', 'find', 'history',
+    'back', 'forward', 'reload', 'home', 'open-file', 'go', 'bookmark', 'find', 'history',
     'devtools', 'downloads', 'video-dl', 'save-page', 'eraser', 'debold',
     'grayscale', 'pin', 'settings', 'win-min', 'win-max', 'win-close'
   ];

@@ -7,6 +7,7 @@ const backBtn = document.getElementById('back');
 const forwardBtn = document.getElementById('forward');
 const reloadBtn = document.getElementById('reload');
 const homeBtn = document.getElementById('home');
+const openFileBtn = document.getElementById('open-file');
 const goBtn = document.getElementById('go');
 const bookmarkBtn = document.getElementById('bookmark');
 const devtoolsBtn = document.getElementById('devtools');
@@ -1281,6 +1282,8 @@ function showPageContextMenu(x, y) {
     // 且关掉最后一个标签时自动补一个首页标签，不会留下空窗口。
     if (activeTabId) closeTab(activeTabId);
   });
+  // 无框模式下工具栏隐藏，右键菜单是打开本地文件的备用入口。
+  item('打开本地文件…', () => { openLocalFile(); });
   divider();
   item('开发者工具', () => {
     const wv = activeWebview();
@@ -1755,6 +1758,7 @@ homeBtn.addEventListener('click', () => {
   wv.src = homeUrl();
   urlInput.value = homeUrl();
 });
+if (openFileBtn) openFileBtn.addEventListener('click', openLocalFile);
 reloadBtn.addEventListener('click', () => {
   const t = activeTab();
   if (!t) return;
@@ -1907,6 +1911,28 @@ function navigate(input) {
   if (!url) return;
   wv.src = url;
   urlInput.blur();
+}
+
+/**
+ * 打开本地文件：主进程弹框，只允许内嵌可渲染类型（PDF/网页/文本/图片/音视频）。
+ * 非内嵌类型在主进程就被拒绝（文件框也不显示这些类型），这里只负责开标签。
+ */
+async function openLocalFile() {
+  if (!window.electronAPI || !window.electronAPI.openLocalFile) {
+    toast('当前环境不支持打开本地文件');
+    return;
+  }
+  try {
+    const r = await window.electronAPI.openLocalFile();
+    if (!r || !r.ok) {
+      if (r && r.canceled) return;
+      toast((r && r.error) || '打开本地文件失败');
+      return;
+    }
+    createTab(r.url);
+  } catch (e) {
+    toast('打开本地文件失败：' + ((e && e.message) || e));
+  }
 }
 
 // ---------- 收藏夹（支持文件夹，树形结构） ----------
@@ -4745,7 +4771,7 @@ if (!restored) {
 }
 
 // 快捷键：Ctrl/Cmd+Shift+T 重新打开最近关闭的标签
-// Ctrl/Cmd+T 新建标签；Ctrl/Cmd+W 关闭当前标签；Ctrl/Cmd+F 页面内查找
+// Ctrl/Cmd+T 新建标签；Ctrl/Cmd+W 关闭当前标签；Ctrl/Cmd+F 页面内查找；Ctrl/Cmd+O 打开本地文件
 // Ctrl/Cmd + 「+」/「-」/「0」：放大 / 缩小 / 重置缩放
 //
 // <webview> 是独立 guest 进程，网页聚焦时宿主 document 收不到 keydown；
@@ -4766,6 +4792,8 @@ function handleAppShortcut(ctrl, shift, rawKey) {
   } else if (!shift && key === 'f') {
     if (findBar.classList.contains('hidden')) openFindBar();
     else closeFindBar();
+  } else if (!shift && key === 'o') {
+    openLocalFile();
   } else if (key === '=' || key === '+') {
     changeZoom(ZOOM_STEP); // Ctrl/Cmd + 加号：放大
   } else if (key === '-' || key === '_') {

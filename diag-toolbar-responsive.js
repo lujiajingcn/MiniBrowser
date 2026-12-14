@@ -25,6 +25,7 @@ const MUST_VISIBLE = [
   ['.nav-buttons', '#back'],
   ['.nav-buttons', '#forward'],
   ['.nav-buttons', '#reload'],
+  ['.nav-buttons', '#open-file'],
   ['.extra-buttons', '#history'],
   ['.extra-buttons', '#downloads'],
   ['.extra-buttons', '#video-dl'],

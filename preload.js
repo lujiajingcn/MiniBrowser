@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMainSetting: (key, value) => ipcRenderer.invoke('mb-settings-set', key, value),
   // 弹出系统目录选择框，返回所选路径（取消则返回空串）
   chooseDownloadDir: () => ipcRenderer.invoke('mb-choose-download-dir'),
+  // 打开本地文件：可渲染类型返回 {ok:true,mode:'tab',url}，其余返回 {ok:true,mode:'system'}
+  openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
+  // 旧接口保留为别名（内部已走同一条通用通道）
+  openLocalPdf: () => ipcRenderer.invoke('mb-open-local-file'),
   // 下载事件推送：added / updated / done
   onDownloadEvent: (cb) => {
     const listener = (_e, payload) => cb(payload);

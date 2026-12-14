@@ -85,6 +85,8 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1') {
 const { app, BrowserWindow, webContents, ipcMain, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const localFile = require('./local-file');
 
 /**
  * ---------- 应用身份：任务栏名称 / 图标 ----------
@@ -553,6 +555,36 @@ app.whenReady().then(() => {
   setupTextClips();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
+
+  // 打开本地文件：渲染进程没有 dialog 权限，必须由主进程弹文件框。
+  // 文件框只列出 Chromium 能内嵌渲染的类型；对话框过滤器只是「显示过滤」，
+  // 用户仍可手动输入任意路径，因此这里再按扩展名硬校验一次：
+  // 非内嵌类型（Office/电子书/压缩包/表格等）一律拒绝，不交给系统应用。
+  // 中文/空格路径交给 pathToFileURL 做百分号编码，避免手工拼接 URL 出错。
+  async function openLocalFile(event) {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: '打开本地文件',
+      properties: ['openFile'],
+      filters: localFile.OPEN_FILTERS
+    });
+    if (canceled || !filePaths || !filePaths.length) return { ok: false, canceled: true };
+    const filePath = path.resolve(filePaths[0]);
+    try {
+      if (!fs.statSync(filePath).isFile()) return { ok: false, error: '所选路径不是文件' };
+    } catch (e) {
+      return { ok: false, error: e && e.message ? e.message : String(e) };
+    }
+    const name = path.basename(filePath);
+    const kind = localFile.classifyFile(filePath);
+    if (kind.mode !== 'tab') {
+      return { ok: false, error: localFile.rejectionMessage(kind) };
+    }
+    return { ok: true, mode: 'tab', url: pathToFileURL(filePath).href, name, kind: kind.kind };
+  }
+  ipcMain.handle('mb-open-local-file', openLocalFile);
+  // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
+  ipcMain.handle('mb-open-local-pdf', openLocalFile);
 
   // 导出收藏夹：弹出保存对话框，生成 Netscape 书签 HTML 写入磁盘
   ipcMain.handle('mb-export-bookmarks', async (event, bookmarks) => {

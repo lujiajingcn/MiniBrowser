@@ -560,7 +560,7 @@ function ensureDocListener(doc) {
 
 // 5. 键盘：焦点在页面内时外壳收不到 keydown，需把应用快捷键转发给外壳。
 //    Ctrl/Cmd+F 打开查找条；Esc 关闭查找条；
-//    Ctrl/Cmd+T/W/Shift+T/±/0 由外壳的 handleAppShortcut 统一处理。
+//    Ctrl/Cmd+T/W/O/Shift+T/±/0 由外壳的 handleAppShortcut 统一处理。
 //    注册在 ensureDocListener 里，才能覆盖同源 iframe（播放器常在 iframe 内）。
 function onKeyDown(e) {
   const ctrl = e.ctrlKey || e.metaKey;
@@ -569,7 +569,7 @@ function onKeyDown(e) {
     e.preventDefault();
     e.stopPropagation();
     ipcRenderer.sendToHost('mb-find', { action: 'open' });
-  } else if (ctrl && (k === 't' || k === 'w' || k === '0' ||
+  } else if (ctrl && (k === 't' || k === 'w' || k === 'o' || k === '0' ||
                       k === '=' || k === '+' || k === '-' || k === '_')) {
     e.preventDefault();
     e.stopPropagation();
