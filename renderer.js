@@ -1367,6 +1367,13 @@ function showSelectionContextMenu(x, y, payload) {
       navigator.clipboard.writeText(text);
     }
   });
+  // 选中内容直接送进左侧智能体：面板会把问题预填好并带上选区，用户确认后再发送。
+  if (text.trim()) {
+    item('在智能体中解释选中内容', () => {
+      if (window.mbAgentAsk) window.mbAgentAsk(text, { url, title });
+      else toast('智能体面板尚未就绪');
+    });
+  }
   const searchText = text.replace(/\s+/g, ' ').trim().slice(0, 100);
   if (searchText) {
     item('搜索「' + searchText.slice(0, 12) + (searchText.length > 12 ? '…' : '') + '」', () => {
@@ -5373,3 +5380,34 @@ if (window.electronAPI && window.electronAPI.onVideoSniffUpdated) {
     scheduleVideoBadgeRefresh();
   });
 }
+
+// ---------- 智能体宿主桥 ----------
+// agent-panel.js 在 renderer.js 之后加载，只通过这两个方法与浏览器本体交互：
+// 网页正文必须从 guest 进程取（宿主 DOM 读不到 webview 内部），开标签则复用既有 createTab。
+window.mbAgentHost = {
+  getContext: async () => {
+    const tab = activeTab();
+    const wv = activeWebview();
+    const ctx = {
+      url: tab ? String(tab.url || '') : '',
+      title: tab ? String(tab.title || '') : '',
+      selection: String(window.mbAgentPendingSelection || ''),
+      pageText: ''
+    };
+    if (!wv || typeof wv.executeJavaScript !== 'function') return ctx;
+    try {
+      const text = await wv.executeJavaScript(
+        '(function(){var b=document.body;return b&&b.innerText?b.innerText.slice(0,20000):"";})()',
+        false
+      );
+      ctx.pageText = String(text || '');
+    } catch (_) {
+      /* 跨域/未就绪的页面读不到正文，保留 URL 与标题 */
+    }
+    return ctx;
+  },
+  openTab: (url) => {
+    const safe = String(url || '');
+    if (/^https?:\/\//i.test(safe)) createTab(safe);
+  }
+};

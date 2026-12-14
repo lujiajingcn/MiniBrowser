@@ -883,6 +883,149 @@ body.sidebar-resizing .sidebar-resizer-grip {
   background: var(--surface-bg);
 }
 
+/* ---------- 智能体侧边栏 ----------
+   全部沿用外壳的主题变量，深浅色自动跟随；面板自身不引入固定配色。 */
+.ag-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: 8px;
+  gap: 8px;
+  box-sizing: border-box;
+  color: var(--fg-app);
+}
+/* 本工程没有全局 .hidden，只有各面板自己的 .xxx.hidden；这里给智能体面板补一个作用域内的。 */
+.ag-root .hidden { display: none !important; }
+
+.ag-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.ag-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  border: 1px solid var(--input-border);
+  border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--input-fg);
+  font-size: 12px;
+  padding: 0 4px;
+}
+.ag-btn {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--input-border);
+  border-radius: 6px;
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-fg);
+  font-size: 12px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-btn:hover { background: var(--btn-ghost-hover-bg); color: var(--btn-ghost-hover-fg); }
+.ag-btn.primary { background: var(--accent); color: var(--surface-bg); border-color: var(--accent); }
+.ag-btn.primary:hover { background: var(--accent-hover); }
+.ag-btn-mini {
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ag-config {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: var(--btn-ghost-bg);
+}
+.ag-row { display: flex; flex-direction: column; gap: 2px; }
+.ag-label { font-size: 11px; color: var(--fg-secondary); }
+.ag-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--input-border);
+  border-radius: 6px;
+  background: var(--input-bg);
+  color: var(--input-fg);
+  font-size: 12px;
+  padding: 5px 6px;
+  font-family: var(--font-sans);
+}
+textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
+.ag-check { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--fg-secondary); }
+.ag-config-status { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); word-break: break-all; }
+.ag-config-status.warn { color: var(--danger); }
+.ag-config-status.ok { color: var(--accent); }
+.ag-config-actions { display: flex; gap: 6px; }
+
+.ag-context {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+.ag-context-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.ag-messages {
+  flex: 1 1 auto;
+  min-height: 80px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+}
+.ag-msg { display: flex; }
+.ag-msg.user { justify-content: flex-end; }
+.ag-msg-body {
+  max-width: 92%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--btn-ghost-bg);
+  color: var(--fg-app);
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ag-msg.user .ag-msg-body { background: var(--accent); color: var(--surface-bg); }
+.ag-msg-body p { margin: 0 0 6px; }
+.ag-msg-body p:last-child { margin-bottom: 0; }
+.ag-msg-body pre, .ag-msg-body code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.ag-msg-body pre { overflow-x: auto; padding: 6px; border-radius: 6px; background: var(--surface-bg); }
+.ag-msg-body a { color: var(--accent); }
+.ag-note { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); }
+.ag-note.error { color: var(--danger); }
+.ag-note.muted { opacity: 0.8; }
+
+.ag-composer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--surface-head-border);
+}
+.ag-composer-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
 /* 工具栏里的侧边栏切换按钮与相邻导航按钮之间的分隔线 */
 .toolbar-sep {
   flex: 0 0 auto;

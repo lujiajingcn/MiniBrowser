@@ -123,6 +123,7 @@ const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupTextClips } = require('./text-clips');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
+const { setupAgent } = require('./agent-core');
 
 /**
  * ---------- 独立的用户数据目录 ----------
@@ -561,6 +562,8 @@ app.whenReady().then(() => {
   setupSavePage();
   setupSavedPages();
   setupTextClips();
+  // 侧边栏智能体：配置 / 会话 / 流式模型 / 工具白名单（纯逻辑在 agent-protocol.js）
+  setupAgent();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
 

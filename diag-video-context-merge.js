@@ -14,6 +14,8 @@
  * 退出码 0 = 全通过。
  */
 const { app, BrowserWindow, webContents, session } = require('electron');
+const { setupAgent } = require('./agent-core');
+setupAgent(); // 生产外壳加载了智能体面板，诊断脚本需注册同一组 IPC
 const path = require('node:path');
 const http = require('node:http');
 const { setupVideoSniff } = require('./video-sniff');

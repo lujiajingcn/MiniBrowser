@@ -1,0 +1,109 @@
+'use strict';
+
+/**
+ * agent-protocol.js 的纯逻辑单测（无 Electron / 无网络 / 无磁盘）。
+ * 运行：node test-agent-protocol.js
+ */
+
+const assert = require('node:assert/strict');
+const P = require('./agent-protocol.js');
+
+let passed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log('  ok  ' + name);
+  } catch (e) {
+    console.error('  FAIL ' + name);
+    console.error('       ' + ((e && e.stack) || String(e)));
+    process.exitCode = 1;
+  }
+}
+
+console.log('[agent-protocol] 开始单测');
+
+test('SSE 分帧：跨 chunk、CRLF、[DONE]', () => {
+  const a = P.splitSSE('', 'data: {"choices":[{"delta":{"content":"你"}}]}\r\n\r\nda');
+  assert.equal(a.events.length, 1);
+  assert.equal(a.rest, 'da');
+  const b = P.splitSSE(a.rest, 'ta: [DONE]\n\n');
+  assert.equal(b.events.length, 1);
+  assert.equal(P.eventToDelta(b.events[0]).done, true);
+  assert.equal(P.eventToDelta(a.events[0]).content, '你');
+});
+
+test('SSE 分帧：多行 data 合并、注释行忽略', () => {
+  const r = P.splitSSE('', ': ping\ndata: {"a":1}\ndata: {"a":2}\n\n');
+  assert.equal(r.events.length, 1);
+  assert.equal(r.events[0].data, '{"a":1}\n{"a":2}');
+});
+
+test('eventToDelta：忽略非法 JSON 与非 choices 用法', () => {
+  assert.equal(P.eventToDelta({ data: 'not json' }), null);
+  assert.equal(P.eventToDelta({ data: '{}' }).content, '');
+  assert.equal(P.eventToDelta({ data: '{"usage":{"total_tokens":8}}' }).usage.total_tokens, 8);
+});
+
+test('tool_calls 分片累积与还原', () => {
+  let acc = {};
+  acc = P.accumulateToolCalls(acc, [{ index: 0, id: 'call_1', function: { name: 'open_', arguments: '{"ur' } }]);
+  acc = P.accumulateToolCalls(acc, [{ index: 0, function: { name: 'open_tab', arguments: 'l":"https://a.com"}' } }]);
+  const list = P.finalizeToolCalls(acc);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, 'call_1');
+  assert.equal(list[0].function.name, 'open_tab');
+  assert.deepEqual(JSON.parse(list[0].function.arguments), { url: 'https://a.com' });
+});
+
+test('parseToolArguments：open_tab 拒绝 javascript: 与非法 JSON', () => {
+  assert.equal(P.parseToolArguments('open_tab', '{"url":"javascript:alert(1)"}').ok, false);
+  assert.equal(P.parseToolArguments('open_tab', '{"url":"https://example.com"}').ok, true);
+  assert.equal(P.parseToolArguments('open_tab', '{oops').ok, false);
+  assert.equal(P.parseToolArguments('delete_file', '{}').ok, false);
+});
+
+test('parseToolArguments：save_text_clip 净化来源 URL 并限长', () => {
+  const r = P.parseToolArguments('save_text_clip', '{"text":" 内容 ","url":"file:///C:/x","title":"T"}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.text, '内容');
+  assert.equal(r.args.url, '');
+  assert.equal(r.args.title, 'T');
+  assert.equal(P.parseToolArguments('save_text_clip', '{"text":""}').ok, false);
+});
+
+test('parseToolArguments：search_web 关键词校验', () => {
+  assert.equal(P.parseToolArguments('search_web', '{"query":" 天气 "}').args.query, '天气');
+  assert.equal(P.parseToolArguments('search_web', '{"query":""}').ok, false);
+});
+
+test('validateConfigPatch：baseUrl、模型、密钥哨兵', () => {
+  const bad = P.validateConfigPatch({ baseUrl: 'file:///C:/x' }, P.DEFAULT_CONFIG);
+  assert.equal(bad.ok, false);
+  const kept = P.validateConfigPatch({ model: 'gpt-4o-mini' }, { apiKey: 'sk-abcdefghijkl' });
+  assert.equal(kept.config.apiKey, 'sk-abcdefghijkl');
+  const cleared = P.validateConfigPatch({ apiKey: '' }, { apiKey: 'sk-abcdefghijkl' });
+  assert.equal(cleared.config.apiKey, '');
+  assert.equal(P.validateConfigPatch({ temperature: 9 }, null).ok, false);
+  assert.equal(P.maskApiKey('sk-abcdefghijkl'), 'sk-****ijkl');
+});
+
+test('formatContextBlock：截断与可选正文', () => {
+  const s = P.formatContextBlock({ url: 'https://a.com', selection: 'x'.repeat(30000) }, { pageText: '正文' });
+  assert.ok(s.includes('https://a.com'));
+  assert.ok(s.includes('正文'));
+  assert.ok(s.length < 35000);
+  assert.equal(P.formatContextBlock(null), '');
+});
+
+test('renderMarkdownSafe：丢原始 HTML、禁 javascript: 链接', () => {
+  const html = P.renderMarkdownSafe('# 标题\n\n<script>alert(1)</script>\n\n[x](javascript:alert(2))\n\n[y](https://a.com)');
+  assert.ok(html.includes('<h1>标题</h1>'));
+  assert.ok(!html.includes('<script'));
+  assert.ok(!html.includes('javascript:'));
+  assert.ok(html.includes('rel="noopener noreferrer"'));
+});
+
+if (!process.exitCode) {
+  console.log('[agent-protocol] 全部通过：' + passed + ' 项');
+}

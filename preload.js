@@ -123,5 +123,34 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 拖动过程中的位置更新由主进程按屏幕坐标自行轮询（见 window-drag.js）。
   windowDragStart: (clientX, clientY) =>
     ipcRenderer.send('mb-window-drag-start', { clientX, clientY }),
-  windowDragEnd: () => ipcRenderer.send('mb-window-drag-end')
+  windowDragEnd: () => ipcRenderer.send('mb-window-drag-end'),
+
+  // 智能体（侧边栏）：配置只回脱敏视图，密钥明文不进渲染进程。
+  agentConfigGet: () => ipcRenderer.invoke('mb-agent-config-get'),
+  agentConfigSet: (patch) => ipcRenderer.invoke('mb-agent-config-set', patch),
+  agentTest: (patch) => ipcRenderer.invoke('mb-agent-test', patch),
+  agentRenderMarkdown: (src) => ipcRenderer.invoke('mb-agent-render-markdown', src),
+  agentChat: (payload) => ipcRenderer.invoke('mb-agent-chat', payload),
+  agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
+  agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
+  agentSessionLoad: (id) => ipcRenderer.invoke('mb-agent-session-load', id),
+  agentSessionDelete: (id) => ipcRenderer.invoke('mb-agent-session-delete', id),
+  // 主进程需要当前网页正文时向渲染层发请求（webview 在 guest 进程）
+  onAgentContextRequest: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-agent-context-request', listener);
+    return () => ipcRenderer.removeListener('mb-agent-context-request', listener);
+  },
+  agentContextResponse: (token, payload) =>
+    ipcRenderer.send('mb-agent-context-response', { token, payload }),
+  onAgentEvent: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-agent-event', listener);
+    return () => ipcRenderer.removeListener('mb-agent-event', listener);
+  },
+  onAgentOpenTab: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-agent-open-tab', listener);
+    return () => ipcRenderer.removeListener('mb-agent-open-tab', listener);
+  }
 });

@@ -5,6 +5,8 @@
  * 用法：env -u ELECTRON_RUN_AS_NODE electron.exe diag-sidebar.js
  */
 const { app, BrowserWindow } = require('electron');
+const { setupAgent } = require('./agent-core');
+setupAgent(); // 生产外壳加载了智能体面板，诊断脚本需注册同一组 IPC
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
@@ -66,7 +68,8 @@ async function main() {
         const r = document.getElementById('sidebar-drag-shield').getBoundingClientRect();
         return Math.round(r.width) >= innerWidth - 2 && Math.round(r.height) >= innerHeight - 2;
       })(),
-      bodyBlank: document.getElementById('sidebar-body').children.length === 0
+      agentReady: !!document.querySelector('#sidebar-body .ag-root') &&
+        !!document.querySelector('#sidebar-body .ag-composer')
     };
   })()`).then((r) => { out.cases.push(r); return r; });
 
@@ -74,7 +77,7 @@ async function main() {
   const s0 = await snap();
   if (s0.collapsed) out.fails.push('初始不应收起');
   if (s0.sidebarW < 200) out.fails.push('初始侧边栏宽度异常：' + s0.sidebarW);
-  if (!s0.bodyBlank) out.fails.push('侧边栏内容区应为空白');
+  if (!s0.agentReady) out.fails.push('侧边栏应挂载智能体面板');
   if (s0.sidebarTop !== 0) out.fails.push('侧边栏应从窗口最顶端开始：top=' + s0.sidebarTop);
   if (s0.sidebarH < s0.innerH - 2) out.fails.push('侧边栏应占满窗口高度：h=' + s0.sidebarH + ' innerH=' + s0.innerH);
   if (s0.toolbarX < 250) out.fails.push('浏览器主体应在侧边栏右侧：toolbar.x=' + s0.toolbarX);

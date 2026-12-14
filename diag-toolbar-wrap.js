@@ -5,6 +5,8 @@
  * 用法：env -u ELECTRON_RUN_AS_NODE electron.exe diag-toolbar-wrap.js
  */
 const { app, BrowserWindow } = require('electron');
+const { setupAgent } = require('./agent-core');
+setupAgent(); // 生产外壳加载了智能体面板，诊断脚本需注册同一组 IPC
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');

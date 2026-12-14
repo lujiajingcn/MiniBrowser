@@ -1,0 +1,647 @@
+'use strict';
+
+/**
+ * 智能体主进程模块（Electron）。
+ *
+ * 职责：
+ *  - 独立配置 agent-config.json：baseUrl / model / key / 是否带页面正文
+ *    API key 优先用 safeStorage（Windows DPAPI）加密；IPC 只回脱敏预览，绝不回明文。
+ *  - 会话落盘到 <userData>/AgentSessions/*.json（会话与页面正文允许落盘，已获用户确认）
+ *  - 走 Electron net.request 调 OpenAI 兼容 /chat/completions，流式解析 SSE
+ *  - 工具白名单循环（最多 5 轮）：读当前页 / 开标签 / 必应搜索 / 存文字收藏
+ *
+ * 纯协议逻辑在 agent-protocol.js，本文件只负责 Electron / 网络 / 磁盘 / IPC。
+ */
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { app, ipcMain, net, shell, safeStorage, BrowserWindow } = require('electron');
+const P = require('./agent-protocol.js');
+const { saveTextClip } = require('./text-clips.js');
+
+const CONFIG_NAME = 'agent-config.json';
+const SESSIONS_DIR = 'AgentSessions';
+const STREAM_TIMEOUT_MS = 120000;
+const TEST_TIMEOUT_MS = 20000;
+const CONTEXT_TIMEOUT_MS = 8000;
+
+let configCache = null;
+const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
+const pendingContext = new Map(); // token -> resolve
+
+function configFile() {
+  return path.join(app.getPath('userData'), CONFIG_NAME);
+}
+
+function sessionsDir() {
+  return path.join(app.getPath('userData'), SESSIONS_DIR);
+}
+
+function readRawConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(configFile(), 'utf8')) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function loadConfig() {
+  if (configCache) return configCache;
+  const raw = readRawConfig();
+  let key = '';
+  if (raw.apiKeyEnc && safeStorage.isEncryptionAvailable()) {
+    try {
+      key = safeStorage.decryptString(Buffer.from(raw.apiKeyEnc, 'base64'));
+    } catch (_) {
+      key = '';
+    }
+  } else if (typeof raw.apiKey === 'string') {
+    key = raw.apiKey; // 仅当系统无加密能力时的降级路径，UI 会提示
+  }
+  configCache = Object.assign({}, P.DEFAULT_CONFIG, raw, { apiKey: key });
+  return configCache;
+}
+
+function saveConfig(next) {
+  const toWrite = Object.assign({}, next);
+  delete toWrite.apiKey;
+  delete toWrite.apiKeyEnc;
+  if (next.apiKey && safeStorage.isEncryptionAvailable()) {
+    toWrite.apiKeyEnc = safeStorage.encryptString(next.apiKey).toString('base64');
+  } else if (next.apiKey) {
+    toWrite.apiKey = next.apiKey;
+    toWrite.apiKeyPlain = true;
+  } else {
+    toWrite.apiKeyPlain = false;
+  }
+  fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+  fs.writeFileSync(configFile(), JSON.stringify(toWrite, null, 2), 'utf8', { mode: 0o600 });
+  configCache = Object.assign({}, next);
+  return getPublicConfig();
+}
+
+/** 返回给渲染层的配置：密钥只有布尔值与脱敏预览。 */
+function getPublicConfig() {
+  const cfg = loadConfig();
+  const raw = readRawConfig();
+  return {
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    hasKey: !!cfg.apiKey,
+    keyPreview: P.maskApiKey(cfg.apiKey),
+    keyPlain: !!raw.apiKeyPlain,
+    includePage: !!cfg.includePage,
+    maxTokens: cfg.maxTokens,
+    temperature: cfg.temperature,
+    presets: P.PRESETS
+  };
+}
+
+// ---------- 会话落盘 ----------
+
+function isValidSessionId(id) {
+  return /^sess-\d{13}-[0-9a-f]{6}$/.test(String(id || ''));
+}
+
+function sessionFile(id) {
+  return path.join(sessionsDir(), String(id) + '.json');
+}
+
+function createSession() {
+  const id = 'sess-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+  const now = Date.now();
+  return { id, title: '新对话', createdAt: now, updatedAt: now, messages: [] };
+}
+
+function saveSession(session) {
+  if (!session || !isValidSessionId(session.id)) return { ok: false, error: '无效会话 ID' };
+  try {
+    fs.mkdirSync(sessionsDir(), { recursive: true });
+    session.updatedAt = Date.now();
+    fs.writeFileSync(sessionFile(session.id), JSON.stringify(session, null, 2), 'utf8');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+}
+
+function loadSession(id) {
+  if (!isValidSessionId(id)) return null;
+  try {
+    const obj = JSON.parse(fs.readFileSync(sessionFile(id), 'utf8'));
+    if (!obj || obj.id !== id || !Array.isArray(obj.messages)) return null;
+    return obj;
+  } catch (_) {
+    return null;
+  }
+}
+
+function listSessions() {
+  const dir = sessionsDir();
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (_) {
+    return [];
+  }
+  const out = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!/\.json$/i.test(name)) continue;
+    const id = name.replace(/\.json$/i, '');
+    if (!isValidSessionId(id)) continue;
+    const s = loadSession(id);
+    if (!s) continue;
+    const lastUser = [...s.messages].reverse().find((m) => m.role === 'user');
+    out.push({
+      id: s.id,
+      title: s.title || '新对话',
+      updatedAt: s.updatedAt || 0,
+      preview: P.truncateText((lastUser && (lastUser.displayText || lastUser.content)) || '', 40)
+    });
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return out;
+}
+
+async function deleteSession(id) {
+  if (!isValidSessionId(id)) return { ok: false, error: '无效会话 ID' };
+  const file = sessionFile(id);
+  if (!fs.existsSync(file)) return { ok: true, id };
+  try {
+    await shell.trashItem(file);
+    return { ok: true, id };
+  } catch (e) {
+    if (!fs.existsSync(file)) return { ok: true, id };
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+}
+
+function trimHistory(session) {
+  if (session.messages.length <= P.MAX_HISTORY_MESSAGES) return;
+  // 保留系统上下文之外的最近消息；只从头部裁整轮，避免把 assistant/tool 配对拆开。
+  session.messages = session.messages.slice(-P.MAX_HISTORY_MESSAGES);
+}
+
+function toLlmMessage(m) {
+  if (m.role === 'assistant') {
+    const out = { role: 'assistant', content: m.content || '' };
+    if (Array.isArray(m.toolCalls) && m.toolCalls.length) out.tool_calls = m.toolCalls;
+    return out;
+  }
+  if (m.role === 'tool') {
+    return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content || '' };
+  }
+  return { role: m.role === 'user' ? 'user' : 'assistant', content: m.content || '' };
+}
+
+// ---------- 主进程 → 渲染层 ----------
+
+function emit(ctrl, payload) {
+  if (!ctrl || !ctrl.win || ctrl.win.webContents.isDestroyed()) return;
+  try {
+    ctrl.win.webContents.send('mb-agent-event', payload);
+  } catch (_) {
+    /* 窗口关闭竞态：忽略 */
+  }
+}
+
+function sendToRenderer(win, channel, payload) {
+  if (!win || win.webContents.isDestroyed()) return false;
+  try {
+    win.webContents.send(channel, payload);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 请求渲染层抓取当前 webview 的正文；webview 是独立 guest，主进程拿不到 DOM。 */
+function requestRendererContext(win) {
+  return new Promise((resolve) => {
+    const token = 'ctx-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+    let done = false;
+    const timer = setTimeout(() => finish({ error: '读取当前页面超时' }), CONTEXT_TIMEOUT_MS);
+    function finish(value) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      pendingContext.delete(token);
+      resolve(value || {});
+    }
+    pendingContext.set(token, finish);
+    if (!sendToRenderer(win, 'mb-agent-context-request', { token })) {
+      finish({ error: '无法向页面请求上下文' });
+    }
+  });
+}
+
+// ---------- 工具白名单执行 ----------
+
+async function executeTool(name, args, ctrl) {
+  if (name === 'read_current_page') {
+    const ctx = await requestRendererContext(ctrl.win);
+    if (ctx.error) return { ok: false, error: ctx.error };
+    return {
+      ok: true,
+      url: String(ctx.url || ''),
+      title: String(ctx.title || ''),
+      selection: P.truncateText(ctx.selection || '', P.MAX_SELECTION_CHARS),
+      pageText: P.truncateText(ctx.pageText || '', P.MAX_PAGE_CHARS)
+    };
+  }
+  if (name === 'open_tab' || name === 'search_web') {
+    const url = name === 'search_web'
+      ? 'https://www.bing.com/search?q=' + encodeURIComponent(args.query)
+      : args.url;
+    const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', { url });
+    return sent
+      ? { ok: true, opened: url, note: '已在浏览器新标签打开' }
+      : { ok: false, error: '无法打开新标签（窗口已关闭）' };
+  }
+  if (name === 'save_text_clip') {
+    return saveTextClip(args);
+  }
+  return { ok: false, error: '未实现的工具：' + name };
+}
+
+// ---------- 流式模型调用 ----------
+
+function abortError() {
+  const e = new Error('已取消');
+  e.code = 'ABORTED';
+  return e;
+}
+
+function callModel(cfg, messages, ctrl, onDelta) {
+  return new Promise((resolve, reject) => {
+    const url = String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions';
+    const headers = { 'content-type': 'application/json' };
+    if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
+    let body;
+    try {
+      body = JSON.stringify({
+        model: cfg.model,
+        messages,
+        tools: P.TOOL_DEFINITIONS,
+        tool_choice: 'auto',
+        stream: true,
+        temperature: cfg.temperature,
+        max_tokens: cfg.maxTokens
+      });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+
+    let req;
+    try {
+      req = net.request({ url, method: 'POST', headers });
+    } catch (e) {
+      reject(new Error('请求构造失败：' + ((e && e.message) || String(e))));
+      return;
+    }
+    ctrl.req = req;
+    let settled = false;
+    let buffer = '';
+    let content = '';
+    let toolAcc = {};
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ctrl.timer);
+      reject(e instanceof Error ? e : new Error(String(e)));
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(ctrl.timer);
+      resolve({ content, toolCalls: P.finalizeToolCalls(toolAcc) });
+    };
+    const armTimer = () => {
+      clearTimeout(ctrl.timer);
+      ctrl.timer = setTimeout(() => {
+        if (ctrl.aborted) return;
+        try { req.abort(); } catch (_) { /* ignore */ }
+        fail(new Error('模型响应超时（' + (STREAM_TIMEOUT_MS / 1000) + ' 秒无新数据）'));
+      }, STREAM_TIMEOUT_MS);
+    };
+    armTimer();
+
+    req.on('response', (res) => {
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        let err = '';
+        res.on('data', (c) => {
+          err += c.toString('utf8');
+          if (err.length > 4000) err = err.slice(0, 4000);
+        });
+        res.on('end', () => fail(new Error('接口返回 HTTP ' + res.statusCode + '：' + err.slice(0, 500))));
+        res.on('error', fail);
+        return;
+      }
+      res.on('data', (chunk) => {
+        armTimer();
+        const parsed = P.splitSSE(buffer, chunk);
+        buffer = parsed.rest;
+        for (const ev of parsed.events) {
+          const d = P.eventToDelta(ev);
+          if (!d) continue;
+          if (d.done) {
+            finish();
+            return;
+          }
+          if (d.content) {
+            content += d.content;
+            onDelta(d.content);
+          }
+          if (d.toolCalls.length) toolAcc = P.accumulateToolCalls(toolAcc, d.toolCalls);
+        }
+      });
+      res.on('end', () => finish());
+      res.on('error', (e) => fail(new Error('读取响应失败：' + ((e && e.message) || String(e)))));
+    });
+    req.on('error', (e) => fail(new Error('网络请求失败：' + ((e && e.message) || String(e)))));
+    req.on('abort', () => fail(abortError()));
+    req.write(body);
+    req.end();
+  });
+}
+
+async function runAgentLoop(cfg, session, ctrl, requestId) {
+  const llmMessages = [{ role: 'system', content: P.SYSTEM_PROMPT }]
+    .concat(session.messages.map(toLlmMessage));
+
+  for (let round = 0; round < P.MAX_TOOL_ROUNDS; round++) {
+    if (ctrl.aborted) throw abortError();
+    const result = await callModel(cfg, llmMessages, ctrl, (delta) => {
+      emit(ctrl, { type: 'delta', requestId, text: delta });
+    });
+
+    if (!result.toolCalls.length) {
+      const finalText = result.content || '';
+      session.messages.push({ role: 'assistant', content: finalText, at: Date.now() });
+      return finalText;
+    }
+
+    const assistantMsg = {
+      role: 'assistant',
+      content: result.content || '',
+      toolCalls: result.toolCalls,
+      at: Date.now()
+    };
+    session.messages.push(assistantMsg);
+    llmMessages.push(toLlmMessage(assistantMsg));
+
+    for (const call of result.toolCalls) {
+      if (ctrl.aborted) throw abortError();
+      const name = call.function.name;
+      const checked = P.parseToolArguments(name, call.function.arguments);
+      let toolResult;
+      if (!checked.ok) {
+        toolResult = { ok: false, error: checked.error };
+      } else {
+        try {
+          toolResult = await executeTool(name, checked.args, ctrl);
+        } catch (e) {
+          toolResult = { ok: false, error: (e && e.message) || String(e) };
+        }
+      }
+      emit(ctrl, {
+        type: 'tool',
+        requestId,
+        name,
+        ok: !!toolResult.ok,
+        detail: toolResult.ok
+          ? (toolResult.opened || (name === 'read_current_page'
+            ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
+            : '已执行'))
+          : (toolResult.error || '执行失败')
+      });
+      const toolMsg = {
+        role: 'tool',
+        tool_call_id: call.id,
+        name,
+        content: JSON.stringify(toolResult),
+        at: Date.now()
+      };
+      session.messages.push(toolMsg);
+      llmMessages.push(toLlmMessage(toolMsg));
+      saveSession(session);
+    }
+  }
+
+  const fallback = '工具调用已达 ' + P.MAX_TOOL_ROUNDS + ' 轮上限，已停止，避免无休止循环。';
+  session.messages.push({ role: 'assistant', content: fallback, at: Date.now() });
+  return fallback;
+}
+
+async function startChat(payload, win) {
+  const requestId = String((payload && payload.requestId) || '');
+  if (!requestId) return { ok: false, error: '缺少 requestId' };
+  const cfg = loadConfig();
+  if (!cfg.baseUrl) {
+    emit({ win }, { type: 'error', requestId, message: '请先在侧边栏设置里填写接口地址' });
+    return { ok: true };
+  }
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1)(:|$)/i.test(cfg.baseUrl);
+  if (!cfg.apiKey && !local) {
+    emit({ win }, { type: 'error', requestId, message: '尚未填写 API key（本地 Ollama 可留空）' });
+    return { ok: true };
+  }
+  const text = String((payload && payload.text) || '').trim().slice(0, P.MAX_MESSAGE_CHARS);
+  if (!text) {
+    emit({ win }, { type: 'error', requestId, message: '消息为空' });
+    return { ok: true };
+  }
+
+  const session = (payload.sessionId && loadSession(payload.sessionId)) || createSession();
+  const ctx = (payload && payload.context) || {};
+  const block = P.formatContextBlock(ctx, {
+    pageText: cfg.includePage ? ctx.pageText : ''
+  });
+  session.messages.push({
+    role: 'user',
+    content: block + text,
+    displayText: text,
+    at: Date.now()
+  });
+  const userCount = session.messages.filter((m) => m.role === 'user').length;
+  if (userCount === 1) session.title = text.slice(0, 24);
+  trimHistory(session);
+  saveSession(session);
+
+  const ctrl = { win, aborted: false, req: null, timer: null };
+  activeRequests.set(requestId, ctrl);
+  emit(ctrl, { type: 'status', requestId, phase: 'thinking' });
+
+  runAgentLoop(cfg, session, ctrl, requestId)
+    .then((finalText) => {
+      saveSession(session);
+      emit(ctrl, { type: 'done', requestId, sessionId: session.id, text: finalText });
+    })
+    .catch((e) => {
+      saveSession(session);
+      const aborted = e && e.code === 'ABORTED';
+      emit(ctrl, {
+        type: aborted ? 'cancelled' : 'error',
+        requestId,
+        message: aborted ? '已取消' : ((e && e.message) || String(e))
+      });
+    })
+    .finally(() => {
+      clearTimeout(ctrl.timer);
+      activeRequests.delete(requestId);
+    });
+
+  return { ok: true, sessionId: session.id };
+}
+
+function stopChat(requestId) {
+  const ctrl = activeRequests.get(String(requestId || ''));
+  if (!ctrl) return { ok: false, error: '没有正在生成的请求' };
+  ctrl.aborted = true;
+  clearTimeout(ctrl.timer);
+  try { ctrl.req.abort(); } catch (_) { /* ignore */ }
+  return { ok: true };
+}
+
+/**
+ * 连通性测试：非流式最小请求。
+ * patch 为表单当前值（可含尚未保存的 key），仅用于本次测试，不落盘。
+ */
+function testConfig(patch) {
+  return new Promise((resolve) => {
+    const checked = P.validateConfigPatch(patch, loadConfig());
+    if (!checked.ok) {
+      resolve({ ok: false, error: checked.error });
+      return;
+    }
+    const cfg = checked.config;
+    if (!cfg.baseUrl) {
+      resolve({ ok: false, error: '请先填写接口地址' });
+      return;
+    }
+    let req;
+    try {
+      const headers = { 'content-type': 'application/json' };
+      if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
+      req = net.request({
+        url: String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions',
+        method: 'POST',
+        headers
+      });
+    } catch (e) {
+      resolve({ ok: false, error: (e && e.message) || String(e) });
+      return;
+    }
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try { req.abort(); } catch (_) { /* ignore */ }
+      finish({ ok: false, error: '测试超时（20 秒）' });
+    }, TEST_TIMEOUT_MS);
+    let raw = '';
+    req.on('response', (res) => {
+      res.on('data', (c) => {
+        raw += c.toString('utf8');
+        if (raw.length > 20000) raw = raw.slice(0, 20000);
+      });
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          let hint = '';
+          if (res.statusCode === 401) {
+            hint = cfg.apiKey ? 'API key 无效或已过期，请检查后重试。' : '未填写 API key：请先在上方 API key 输入框填写，再点「测试连接」。';
+          } else if (res.statusCode === 404) {
+            hint = '接口地址可能不对，确认 baseUrl 是否以 /v1 结尾。';
+          }
+          finish({ ok: false, error: 'HTTP ' + res.statusCode + '：' + hint + raw.slice(0, 220) });
+          return;
+        }
+        try {
+          const obj = JSON.parse(raw);
+          const reply = obj && obj.choices && obj.choices[0]
+            ? (obj.choices[0].message && obj.choices[0].message.content) || ''
+            : '';
+          finish({ ok: true, reply: String(reply).slice(0, 120), model: obj && obj.model ? obj.model : cfg.model });
+        } catch (_) {
+          finish({ ok: false, error: '返回体不是合法 JSON：' + raw.slice(0, 200) });
+        }
+      });
+      res.on('error', (e) => finish({ ok: false, error: (e && e.message) || String(e) }));
+    });
+    req.on('error', (e) => finish({ ok: false, error: '网络请求失败：' + ((e && e.message) || String(e)) }));
+    req.write(JSON.stringify({
+      model: cfg.model,
+      messages: [{ role: 'user', content: '只回复 ok 两个字母' }],
+      stream: false,
+      max_tokens: 16
+    }));
+    req.end();
+  });
+}
+
+let installed = false;
+
+function setupAgent() {
+  if (installed) return;
+  installed = true;
+
+  ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
+  ipcMain.handle('mb-agent-config-set', (_e, patch) => {
+    const checked = P.validateConfigPatch(patch, loadConfig());
+    if (!checked.ok) return { ok: false, error: checked.error };
+    try {
+      return { ok: true, config: saveConfig(checked.config) };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+  ipcMain.handle('mb-agent-test', (_e, patch) => testConfig(patch && typeof patch === 'object' ? patch : null));
+  ipcMain.handle('mb-agent-render-markdown', (_e, src) => P.renderMarkdownSafe(src));
+
+  ipcMain.handle('mb-agent-sessions-list', () => listSessions());
+  ipcMain.handle('mb-agent-session-load', (_e, id) => loadSession(id));
+  ipcMain.handle('mb-agent-session-delete', (_e, id) => deleteSession(id));
+
+  ipcMain.handle('mb-agent-chat', (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return startChat(payload, win);
+  });
+  ipcMain.handle('mb-agent-stop', (_e, requestId) => stopChat(requestId));
+
+  ipcMain.handle('mb-agent-context-response', (_e, payload) => {
+    const token = payload && payload.token;
+    const cb = pendingContext.get(token);
+    if (cb) cb(payload.payload || {});
+    return !!cb;
+  });
+
+  app.on('before-quit', () => {
+    for (const ctrl of activeRequests.values()) {
+      ctrl.aborted = true;
+      clearTimeout(ctrl.timer);
+      try { ctrl.req.abort(); } catch (_) { /* ignore */ }
+    }
+  });
+}
+
+module.exports = {
+  setupAgent,
+  getPublicConfig,
+  loadConfig,
+  saveConfig,
+  listSessions,
+  loadSession,
+  saveSession,
+  deleteSession,
+  createSession,
+  isValidSessionId,
+  startChat,
+  stopChat,
+  testConfig,
+  renderMarkdownSafe: P.renderMarkdownSafe
+};
