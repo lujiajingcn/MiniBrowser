@@ -8,16 +8,27 @@
  *
  * 设计要点：OPEN_FILTERS 从 TAB_EXTENSIONS 派生，并有开发期自检，
  * 避免两处清单漂移导致「过滤器里能选、实际打不开」或反过来。
+ *
+ * 清单依据 2026-12-14 的批量实测：96 个真实内容样本逐个 file:// 加载，
+ * 以「内联渲染」而非「触发下载」为唯一准入标准。
+ * - aac 已移除：ADTS/MP4 容器两种内容实测都触发下载。
+ * - tsv 已加入：实测为 text/plain 内联；csv 仍下载，留在拒绝清单。
+ * - heic/heif/jxl/tif/tiff 暂不加入：无真实编码器样本，验证未完成。
  */
 
 /** 可内嵌扩展名 —— 唯一事实来源。 */
 const TAB_EXTENSIONS = new Set([
-  // 网页 / 文档文本
+  // 网页 / 文档文本（含 2026-12-14 实测通过的各类源码与配置文本）
   'html', 'htm', 'mhtml', 'txt', 'text', 'md', 'markdown', 'json', 'xml', 'log',
-  // 图片
+  'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties',
+  'sql', 'rst', 'tex', 'jsonl', 'ndjson', 'srt', 'vtt',
+  'css', 'js', 'ts', 'py', 'sh', 'c', 'cpp', 'java', 'go', 'rs', 'kt',
+  'php', 'rb', 'lua', 'tsv',
+  // 图片（apng / jfif / pjpeg / pjp 实测内联；heic/heif/jxl/tif/tiff 待验证）
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif',
-  // 音频（Chromium 媒体播放器）
-  'mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus',
+  'apng', 'jfif', 'pjpeg', 'pjp',
+  // 音频（Chromium 媒体播放器；aac 实测触发下载，已移除）
+  'mp3', 'wav', 'ogg', 'm4a', 'flac', 'opus',
   // 视频（Electron 官方构建带 H.264/AAC，mp4/webm 可播；mkv/avi 容器不支持）
   'mp4', 'webm', 'ogv', 'm4v',
   // PDF（Chromium 内置 viewer）
@@ -29,7 +40,7 @@ const REJECTED_KINDS = {
   office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'],
   ebook: ['epub', 'mobi', 'azw', 'azw3'],
   archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'],
-  data: ['csv', 'tsv']
+  data: ['csv']
 };
 
 const REJECTED_LABELS = {
@@ -48,9 +59,13 @@ for (const [kind, exts] of Object.entries(REJECTED_KINDS)) {
 /** 文件框分组。所有扩展名必须同时存在于 TAB_EXTENSIONS，否则视为配置错误。 */
 const FILTER_GROUPS = [
   { name: 'PDF 文档', extensions: ['pdf'] },
-  { name: '网页与文本', extensions: ['html', 'htm', 'mhtml', 'txt', 'text', 'md', 'markdown', 'json', 'xml', 'log'] },
-  { name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif'] },
-  { name: '音频', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'aac', 'flac', 'opus'] },
+  { name: '网页与文本', extensions: ['html', 'htm', 'mhtml', 'txt', 'text', 'md', 'markdown', 'json', 'xml', 'log',
+    'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties', 'sql', 'rst', 'tex',
+    'jsonl', 'ndjson', 'srt', 'vtt', 'css', 'js', 'ts', 'py', 'sh', 'c', 'cpp', 'java',
+    'go', 'rs', 'kt', 'php', 'rb', 'lua', 'tsv'] },
+  { name: '图片', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico', 'avif',
+    'apng', 'jfif', 'pjpeg', 'pjp'] },
+  { name: '音频', extensions: ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'opus'] },
   { name: '视频', extensions: ['mp4', 'webm', 'ogv', 'm4v'] }
 ];
 
