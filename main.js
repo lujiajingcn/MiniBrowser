@@ -82,11 +82,17 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1') {
 }
 
 // 到这里才安全地 require electron
-const { app, BrowserWindow, webContents, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, webContents, ipcMain, dialog, protocol } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const localFile = require('./local-file');
+const contentConvert = require('./content-convert');
+const contentProtocol = require('./content-protocol');
+
+// mb-view:// 必须在 app ready 之前声明为 standard scheme，
+// 否则 Markdown 里的相对图片 URL 无法正确解析。
+contentProtocol.registerPrivileges(protocol);
 
 /**
  * ---------- 应用身份：任务栏名称 / 图标 ----------
@@ -543,6 +549,8 @@ if (!gotSingleInstanceLock) {
 }
 
 app.whenReady().then(() => {
+  // 内容转换通道：mb-view:// 提供 Markdown 等格式的渲染（相对资源读兄弟文件）。
+  contentProtocol.registerHandler(protocol);
   setupDownloads();
   setupSettingsIpc();
   setupVideoDownloads();
@@ -579,6 +587,15 @@ app.whenReady().then(() => {
     const kind = localFile.classifyFile(filePath);
     if (kind.mode !== 'tab') {
       return { ok: false, error: localFile.rejectionMessage(kind) };
+    }
+    // Markdown 等需要内容转换的格式走 mb-view:// 通道（渲染后的 HTML），
+    // 其余仍直接 file:// 交给 Chromium 原生渲染。
+    if (contentConvert.isConvertible(kind.ext)) {
+      const viewKind = contentConvert.kindOf(kind.ext);
+      return {
+        ok: true, mode: 'tab', converted: true, kind: viewKind, name,
+        url: contentConvert.buildViewUrl(viewKind, filePath)
+      };
     }
     return { ok: true, mode: 'tab', url: pathToFileURL(filePath).href, name, kind: kind.kind };
   }
