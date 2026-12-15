@@ -33,6 +33,7 @@ const TITLE_BACKFILL_BATCH = 12;
 let configCache = null;
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
+const pendingApprovals = new Map(); // token -> { finish }，等待中的工具审批
 const titlingInFlight = new Set(); // 正在生成标题的 session id，避免重复请求模型
 let titleBackfillRunning = false;
 let sourceBackfillRunning = false;
@@ -101,6 +102,7 @@ function getPublicConfig() {
     includePage: !!cfg.includePage,
     maxTokens: cfg.maxTokens,
     temperature: cfg.temperature,
+    autoTitle: cfg.autoTitle !== false,
     presets: P.PRESETS
   };
 }
@@ -357,6 +359,53 @@ function requestRendererContext(win) {
   });
 }
 
+/**
+ * 等待用户对有副作用的工具做确认。
+ * 三条出口：用户回传 / 超时（按拒绝）/ 请求取消或退出（按拒绝，且立即返回）。
+ * 取消路径必须接上，否则用户点「停止」时这里会一直挂到超时。
+ */
+function requestApproval(ctrl, request, requestId) {
+  return new Promise((resolve) => {
+    const token = request.token;
+    let done = false;
+    let timer = null;
+    const onAbort = () => finish({ approved: false, reason: 'cancelled' });
+    function finish(value) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      pendingApprovals.delete(token);
+      if (ctrl) {
+        if (ctrl.approvals) ctrl.approvals.delete(token);
+        if (ctrl.abortHooks) ctrl.abortHooks.delete(onAbort);
+      }
+      resolve(value || { approved: false, reason: 'unknown' });
+    }
+    pendingApprovals.set(token, finish);
+    if (!ctrl) ctrl = {};
+    if (!ctrl.approvals) ctrl.approvals = new Set();
+    ctrl.approvals.add(token);
+    // 取消钩子：stopChat / before-quit 会调用，避免等待期间一直挂到超时。
+    if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
+    ctrl.abortHooks.add(onAbort);
+    timer = setTimeout(() => finish({ approved: false, reason: 'timeout' }), P.TOOL_APPROVAL_TIMEOUT_MS);
+    emit(ctrl, Object.assign({}, request, { requestId }));
+  });
+}
+
+/** stopChat / before-quit 共用：置取消标记并触发所有正在等待的审批/请求立即返回。 */
+function abortController(ctrl) {
+  if (!ctrl || ctrl.aborted) return;
+  ctrl.aborted = true;
+  clearTimeout(ctrl.timer);
+  try { if (ctrl.req) ctrl.req.abort(); } catch (_) { /* ignore */ }
+  if (ctrl.abortHooks) {
+    for (const hook of Array.from(ctrl.abortHooks)) {
+      try { hook(); } catch (_) { /* ignore */ }
+    }
+  }
+}
+
 // ---------- 会话标题自动总结 ----------
 // 新会话在首轮回答后生成标题；旧会话里由提问开头直接截断出来的标题在后台回填。
 // 手动重命名（titleSource=manual）优先级最高，自动总结永不覆盖。
@@ -560,8 +609,11 @@ async function generateSessionTitle(session, cfg, opts) {
     const answer = plainText(answerMsg && answerMsg.content).slice(0, 1000);
     if (!question && !answer) return null;
     let title = '';
-    if (!opts || !opts.localOnly) {
-      const r = await callTitleModel(cfg || loadConfig(), question, answer, fresh);
+    const conf = cfg || loadConfig();
+    // autoTitle=false 时只用本地文本兜底，绝不发起额外的模型调用（用户不想为标题花钱）。
+    const allowModel = conf.autoTitle !== false && (!opts || !opts.localOnly);
+    if (allowModel) {
+      const r = await callTitleModel(conf, question, answer, fresh);
       if (r.ok) title = cleanGeneratedTitle(r.text, '');
     }
     if (!title) title = cleanGeneratedTitle(fallbackTitle(fresh, question, answer), '新对话');
@@ -844,10 +896,27 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
       if (!checked.ok) {
         toolResult = { ok: false, error: checked.error };
       } else {
-        try {
-          toolResult = await executeTool(name, checked.args, ctrl);
-        } catch (e) {
-          toolResult = { ok: false, error: (e && e.message) || String(e) };
+        // 有副作用的工具先等用户确认；拒绝/超时/取消都不执行工具本体。
+        let approval = { approved: true };
+        if (P.toolNeedsApproval(name)) {
+          const request = P.makeApprovalRequest(requestId, call.id || '', name, checked.args);
+          approval = await requestApproval(ctrl, request, requestId);
+          emit(ctrl, {
+            type: 'approval-result', requestId, token: request.token,
+            approved: !!approval.approved, reason: approval.reason || ''
+          });
+          if (ctrl.aborted) throw abortError();
+        }
+        if (!approval.approved) {
+          const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
+            : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
+          toolResult = { ok: false, error: why };
+        } else {
+          try {
+            toolResult = await executeTool(name, checked.args, ctrl);
+          } catch (e) {
+            toolResult = { ok: false, error: (e && e.message) || String(e) };
+          }
         }
       }
       emit(ctrl, {
@@ -973,9 +1042,7 @@ async function startChat(payload, win) {
 function stopChat(requestId) {
   const ctrl = activeRequests.get(String(requestId || ''));
   if (!ctrl) return { ok: false, error: '没有正在生成的请求' };
-  ctrl.aborted = true;
-  clearTimeout(ctrl.timer);
-  try { ctrl.req.abort(); } catch (_) { /* ignore */ }
+  abortController(ctrl);
   return { ok: true };
 }
 
@@ -1104,12 +1171,18 @@ function setupAgent() {
     if (cb) cb(payload.payload || {});
   });
 
+  // 工具审批回传同样是 send（fire-and-forget），用 ipcMain.on 接收。
+  ipcMain.on('mb-agent-approval-response', (_e, payload) => {
+    const token = payload && payload.token;
+    const finish = pendingApprovals.get(token);
+    if (!finish) return; // 已超时/已取消/重复回传：忽略
+    const checked = P.validateApprovalResponse(payload, token);
+    if (!checked.ok) return;
+    finish({ approved: checked.approved });
+  });
+
   app.on('before-quit', () => {
-    for (const ctrl of activeRequests.values()) {
-      ctrl.aborted = true;
-      clearTimeout(ctrl.timer);
-      try { ctrl.req.abort(); } catch (_) { /* ignore */ }
-    }
+    for (const ctrl of activeRequests.values()) abortController(ctrl);
   });
 }
 
@@ -1141,5 +1214,7 @@ module.exports = {
   startChat,
   stopChat,
   testConfig,
+  requestApproval,
+  abortController,
   renderMarkdownSafe: P.renderMarkdownSafe
 };

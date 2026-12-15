@@ -118,9 +118,18 @@ async function main() {
   })()`);
 
   let events = [];
+  const approved = new Set();
   for (let i = 0; i < 120; i++) {
     await wait(200);
     events = await js('window.__agentEvents.slice()');
+    // open_tab 现在需要用户确认；诊断里自动点「允许」，search_web 是只读工具无需确认。
+    for (const e of events) {
+      if (e.type === 'approval' && !approved.has(e.token)) {
+        approved.add(e.token);
+        await js("window.electronAPI.agentApprovalResponse(" +
+          JSON.stringify(e.token) + ", true)");
+      }
+    }
     if (events.some((e) => e.type === 'done' || e.type === 'error')) break;
   }
   await wait(1200); // 等面板收掉工作标签页

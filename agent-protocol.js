@@ -20,7 +20,9 @@ const DEFAULT_CONFIG = {
   apiKey: '',
   includePage: false,
   maxTokens: 2048,
-  temperature: 0.3
+  temperature: 0.3,
+  // 标题自动总结会额外调用一次模型；关掉后只用本地文本兜底，不产生 API 花费。
+  autoTitle: true
 };
 
 // 预设只负责填 baseUrl / model；密钥始终由用户自己填，不内置任何值。
@@ -36,6 +38,7 @@ const MAX_PAGE_CHARS = 12000;
 const MAX_MESSAGE_CHARS = 60000;
 const MAX_HISTORY_MESSAGES = 40;
 const MAX_TOOL_ROUNDS = 5;
+const TOOL_APPROVAL_TIMEOUT_MS = 60000; // 等待用户确认的上限；超时按拒绝处理，不让请求无限挂着
 
 const SYSTEM_PROMPT = [
   '你是 MiniBrowser 浏览器侧边栏里的网页助手，使用简体中文回答，力求简洁、准确、结构化。',
@@ -49,8 +52,18 @@ const SYSTEM_PROMPT = [
   '不要据此回答内容，也不要改用自己的知识冒充书中原文。',
   '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
   '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
-  '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。'
+  '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。',
+  '打开外部网址与保存文字收藏属于有副作用的工具，需用户确认后才会执行；',
+  '若返回「用户已拒绝」，请如实说明该操作未执行，不要重试或改换别的工具绕过确认。'
 ].join('');
+
+// 工具风险分级：只读工具自动执行；有副作用（改变浏览状态或落盘）的工具需用户确认。
+const TOOL_RISK = {
+  read_current_page: 'safe',
+  search_web: 'safe',
+  open_tab: 'confirm',
+  save_text_clip: 'confirm'
+};
 
 const TOOL_DEFINITIONS = [
   {
@@ -116,6 +129,52 @@ const TOOL_DEFINITIONS = [
 ];
 
 const ALLOWED_TOOLS = new Set(TOOL_DEFINITIONS.map((t) => t.function.name));
+
+/**
+ * 工具是否需要用户确认。未知工具按「需确认」处理（fail-closed），
+ * 虽然 parseToolArguments 会先拦掉未知工具，这里仍兜底避免绕过。
+ */
+function toolNeedsApproval(name) {
+  return TOOL_RISK[String(name || '')] !== 'safe';
+}
+
+/** 审批摘要：给确认卡片显示「要做什么」，内容是纯展示，不做 HTML 拼接。 */
+function describeToolAction(name, args) {
+  const a = args && typeof args === 'object' ? args : {};
+  if (name === 'open_tab') return { title: '打开外部网址', detail: safeHttpUrl(a.url) || String(a.url || '') };
+  if (name === 'save_text_clip') {
+    const text = String(a.text || '');
+    return {
+      title: '保存到文字收藏',
+      detail: (a.title ? String(a.title).slice(0, 60) + ' · ' : '') +
+        text.length + ' 字' + (a.url ? ' · ' + safeHttpUrl(a.url) : '')
+    };
+  }
+  return { title: '执行工具：' + String(name || ''), detail: '' };
+}
+
+/** 构造审批请求事件（主进程 → 渲染层）。token 用于回传时精确匹配，避免并发串台。 */
+function makeApprovalRequest(requestId, callId, name, args) {
+  const desc = describeToolAction(name, args);
+  return {
+    type: 'approval',
+    requestId: String(requestId || ''),
+    callId: String(callId || ''),
+    token: 'appr-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+    name: String(name || ''),
+    title: desc.title,
+    detail: desc.detail,
+    timeoutMs: TOOL_APPROVAL_TIMEOUT_MS
+  };
+}
+
+/** 校验渲染层回传的审批结果；只接受已知 token 与布尔 approved。 */
+function validateApprovalResponse(payload, expectedToken) {
+  if (!payload || typeof payload !== 'object') return { ok: false, error: '审批回传格式错误' };
+  if (!expectedToken || payload.token !== expectedToken) return { ok: false, error: '审批令牌不匹配' };
+  if (typeof payload.approved !== 'boolean') return { ok: false, error: '审批结果必须是布尔值' };
+  return { ok: true, approved: payload.approved };
+}
 
 /** 只放行 http(s)，避免模型参数把 open_tab 变成任意协议入口。 */
 function safeHttpUrl(raw) {
@@ -307,6 +366,7 @@ function validateConfigPatch(patch, current) {
     next.apiKey = String(patch.apiKey).trim();
   }
   if ('includePage' in patch) next.includePage = !!patch.includePage;
+  if ('autoTitle' in patch) next.autoTitle = !!patch.autoTitle;
   if ('maxTokens' in patch) {
     const n = parseInt(patch.maxTokens, 10);
     if (!Number.isFinite(n) || n < 256 || n > 32000) {
@@ -397,6 +457,12 @@ module.exports = {
   SYSTEM_PROMPT,
   TOOL_DEFINITIONS,
   ALLOWED_TOOLS,
+  TOOL_RISK,
+  TOOL_APPROVAL_TIMEOUT_MS,
+  toolNeedsApproval,
+  describeToolAction,
+  makeApprovalRequest,
+  validateApprovalResponse,
   MAX_SELECTION_CHARS,
   MAX_PAGE_CHARS,
   MAX_MESSAGE_CHARS,

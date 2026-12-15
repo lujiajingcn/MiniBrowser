@@ -928,6 +928,41 @@ body.sidebar-resizing .sidebar-resizer-grip {
   border-bottom: 1px solid var(--surface-head-border);
 }
 .ag-history-count { opacity: 0.75; }
+/* 标题栏右侧：数量 + 收起/展开按钮 */
+.ag-history-head-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+.ag-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-history-toggle:hover { background: var(--btn-ghost-hover-bg); color: var(--fg-app); }
+.ag-history-toggle .icon {
+  width: 14px;
+  height: 14px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+/* 收起后列表不占位，标题栏下边框跟着收，避免留一条多余的分隔线 */
+.ag-history.collapsed .ag-history-head { border-bottom-color: transparent; }
 .ag-history-list {
   max-height: 150px;
   overflow-y: auto;
@@ -1166,6 +1201,28 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-note { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); }
 .ag-note.error { color: var(--danger); }
 .ag-note.muted { opacity: 0.8; }
+
+/* 危险工具确认卡片：需要用户点允许/拒绝才继续执行 */
+.ag-approval {
+  flex: 0 0 auto;
+  margin: 4px 0;
+  padding: 7px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--surface-bg);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.ag-approval-title { color: var(--fg-app); font-weight: 500; }
+.ag-approval-detail {
+  margin: 3px 0 6px;
+  color: var(--fg-secondary);
+  word-break: break-all;
+  max-height: 54px;
+  overflow: auto;
+}
+.ag-approval-actions { display: flex; justify-content: flex-end; gap: 6px; font-size: 11px; color: var(--fg-secondary); }
+.ag-approval-actions .ag-btn { padding: 3px 10px; font-size: 11px; }
 
 .ag-composer {
   flex: 0 0 auto;

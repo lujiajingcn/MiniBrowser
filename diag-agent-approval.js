@@ -1,0 +1,230 @@
+'use strict';
+
+/**
+ * 端到端回归：危险工具的「用户确认」流程。
+ *
+ * 覆盖三条路径：
+ *   A. 允许 open_tab → 工具执行，收到 ok=true 的 tool 事件
+ *   B. 拒绝 save_text_clip → 工具不执行，模型收到「用户已拒绝」
+ *   C. 等待确认期间点停止 → 审批立即取消，收到 cancelled 且无 tool 事件
+ *
+ * 用法：env -u ELECTRON_RUN_AS_NODE electron diag-agent-approval.js
+ * 结果写到 %TEMP%/mb-agent-approval-<pid>/result.json
+ */
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { app, BrowserWindow } = require('electron');
+const { setupAgent } = require('./agent-core');
+
+const UD = path.join(os.tmpdir(), 'mb-agent-approval-' + process.pid);
+const OUT = path.join(UD, 'result.json');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function finish(o) {
+  try { fs.mkdirSync(UD, { recursive: true }); fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) { /* ignore */ }
+  setTimeout(() => app.exit(0), 300);
+}
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 90000);
+
+let port = 0;
+let shotPath = '';
+const seenTexts = [];
+const sentStates = [];
+const server = http.createServer((req, res) => {
+  let raw = '';
+  req.on('data', (c) => { raw += c.toString('utf8'); });
+  req.on('end', () => {
+    let body = {};
+    try { body = JSON.parse(raw || '{}'); } catch (_) { /* ignore */ }
+    if (body.stream === false) {
+      // 标题总结等非流式请求：直接返回，避免干扰审批流程。
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ model: body.model, choices: [{ message: { content: 'ok' } }] }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    const write = (obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
+    const msgs = body.messages || [];
+    let lastUserIdx = -1;
+    msgs.forEach((m, i) => { if (m.role === 'user') lastUserIdx = i; });
+    // 只看本轮最后一条 user 之后的 tool 结果：多轮会话里历史 tool 消息不应干扰。
+    const hasToolResult = msgs.some((m, i) => m.role === 'tool' && i > lastUserIdx);
+    const lastUser = lastUserIdx >= 0 ? msgs[lastUserIdx] : null;
+    const text = String((lastUser && lastUser.content) || '');
+    if (!hasToolResult) seenTexts.push(text.slice(0, 120));
+    if (!hasToolResult) {
+      let tool;
+      if (text.includes('OPENCASE')) {
+        tool = { name: 'open_tab', arguments: '{"url":"https://example.com/"}' };
+      } else if (text.includes('SAVECASE')) {
+        tool = { name: 'save_text_clip', arguments: '{"text":"诊断文字","title":"审批测试"}' };
+      } else if (text.includes('CANCELCASE')) {
+        tool = { name: 'open_tab', arguments: '{"url":"https://example.org/"}' };
+      } else {
+        tool = { name: 'read_current_page', arguments: '{}' };
+      }
+      write({ choices: [{ delta: { tool_calls: [{
+        index: 0, id: 'call_approval_1', type: 'function',
+        function: { name: tool.name, arguments: '' }
+      }] } }] });
+      write({ choices: [{ delta: { tool_calls: [{
+        index: 0, function: { arguments: tool.arguments }
+      }] } }] });
+      write({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    } else {
+      const toolMsg = msgs.find((m, i) => m.role === 'tool' && i > lastUserIdx);
+      let content;
+      try {
+        const r = JSON.parse(String((toolMsg && toolMsg.content) || '{}'));
+        content = r.error ? ('未执行：' + r.error) : '已执行工具';
+      } catch (_) { content = '已完成'; }
+      write({ choices: [{ delta: { content } }] });
+      write({ choices: [{ delta: {}, finish_reason: 'stop' }] });
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+});
+
+async function main() {
+  fs.mkdirSync(UD, { recursive: true });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  app.setPath('userData', UD);
+  setupAgent();
+  await app.whenReady();
+
+  const win = new BrowserWindow({
+    width: 900, height: 650, show: false,
+    webPreferences: {
+      webviewTag: true,
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      offscreen: true
+    }
+  });
+  await win.webContents.loadFile(path.join(__dirname, 'index.html'));
+  await wait(800);
+
+  const fails = [];
+  const js = (code) => win.webContents.executeJavaScript(code);
+  const base = 'http://127.0.0.1:' + port + '/v1';
+
+  await js("createTab('https://example.com'); true");
+  await wait(600);
+
+  const saved = await js("window.electronAPI.agentConfigSet(" + JSON.stringify({
+    baseUrl: base, model: 'mock-model', apiKey: 'sk-approval-diag', includePage: false, autoTitle: false
+  }) + ")");
+  if (!saved || !saved.ok) fails.push('配置写入失败：' + JSON.stringify(saved));
+
+  await js("window.__apprEvents=[]; window.electronAPI.onAgentEvent(e=>window.__apprEvents.push(e)); true");
+
+  async function ask(text, decision) {
+    // 等上一轮的 sendBtn 恢复可见（finishStream 已执行），否则 send() 会因 streamingId 残留直接返回。
+    for (let i = 0; i < 60; i++) {
+      const idle = await js("(() => { const b = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button')).find(x => x.textContent.trim() === '发送'); return !!b && !b.classList.contains('hidden'); })()");
+      if (idle) break;
+      await wait(100);
+    }
+    await js("window.__apprEvents=[]; true");
+    // 走面板的发送按钮（和真实用户一致），这样面板才会画出确认卡片。
+    const sentViaUi = await js(`(() => {
+      const ta = document.querySelector('#sidebar-body .ag-composer textarea');
+      if (!ta) return false;
+      ta.value = ${JSON.stringify(text)};
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      const btn = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
+        .find((b) => b.textContent.trim() === '发送');
+      if (!btn) return false;
+      btn.click();
+      return true;
+    })()`);
+    if (!sentViaUi) { fails.push('找不到发送按钮：' + text); return { id: '', events: [] }; }
+    const uiState = await js(`(() => {
+      const ta = document.querySelector('#sidebar-body .ag-composer textarea');
+      const btns = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
+        .map(b => b.textContent.trim() + (b.classList.contains('hidden') ? '(hidden)' : ''));
+      return { value: ta && ta.value, disabled: ta && ta.disabled, btns };
+    })()`);
+    sentStates.push({ text, uiState });
+    let id = '';
+    let approval = null;
+    for (let i = 0; i < 120; i++) {
+      await wait(100);
+      const events = await js('window.__apprEvents.slice()');
+      approval = events.find((e) => e.type === 'approval');
+      if (approval) break;
+      if (events.some((e) => e.type === 'done' || e.type === 'error' || e.type === 'cancelled')) break;
+    }
+    if (!approval) { fails.push('未收到审批事件：' + text); return { id: '', events: await js('window.__apprEvents.slice()') }; }
+    id = approval.requestId; // 走 UI 发送时 requestId 由面板生成，从审批事件取。
+    if (decision === 'allow' && !shotPath) {
+      try {
+        shotPath = path.join(UD, 'approval-card.png');
+        const png = await win.webContents.capturePage();
+        fs.writeFileSync(shotPath, png.toPNG());
+      } catch (_) { shotPath = ''; }
+    }
+    if (decision === 'stop') {
+      await js("window.electronAPI.agentStop(" + JSON.stringify(id) + ")");
+    } else {
+      await js("window.electronAPI.agentApprovalResponse(" +
+        JSON.stringify(approval.token) + ", " + (decision === 'allow' ? 'true' : 'false') + ")");
+    }
+    let events = [];
+    for (let i = 0; i < 120; i++) {
+      await wait(100);
+      events = await js('window.__apprEvents.slice()');
+      if (events.some((e) => e.type === 'done' || e.type === 'error' || e.type === 'cancelled')) break;
+    }
+    return { id, approval, events };
+  }
+
+  // A. 允许：工具应执行
+  const a = await ask('OPENCASE 打开示例网址', 'allow');
+  const aTypes = a.events.map((e) => e.type);
+  const aTool = a.events.find((e) => e.type === 'tool');
+  const aResult = a.events.find((e) => e.type === 'approval-result');
+  if (!aResult || !aResult.approved) fails.push('允许路径：未收到批准回执');
+  if (!aTool || !aTool.ok) fails.push('允许路径：工具应执行成功 → ' + aTypes.join(','));
+  if (!aTypes.includes('done')) fails.push('允许路径：未收到 done');
+
+  // B. 拒绝：工具不应执行，且模型收到拒绝说明
+  const b = await ask('SAVECASE 保存这段文字', 'deny');
+  const bTypes = b.events.map((e) => e.type);
+  const bTool = b.events.find((e) => e.type === 'tool');
+  const bResult = b.events.find((e) => e.type === 'approval-result');
+  if (bResult && bResult.approved) fails.push('拒绝路径：回执不应为批准');
+  if (!bTool || bTool.ok) fails.push('拒绝路径：工具不应执行 → ' + bTypes.join(','));
+  if (bTool && !String(bTool.detail).includes('拒绝')) fails.push('拒绝路径：detail 应说明已拒绝 → ' + bTool.detail);
+  if (!bTypes.includes('done')) fails.push('拒绝路径：未收到 done');
+
+  // C. 停止：审批应立即取消，不执行工具
+  const c = await ask('CANCELCASE 打开另一个网址', 'stop');
+  const cTypes = c.events.map((e) => e.type);
+  const cTool = c.events.find((e) => e.type === 'tool');
+  const cResult = c.events.find((e) => e.type === 'approval-result');
+  if (cResult && cResult.approved) fails.push('取消路径：回执不应为批准');
+  if (cTool) fails.push('取消路径：不应执行工具 → ' + cTypes.join(','));
+  if (!cTypes.includes('cancelled')) fails.push('取消路径：未收到 cancelled → ' + cTypes.join(','));
+
+  finish({
+    pass: fails.length === 0,
+    fails,
+    allowTypes: aTypes,
+    denyTypes: bTypes,
+    cancelTypes: cTypes,
+    denyDetail: bTool && bTool.detail,
+    seenTexts,
+    sentStates,
+    shot: shotPath || undefined
+  });
+}
+
+main().catch((e) => finish({ pass: false, fails: [(e && e.stack) || String(e)] }));

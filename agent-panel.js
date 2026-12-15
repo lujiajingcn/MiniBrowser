@@ -21,12 +21,17 @@
   let pendingSelection = '';
   let preparing = false; // 正在预读选中链接正文，尚未发出 agentChat 请求
   let answerEl = null;
+  const pendingApprovalCards = new Map(); // token -> 卡片状态，用于主进程回传/取消时同步 UI
 
   // 历史对话交互状态：多选模式、选中集合、重命名中的项、弹出的操作菜单
   let multiSelect = false;
   const selectedIds = new Set();
   let renamingId = '';
   let openMenu = null;
+
+  // 历史对话列表的收起/展开状态：记住在 localStorage，下次启动保持上次的形态。
+  const HISTORY_COLLAPSE_KEY = 'mb_agent_history_collapsed';
+  let historyCollapsed = false;
 
   // 输入框上方的快捷提问下拉项；选择后把文案写入输入框，由用户确认后再发送。
   const QUICK_PROMPTS = [
@@ -62,7 +67,13 @@
     const history = h('div', 'ag-history');
     const historyHead = h('div', 'ag-history-head');
     const historyCount = h('span', 'ag-history-count', '');
-    historyHead.append(h('span', '', '历史对话'), historyCount);
+    // 右上角「收起/展开」按钮：只收起列表本身，标题栏始终留在原地。
+    const historyToggle = h('button', 'ag-history-toggle');
+    historyToggle.type = 'button';
+    historyToggle.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-up"></use></svg>';
+    const historyHeadRight = h('span', 'ag-history-head-right');
+    historyHeadRight.append(historyCount, historyToggle);
+    historyHead.append(h('span', '', '历史对话'), historyHeadRight);
     const historyList = h('div', 'ag-history-list');
     history.append(historyHead, historyList);
     root.appendChild(history);
@@ -110,12 +121,16 @@
     const pageChk = h('input');
     pageChk.type = 'checkbox';
     pageRow.append(pageChk, h('span', '', '允许附带当前页正文（内容会发给模型）'));
+    const titleRow = h('label', 'ag-check');
+    const titleChk = h('input');
+    titleChk.type = 'checkbox';
+    titleRow.append(titleChk, h('span', '', '自动生成会话标题（会额外调用一次模型）'));
     const status = h('div', 'ag-config-status', '');
     const actions = h('div', 'ag-config-actions');
     const saveBtn = h('button', 'ag-btn primary', '保存');
     const testBtn = h('button', 'ag-btn', '测试连接');
     actions.append(saveBtn, testBtn);
-    config.append(presetRow, baseRow, modelRow, keyRow, pageRow, status, actions);
+    config.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions);
     root.appendChild(config);
 
     const context = h('div', 'ag-context hidden');
@@ -153,7 +168,8 @@
 
     Object.assign(el, {
       toolbar, newBtn, delBtn, setBtn, history, historyCount, historyList,
-      config, presetSel, baseInput, modelInput, keyInput, pageChk, status, saveBtn, testBtn,
+      historyToggle, historyHeadRight,
+      config, presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
       context, contextText, contextClear,
       messages, promptSelect, input, sendBtn, stopBtn
     });
@@ -164,6 +180,43 @@
     el.messages.appendChild(n);
     el.messages.scrollTop = el.messages.scrollHeight;
     return n;
+  }
+
+  /** 危险工具确认卡片：显示要执行的动作，提供允许/拒绝两个按钮。 */
+  function approvalCard(ev) {
+    const wrap = h('div', 'ag-approval');
+    const title = h('div', 'ag-approval-title', '需要确认：' + (ev.title || ev.name || '工具调用'));
+    const detail = h('div', 'ag-approval-detail', String(ev.detail || ev.name || ''));
+    const actions = h('div', 'ag-approval-actions');
+    const allowBtn = h('button', 'ag-btn primary', '允许');
+    const denyBtn = h('button', 'ag-btn', '拒绝');
+    allowBtn.type = 'button';
+    denyBtn.type = 'button';
+    actions.append(allowBtn, denyBtn);
+    wrap.append(title, detail, actions);
+    el.messages.appendChild(wrap);
+    el.messages.scrollTop = el.messages.scrollHeight;
+
+    let settled = false;
+    const answer = (approved, label) => {
+      if (settled) return;
+      settled = true;
+      allowBtn.disabled = true;
+      denyBtn.disabled = true;
+      actions.textContent = label;
+      if (api.agentApprovalResponse) api.agentApprovalResponse(ev.token, approved);
+    };
+    allowBtn.addEventListener('click', () => answer(true, '已允许，正在执行…'));
+    denyBtn.addEventListener('click', () => answer(false, '已拒绝'));
+    // 主进程回传结果（含超时/取消）时同步按钮态，避免界面停在可点击状态。
+    pendingApprovalCards.set(ev.token, { allowBtn, denyBtn, actions, settle: (label) => {
+      if (settled) return;
+      settled = true;
+      allowBtn.disabled = true;
+      denyBtn.disabled = true;
+      actions.textContent = label;
+    } });
+    return wrap;
   }
 
   function renderWelcome() {
@@ -189,6 +242,34 @@
     openMenu = null;
   }
 
+  /**
+   * 同步历史列表的界面状态：列表显隐、批量操作条、收起/展开按钮的图标与提示。
+   * 列表收起时批量操作条也一并隐藏——它操作的是列表里的条目，列表不在时留着没有意义。
+   */
+  function syncHistoryUi() {
+    if (!el.historyList || !el.historyToggle) return;
+    el.historyList.classList.toggle('hidden', historyCollapsed);
+    el.batchBar.classList.toggle('hidden', historyCollapsed || !multiSelect);
+    el.history.classList.toggle('collapsed', historyCollapsed);
+    const use = el.historyToggle.querySelector('use');
+    if (use) use.setAttribute('href', historyCollapsed ? '#i-chevron-down' : '#i-chevron-up');
+    const label = historyCollapsed ? '展开历史对话' : '收起历史对话';
+    el.historyToggle.title = label;
+    el.historyToggle.setAttribute('aria-label', label);
+    el.historyToggle.setAttribute('aria-expanded', historyCollapsed ? 'false' : 'true');
+  }
+
+  /** 切换历史列表的收起/展开，并记住状态（下次启动保持上次的形态）。 */
+  function setHistoryCollapsed(on) {
+    historyCollapsed = !!on;
+    try {
+      localStorage.setItem(HISTORY_COLLAPSE_KEY, historyCollapsed ? '1' : '0');
+    } catch (_) {
+      /* 隐私模式下 localStorage 可能不可用，忽略即可 */
+    }
+    syncHistoryUi();
+  }
+
   function renderSessions() {
     closeSessionMenu();
     el.historyList.innerHTML = '';
@@ -199,7 +280,7 @@
       multiSelect = false;
       selectedIds.clear();
     }
-    el.batchBar.classList.toggle('hidden', !multiSelect);
+    syncHistoryUi();
     if (!sessions.length) {
       el.historyList.appendChild(h('div', 'ag-history-empty', '暂无历史对话'));
       return;
@@ -421,6 +502,9 @@
   function finishStream() {
     streamingId = '';
     answerEl = null;
+    // 一轮结束：未回传的确认卡片统一置灰，避免按钮留在可点击状态误导用户。
+    for (const card of pendingApprovalCards.values()) card.settle('本轮已结束，未执行');
+    pendingApprovalCards.clear();
     el.sendBtn.classList.remove('hidden');
     el.stopBtn.classList.add('hidden');
     el.input.disabled = false;
@@ -583,6 +667,16 @@
         target.textContent += ev.text || '';
       }
       el.messages.scrollTop = el.messages.scrollHeight;
+    } else if (ev.type === 'approval') {
+      approvalCard(ev);
+    } else if (ev.type === 'approval-result') {
+      const card = pendingApprovalCards.get(ev.token);
+      if (card) {
+        card.settle(ev.approved ? '已允许' :
+          ev.reason === 'timeout' ? '等待超时，已取消' :
+          ev.reason === 'cancelled' ? '已取消' : '已拒绝');
+        pendingApprovalCards.delete(ev.token);
+      }
     } else if (ev.type === 'tool') {
       note((ev.ok ? '工具 ' : '工具失败 ') + (ev.name || '') + '：' +
         String(ev.detail || '').replace(/\s+/g, ' ').slice(0, 80), 'muted');
@@ -614,6 +708,7 @@
     el.keyInput.value = '';
     el.keyInput.placeholder = c.hasKey ? ('已保存：' + (c.keyPreview || '****') + '，留空不修改') : '留空表示不修改';
     el.pageChk.checked = !!c.includePage;
+    el.titleChk.checked = c.autoTitle !== false;
     el.presetSel.innerHTML = '';
     el.presetSel.appendChild(new Option('自定义…', ''));
     for (const p of c.presets || []) el.presetSel.appendChild(new Option(p.label, p.id));
@@ -634,6 +729,11 @@
     });
     el.delBtn.addEventListener('click', () => {
       if (currentId) doDeleteOne(currentId);
+    });
+    // 右上角「收起/展开」按钮：只切换列表显隐，不影响当前会话与消息。
+    el.historyToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setHistoryCollapsed(!historyCollapsed);
     });
     el.historyList.addEventListener('click', (e) => {
       // 多选勾选框：不触发打开会话
@@ -754,7 +854,8 @@
       const patch = {
         baseUrl: el.baseInput.value,
         model: el.modelInput.value,
-        includePage: el.pageChk.checked
+        includePage: el.pageChk.checked,
+        autoTitle: el.titleChk.checked
       };
       if (el.keyInput.value) patch.apiKey = el.keyInput.value;
       const r = await api.agentConfigSet(patch);
@@ -773,7 +874,8 @@
       const patch = {
         baseUrl: el.baseInput.value,
         model: el.modelInput.value,
-        includePage: el.pageChk.checked
+        includePage: el.pageChk.checked,
+        autoTitle: el.titleChk.checked
       };
       if (el.keyInput.value) patch.apiKey = el.keyInput.value;
       el.status.textContent = '正在连接…';
@@ -848,6 +950,13 @@
 
   buildDom();
   wire();
+  // 恢复上次的历史列表收起状态（默认展开）。
+  try {
+    historyCollapsed = localStorage.getItem(HISTORY_COLLAPSE_KEY) === '1';
+  } catch (_) {
+    historyCollapsed = false;
+  }
+  syncHistoryUi();
   renderWelcome();
   if (api.agentConfigGet) {
     api.agentConfigGet().then(fillConfig).catch(() => {});

@@ -77,6 +77,46 @@ test('parseToolArguments：search_web 关键词校验', () => {
   assert.equal(P.parseToolArguments('search_web', '{"query":""}').ok, false);
 });
 
+test('工具风险分级：只读工具免确认，副作用工具需确认', () => {
+  assert.equal(P.toolNeedsApproval('read_current_page'), false);
+  assert.equal(P.toolNeedsApproval('search_web'), false);
+  assert.equal(P.toolNeedsApproval('open_tab'), true);
+  assert.equal(P.toolNeedsApproval('save_text_clip'), true);
+  // 未知工具必须 fail-closed
+  assert.equal(P.toolNeedsApproval('delete_file'), true);
+});
+
+test('审批请求构造与回传校验：token 匹配、布尔值、展示摘要', () => {
+  const req = P.makeApprovalRequest('req-1', 'call-1', 'open_tab', { url: 'https://example.com/a' });
+  assert.equal(req.type, 'approval');
+  assert.equal(req.requestId, 'req-1');
+  assert.equal(req.callId, 'call-1');
+  assert.ok(/^appr-\d+-\w+$/.test(req.token));
+  assert.equal(req.detail, 'https://example.com/a');
+  assert.equal(req.timeoutMs, P.TOOL_APPROVAL_TIMEOUT_MS);
+
+  assert.deepEqual(P.validateApprovalResponse({ token: req.token, approved: true }, req.token),
+    { ok: true, approved: true });
+  assert.equal(P.validateApprovalResponse({ token: 'other', approved: true }, req.token).ok, false);
+  assert.equal(P.validateApprovalResponse({ token: req.token, approved: 'yes' }, req.token).ok, false);
+  assert.equal(P.validateApprovalResponse(null, req.token).ok, false);
+
+  const clip = P.makeApprovalRequest('r', 'c', 'save_text_clip', { title: '笔记', text: '一二三', url: 'javascript:x' });
+  assert.ok(clip.detail.includes('3 字'));
+  assert.ok(clip.detail.includes('笔记'));
+});
+
+test('validateConfigPatch：autoTitle 开关与默认配置', () => {
+  assert.equal(P.DEFAULT_CONFIG.autoTitle, true);
+  const off = P.validateConfigPatch({ autoTitle: false }, P.DEFAULT_CONFIG);
+  assert.equal(off.config.autoTitle, false);
+  const on = P.validateConfigPatch({ autoTitle: true }, { autoTitle: false });
+  assert.equal(on.config.autoTitle, true);
+  // 未携带该字段时保留原值
+  const keep = P.validateConfigPatch({ model: 'x' }, { autoTitle: false });
+  assert.equal(keep.config.autoTitle, false);
+});
+
 test('validateConfigPatch：baseUrl、模型、密钥哨兵', () => {
   const bad = P.validateConfigPatch({ baseUrl: 'file:///C:/x' }, P.DEFAULT_CONFIG);
   assert.equal(bad.ok, false);

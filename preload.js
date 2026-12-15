@@ -150,6 +150,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   agentContextResponse: (token, payload) =>
     ipcRenderer.send('mb-agent-context-response', { token, payload }),
+  // 工具审批回传（fire-and-forget），token 与主进程发出的审批请求一一对应。
+  agentApprovalResponse: (token, approved) =>
+    ipcRenderer.send('mb-agent-approval-response', { token, approved: !!approved }),
   onAgentEvent: (cb) => {
     const listener = (_e, payload) => cb(payload);
     ipcRenderer.on('mb-agent-event', listener);
