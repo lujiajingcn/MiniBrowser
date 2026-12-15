@@ -235,7 +235,7 @@ async function main() {
   }
 
   // 附加验证：把 window.viewer.pageNo_ 伪造成读不到（返回 0），
-  // 这时应退回「工具栏页码框的无障碍值」这条路径。
+  // 这时应改用「工具栏页码框」这条路径（用户眼睛看到的那个数字）。
   let axFallback = null;
   if (frame) {
     try {
@@ -250,10 +250,29 @@ async function main() {
     }
   }
 
+  // 附加验证：模拟「阅读器尚未就绪」（一个帧都找不到）——
+  // 必须如实说明未就绪，不能谎报成第 1 页（封面）。
+  let notReady = null;
+  try {
+    const { webContents: wcApi } = require('electron');
+    const orig = wcApi.getAllWebContents.bind(wcApi);
+    wcApi.getAllWebContents = () => [];
+    notReady = await PDF.readCurrentPageText(fileUrl);
+    wcApi.getAllWebContents = orig;
+  } catch (e) {
+    notReady = { error: String((e && e.message) || e) };
+  }
+
   const fails = [];
   const exp = (c, m) => { if (!c) fails.push(m); };
+  exp(notReady && notReady.pageUnknown === true,
+    '阅读器未就绪时应标记 pageUnknown，实际：' + JSON.stringify(notReady && notReady.pageUnknown));
+  exp(notReady && Number(notReady.page) === 0,
+    '阅读器未就绪时不应谎报页码，实际：' + (notReady && notReady.page));
+  exp(notReady && /尚未就绪/.test(String(notReady.pageError || '')),
+    '阅读器未就绪时应给出明确说明，实际：' + String((notReady && notReady.pageError) || ''));
   exp(axFallback && axFallback.page === 2,
-    'viewer.pageNo_ 读不到时没有退回无障碍树页码：' + JSON.stringify(axFallback));
+    'viewer.pageNo_ 读不到时没有退回工具栏页码：' + JSON.stringify(axFallback));
   exp(!!frame, '没有出现 PDF 阅读器扩展帧');
   exp(pageBeforeTurn === 1, '初始页码不对，应为 1，实际：' + pageBeforeTurn);
   exp(turn.ok, '翻页失败：' + (turn.error || ''));
@@ -276,6 +295,8 @@ async function main() {
     pageBeforeTurn,
     pageAfterTurn,
     axFallback,
+    notReady: notReady ? { page: notReady.page, total: notReady.total, pageUnknown: !!notReady.pageUnknown,
+      pageError: notReady.pageError || null } : null,
     types: events.map((e) => e.type),
     firstUserContent: firstUserContent.slice(0, 400),
     toolResult: toolResult ? {

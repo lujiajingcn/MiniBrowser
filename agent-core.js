@@ -649,9 +649,15 @@ async function executeTool(name, args, ctrl) {
         ctx.pageText = pdf.text || '';
         delete ctx.pageTextError;
         pdfInfo = { page: pdf.page, total: pdf.total, note: pdf.note || '' };
-        // 当前页确实没有可提取文字（封面/图片页）时如实说明，
-        // 免得模型把「空白」当成「内容为空」。
-        if (!ctx.pageText && pdf.emptyReason) ctx.pageTextError = pdf.emptyReason;
+        if (pdf.pageUnknown) {
+          // 阅读器还没就绪（PDF 仍在加载）：只说明情况，不谎报页码，
+          // 也不能拿第 1 页（封面）的空白冒充当前页。
+          ctx.pageTextError = pdf.pageError;
+        } else if (!ctx.pageText && pdf.emptyReason) {
+          // 当前页确实没有可提取文字（封面/图片页）时如实说明，
+          // 免得模型把「空白」当成「内容为空」。
+          ctx.pageTextError = pdf.emptyReason;
+        }
       } else {
         ctx.pageTextError = pdf.error;
       }
@@ -666,8 +672,8 @@ async function executeTool(name, args, ctrl) {
       ...(ctx.pageTextError ? { pageTextError: String(ctx.pageTextError) } : {})
     };
     if (pdfInfo) {
-      out.pdfPage = pdfInfo.page;
-      out.pdfPages = pdfInfo.total;
+      if (pdfInfo.page > 0) out.pdfPage = pdfInfo.page;
+      if (pdfInfo.total > 0) out.pdfPages = pdfInfo.total;
       if (pdfInfo.note) out.note = pdfInfo.note;
     }
     return out;
@@ -897,7 +903,11 @@ async function startChat(payload, win) {
       if (pdf.page) ctxOpts.pdfPage = pdf.page;
       if (pdf.total) ctxOpts.pdfPages = pdf.total;
       if (pdf.note) ctxOpts.pdfNote = pdf.note;
-      if (!pageText && pdf.emptyReason) ctxOpts.pageTextError = pdf.emptyReason;
+      if (pdf.pageUnknown) {
+        ctxOpts.pageTextError = pdf.pageError;
+      } else if (!pageText && pdf.emptyReason) {
+        ctxOpts.pageTextError = pdf.emptyReason;
+      }
     } else if (pdf.error) {
       ctxOpts.pageTextError = pdf.error;
     }
