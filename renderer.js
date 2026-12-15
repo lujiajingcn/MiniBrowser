@@ -5607,6 +5607,35 @@ function readUrlViaHiddenWebview(rawUrl) {
   });
 }
 
+// 智能体打开页面时的标签页策略：
+// 一次提问不该炸出一排标签页 —— 同一个地址不重复开，搜索反复复用同一个「工作标签页」。
+let agentWorkTabId = 0;
+
+/** 两个地址是否指向同一个页面（忽略协议大小写、末尾斜杠与 # 片段）。 */
+function samePageUrl(a, b) {
+  const norm = (s) => {
+    const raw = String(s || '').trim();
+    if (!raw) return '';
+    try {
+      const u = new URL(raw);
+      u.hash = '';
+      return u.origin + u.pathname.replace(/\/+$/, '') + u.search;
+    } catch (_) {
+      return raw.replace(/#.*$/, '').replace(/\/+$/, '');
+    }
+  };
+  const x = norm(a);
+  const y = norm(b);
+  return !!x && !!y && x === y;
+}
+
+/** 是否是搜索引擎结果页（智能体的临时工作标签页）。 */
+function isSearchUrl(url) {
+  const s = String(url || '').toLowerCase();
+  if (!s) return false;
+  return /bing\.com\/search|google\.[a-z.]+\/search|baidu\.com\/s|sogou\.com\/web|so\.com\/s|s\.weibo\.com/.test(s);
+}
+
 window.mbAgentHost = {
   getContext: async () => {
     const tab = activeTab();
@@ -5628,15 +5657,23 @@ window.mbAgentHost = {
       timer = setTimeout(() => resolve({ __timeout: true }), AGENT_PAGE_READ_MS);
     });
     try {
-      // 与隐藏 webview 读取保持一致：innerText 与 textContent 取更长者。
-      // SPA（知乎等）在无布局/不可见/虚拟列表状态下 body.innerText 可能为空，
-      // 此时 textContent 能拿到原始文本——之前这里只读 innerText，导致明明
-      // 渲染了内容的知乎首页也被判成「正文为空」。
+      // 正文提取：可见文本优先，textContent 只做兜底且必须剔除脚本/样式。
+      // 旧写法「innerText 与 textContent 取更长者」在微博这类 SPA 上会把
+      // 内联脚本源码（function script.loaded()…、<![CDATA[…）当正文返回，
+      // 模型读不到页面内容 → 反复搜索、反复开标签页，一次提问炸出好几个标签。
+      // 现在：innerText 足够长就用它；否则用去掉 script/style 后的 textContent。
       const read = wv.executeJavaScript(
         '(function(){var b=document.body;' +
         'var a=b&&b.innerText?b.innerText:"";' +
-        'var c=b&&b.textContent?b.textContent:"";' +
-        'var x=a.length>=c.length?a:c;' +
+        'var c="";' +
+        'if(b&&b.textContent){' +
+        '  var clone=b.cloneNode(true);' +
+        '  var bad=clone.querySelectorAll("script,style,noscript,template,svg");' +
+        '  for(var i=0;i<bad.length;i++){try{bad[i].parentNode.removeChild(bad[i]);}catch(e){}}' +
+        '  c=clone.textContent||"";' +
+        '}' +
+        'var at=(a||"").replace(/\\s+/g," ").trim();' +
+        'var x=at.length>=40?a:((c.length>at.length)?c:a);' +
         'return JSON.stringify({text:x.slice(0,20000),aLen:a.length,cLen:c.length,' +
         'bodyLen:b?b.innerHTML.length:0,ready:document.readyState,url:location.href,' +
         'title:document.title||""});})()',
@@ -5671,8 +5708,43 @@ window.mbAgentHost = {
     return ctx;
   },
   readUrl: (url) => readUrlViaHiddenWebview(url),
-  openTab: (url) => {
+  openTab: (url, opts) => {
     const safe = String(url || '');
-    if (/^https?:\/\//i.test(safe)) createTab(safe);
+    if (!/^https?:\/\//i.test(safe)) return null;
+    const mode = (opts && opts.mode) === 'search' ? 'search' : 'page';
+    // 同一个地址已经开着：切过去，不再重复开一个。
+    const exist = tabs.find((t) => samePageUrl(t.url, safe));
+    if (exist) {
+      setActiveTab(exist.id);
+      return { action: 'switch', tabId: exist.id, url: safe };
+    }
+    // 搜索类请求复用同一个「工作标签页」：反复搜索只占一个标签。
+    if (mode === 'search') {
+      const work = tabs.find((t) => t.id === agentWorkTabId);
+      if (work && work.webview) {
+        work.webview.src = safe;
+        work.url = safe;
+        work.title = '新标签页';
+        setActiveTab(work.id);
+        return { action: 'reuse', tabId: work.id, url: safe };
+      }
+      const tab = createTab(safe);
+      agentWorkTabId = tab.id;
+      return { action: 'new', tabId: tab.id, url: safe };
+    }
+    // 打开具体页面：新开一个标签（同地址已开着的情况在上面已经处理掉）。
+    const tab = createTab(safe);
+    return { action: 'new', tabId: tab.id, url: safe };
+  },
+  // 一轮提问结束：收掉智能体的搜索工作标签页，别给用户留一堆搜索结果标签。
+  closeAgentWorkTab: () => {
+    const work = tabs.find((t) => t.id === agentWorkTabId);
+    agentWorkTabId = 0;
+    if (!work || !work.webview) return false;
+    if (!isSearchUrl(work.url)) return false;  // 只清理仍停在搜索结果页的
+    // 即使它当前是激活标签也收掉：收掉后 activeTab 会落到目标页上，
+    // 用户看到的是「智能体点进去的那个页面」，而不是一堆搜索结果。
+    closeTab(work.id);
+    return true;
   }
 };

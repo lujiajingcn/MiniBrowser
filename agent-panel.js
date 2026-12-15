@@ -563,6 +563,13 @@
     }
   }
 
+  /** 一轮提问结束：让外壳收掉智能体的搜索工作标签页，别在标签栏留一堆搜索结果。 */
+  function closeAgentWorkTab() {
+    if (window.mbAgentHost && window.mbAgentHost.closeAgentWorkTab) {
+      try { window.mbAgentHost.closeAgentWorkTab(); } catch (_) { /* ignore */ }
+    }
+  }
+
   function onAgentEvent(ev) {
     // 标题可能在回答完成后才总结出来，不绑定 requestId；收到就刷新历史列表。
     if (ev && ev.type === 'title') { refreshSessions(); return; }
@@ -588,12 +595,14 @@
         }
         finishStream();
         refreshSessions();
+        closeAgentWorkTab();
       });
     } else if (ev.type === 'error' || ev.type === 'cancelled') {
       if (target) {
         target.textContent = (ev.type === 'cancelled' ? '已取消。' : '错误：') + (ev.message || '');
       }
       finishStream();
+      closeAgentWorkTab();
     }
   }
 
@@ -817,8 +826,8 @@
       });
     }
     if (api.onAgentOpenTab) {
-      api.onAgentOpenTab(({ url }) => {
-        if (window.mbAgentHost && window.mbAgentHost.openTab) window.mbAgentHost.openTab(url);
+      api.onAgentOpenTab(({ url, mode }) => {
+        if (window.mbAgentHost && window.mbAgentHost.openTab) window.mbAgentHost.openTab(url, { mode });
       });
     }
   }

@@ -650,12 +650,19 @@ async function executeTool(name, args, ctrl) {
     };
   }
   if (name === 'open_tab' || name === 'search_web') {
-    const url = name === 'search_web'
+    const isSearch = name === 'search_web';
+    const url = isSearch
       ? 'https://www.bing.com/search?q=' + encodeURIComponent(args.query)
       : args.url;
-    const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', { url });
+    // mode 告诉渲染端这是「搜索」还是「打开具体页面」：
+    // 搜索复用同一个工作标签页（反复搜索不再堆标签），
+    // 打开具体页面才新开标签（该地址已经开着则直接切过去），
+    // 避免一次提问炸出一堆标签页。
+    const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', {
+      url, mode: isSearch ? 'search' : 'page'
+    });
     return sent
-      ? { ok: true, opened: url, note: '已在浏览器新标签打开' }
+      ? { ok: true, opened: url, note: isSearch ? ('已搜索：' + (args.query || url)) : ('已打开：' + url) }
       : { ok: false, error: '无法打开新标签（窗口已关闭）' };
   }
   if (name === 'save_text_clip') {
