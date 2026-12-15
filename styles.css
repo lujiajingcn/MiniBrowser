@@ -2257,12 +2257,19 @@ body.sidebar-collapsed {
   --sidebar-current: 0px;
 }
 
+/* 弹层必须挂在 body 下（不能放进 .app-main）：
+   .app-main 上有 container-type: inline-size，会产生布局包含块，
+   其内部的 position: fixed 元素将相对 .app-main 定位而不是视口，
+   于是上面按侧边栏宽度做的左偏移会被重复累加 —— 侧边栏拖宽后
+   弹层被推到窗口右侧之外，右半截（含「收藏当前页」）被裁掉。 */
 .bm-popover {
   position: fixed;
   top: calc(var(--chrome-h, 116px) - 24px);
   left: calc(var(--sidebar-current, 260px) + 10px);
   z-index: 60;
-  width: min(420px, 92vw);
+  /* 宽度不能超过侧边栏右侧的剩余空间，避免侧边栏很宽时再次出界。 */
+  width: min(420px, calc(100vw - var(--sidebar-current, 260px) - 20px));
+  max-width: calc(100vw - var(--sidebar-current, 260px) - 20px);
   max-height: calc(100vh - 120px);
   display: flex;
   flex-direction: column;
