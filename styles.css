@@ -1153,6 +1153,33 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-config-status.warn { color: var(--danger); }
 .ag-config-status.ok { color: var(--accent); }
 .ag-config-actions { display: flex; gap: 6px; }
+.ag-adv-toggle {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+.ag-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border: 1px dashed var(--surface-border);
+  border-radius: 6px;
+  margin-top: 2px;
+}
+.ag-subhead { font-size: 11px; color: var(--fg-app); margin-top: 4px; }
+.ag-skill-list { display: flex; flex-direction: column; gap: 3px; max-height: 110px; overflow: auto; }
+.ag-code { font-family: var(--font-mono, monospace); font-size: 11px; }
+.ag-workspace-path {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  color: var(--fg-secondary);
+  word-break: break-all;
+}
 
 .ag-context {
   flex: 0 0 auto;

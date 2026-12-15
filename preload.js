@@ -153,6 +153,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 工具审批回传（fire-and-forget），token 与主进程发出的审批请求一一对应。
   agentApprovalResponse: (token, approved) =>
     ipcRenderer.send('mb-agent-approval-response', { token, approved: !!approved }),
+  // 三期：技能 / MCP / 工作区
+  agentSkillsList: () => ipcRenderer.invoke('mb-agent-skills-list'),
+  agentMcpStatus: () => ipcRenderer.invoke('mb-agent-mcp-status'),
+  agentMcpSync: () => ipcRenderer.invoke('mb-agent-mcp-sync'),
+  agentWorkspace: () => ipcRenderer.invoke('mb-agent-workspace'),
   onAgentEvent: (cb) => {
     const listener = (_e, payload) => cb(payload);
     ipcRenderer.on('mb-agent-event', listener);

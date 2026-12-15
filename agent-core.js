@@ -18,11 +18,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { app, ipcMain, net, shell, safeStorage, BrowserWindow, dialog } = require('electron');
 const P = require('./agent-protocol.js');
+const M = require('./agent-mcp.js');
+const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
 const PDF = require('./pdf-text.js');
+const TOOLS = require('./agent-tools-core.js');
+const { McpClient } = require('./agent-mcp-client.js');
 
 const CONFIG_NAME = 'agent-config.json';
 const SESSIONS_DIR = 'AgentSessions';
+const WORKSPACE_DIR = 'AgentWorkspace';
+const MAX_DELEGATE_CALLS = 3;
+const DELEGATE_TIMEOUT_MS = 60000;
 const STREAM_TIMEOUT_MS = 120000;
 const TEST_TIMEOUT_MS = 20000;
 const CONTEXT_TIMEOUT_MS = 20000;
@@ -31,6 +38,7 @@ const TITLE_MAX_CHARS = 24;
 const TITLE_BACKFILL_BATCH = 12;
 
 let configCache = null;
+let mcpClient = null; // 三期：MCP server 客户端（延迟创建，退出时 shutdown）
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
 const pendingApprovals = new Map(); // token -> { finish }，等待中的工具审批
@@ -44,6 +52,10 @@ function configFile() {
 
 function sessionsDir() {
   return path.join(app.getPath('userData'), SESSIONS_DIR);
+}
+
+function defaultWorkspace() {
+  return path.join(app.getPath('userData'), WORKSPACE_DIR);
 }
 
 function readRawConfig() {
@@ -68,6 +80,7 @@ function loadConfig() {
     key = raw.apiKey; // 仅当系统无加密能力时的降级路径，UI 会提示
   }
   configCache = Object.assign({}, P.DEFAULT_CONFIG, raw, { apiKey: key });
+  if (!configCache.workspaceRoot) configCache.workspaceRoot = defaultWorkspace();
   return configCache;
 }
 
@@ -103,6 +116,13 @@ function getPublicConfig() {
     maxTokens: cfg.maxTokens,
     temperature: cfg.temperature,
     autoTitle: cfg.autoTitle !== false,
+    workspaceRoot: cfg.workspaceRoot || defaultWorkspace(),
+    activeRole: cfg.activeRole || 'default',
+    roles: Array.isArray(cfg.roles) ? cfg.roles : [],
+    enabledSkills: Array.isArray(cfg.enabledSkills) ? cfg.enabledSkills : [],
+    mcpServers: (Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [])
+      .map((s) => ({ id: s.id, command: s.command, args: s.args, enabled: s.enabled !== false })),
+    allowDelegation: !!cfg.allowDelegation,
     presets: P.PRESETS
   };
 }
@@ -330,6 +350,52 @@ function sendToRenderer(win, channel, payload) {
   } catch (_) {
     return false;
   }
+}
+
+// ---------- 三期：MCP / 技能 / 工作区 ----------
+
+function getMcpClient() {
+  if (!mcpClient) {
+    mcpClient = new McpClient((ev) => {
+      // MCP 事件（就绪 / 通知）广播给所有打开的窗口，供设置面板显示状态。
+      for (const win of BrowserWindow.getAllWindows()) {
+        sendToRenderer(win, 'mb-agent-event', Object.assign({}, ev, { type: 'mcp' }));
+      }
+    });
+  }
+  return mcpClient;
+}
+
+/** 按当前配置同步 MCP server：启动新启用的、停掉移除/禁用的。返回简要状态。 */
+async function syncMcpServers() {
+  const cfg = loadConfig();
+  const client = getMcpClient();
+  const desired = (Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [])
+    .filter((s) => s && s.enabled !== false);
+  const wantIds = new Set(desired.map((s) => String(s.id)));
+  for (const id of client.servers.keys()) {
+    if (!wantIds.has(id)) client.stop(id);
+  }
+  const results = [];
+  for (const s of desired) {
+    const r = await client.start(s);
+    results.push({ id: s.id, ok: r.ok, error: r.error || '', tools: (r.tools || []).map((t) => t.name) });
+  }
+  return results;
+}
+
+function mcpStatus() {
+  return getMcpClient().listServers();
+}
+
+/** 加载当前角色/全局启用的技能正文，注入 system prompt。 */
+function loadedSkills(cfg) {
+  return TOOLS.loadSkills(app.getPath('userData'),
+    Array.isArray(cfg.enabledSkills) ? cfg.enabledSkills : []);
+}
+
+function workspaceRoot(cfg) {
+  return (cfg && cfg.workspaceRoot) || defaultWorkspace();
 }
 
 /** 请求渲染层抓取当前 webview 的正文；webview 是独立 guest，主进程拿不到 DOM。 */
@@ -758,6 +824,15 @@ async function executeTool(name, args, ctrl) {
   if (name === 'save_text_clip') {
     return saveTextClip(args);
   }
+  // 三期：本地文件工具（相对工作区路径，写入已由审批链拦过）
+  if (name === 'list_dir') return TOOLS.listDir(workspaceRoot(loadConfig()), args.path);
+  if (name === 'read_file') return TOOLS.readFile(workspaceRoot(loadConfig()), args.path);
+  if (name === 'write_file') return TOOLS.writeFile(workspaceRoot(loadConfig()), args.path, args.content);
+  // 三期：MCP 动态工具（工具名 mcp__<server>__<tool>）
+  const mcpInfo = M.parseMcpToolName(name);
+  if (mcpInfo) {
+    return getMcpClient().callTool(mcpInfo.serverId, mcpInfo.toolName, args);
+  }
   return { ok: false, error: '未实现的工具：' + name };
 }
 
@@ -769,17 +844,24 @@ function abortError() {
   return e;
 }
 
-function callModel(cfg, messages, ctrl, onDelta) {
+/**
+ * @param opts 可选：{ tools, model, systemPrompt }。
+ *   delegate 子调用会用不同 systemPrompt 与空 tools，避免子智能体再嵌套工具循环。
+ */
+function callModel(cfg, messages, ctrl, onDelta, opts) {
   return new Promise((resolve, reject) => {
+    const o = opts || {};
     const url = String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions';
     const headers = { 'content-type': 'application/json' };
     if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
     let body;
     try {
       body = JSON.stringify({
-        model: cfg.model,
-        messages,
-        tools: P.TOOL_DEFINITIONS,
+        model: o.model || cfg.model,
+        messages: o.systemPrompt
+          ? [{ role: 'system', content: o.systemPrompt }].concat(messages)
+          : messages,
+        tools: o.tools || P.TOOL_DEFINITIONS,
         tool_choice: 'auto',
         stream: true,
         temperature: cfg.temperature,
@@ -863,15 +945,52 @@ function callModel(cfg, messages, ctrl, onDelta) {
   });
 }
 
+/**
+ * delegate_to_agent：把子任务交给指定角色，用独立 system prompt 跑一次非流式最小调用。
+ * 子调用不携带任何工具，且每次 runAgentLoop 最多 MAX_DELEGATE_CALLS 次，防止嵌套爆炸。
+ */
+async function runDelegate(cfg, roleId, task, ctrl, requestId) {
+  const role = (Array.isArray(cfg.roles) ? cfg.roles : []).find((r) => r && r.id === roleId);
+  if (!role) return { ok: false, error: '角色不存在：' + String(roleId) };
+  if (ctrl.delegateCount >= MAX_DELEGATE_CALLS) {
+    return { ok: false, error: '本次对话的子智能体调用已达 ' + MAX_DELEGATE_CALLS + ' 次上限' };
+  }
+  ctrl.delegateCount = (ctrl.delegateCount || 0) + 1;
+  emit(ctrl, { type: 'status', requestId, phase: 'delegate', role: role.name });
+  const skills = loadedSkills(cfg).filter((s) => role.skills && role.skills.includes(s.id));
+  const system = '【角色：' + String(role.name || role.id) + '】\n' + role.systemPrompt +
+    SKILL.buildSkillsPrompt(skills) +
+    '\n\n这是主智能体委派的子任务。请直接给出结论，不要调用任何工具，不要重复寒暄。';
+  const subCtrl = { aborted: false, req: null, timer: null };
+  // 主请求取消时，子调用也要中断（复用 abort 钩子集）。
+  if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
+  const onAbort = () => abortController(subCtrl);
+  ctrl.abortHooks.add(onAbort);
+  try {
+    const r = await callModel(cfg, [{ role: 'user', content: String(task).slice(0, 20000) }],
+      subCtrl, () => {}, { tools: [], systemPrompt: system });
+    return { ok: true, role: String(role.name || role.id), text: r.content || '' };
+  } catch (e) {
+    return { ok: false, error: '子智能体调用失败：' + ((e && e.message) || String(e)) };
+  } finally {
+    ctrl.abortHooks.delete(onAbort);
+    clearTimeout(subCtrl.timer);
+  }
+}
+
 async function runAgentLoop(cfg, session, ctrl, requestId) {
-  const llmMessages = [{ role: 'system', content: P.SYSTEM_PROMPT }]
+  cfg.loadedSkills = loadedSkills(cfg);
+  const systemPrompt = P.buildSystemPrompt(cfg);
+  const llmMessages = [{ role: 'system', content: systemPrompt }]
     .concat(session.messages.map(toLlmMessage));
+  const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
+  ctrl.delegateCount = 0;
 
   for (let round = 0; round < P.MAX_TOOL_ROUNDS; round++) {
     if (ctrl.aborted) throw abortError();
     const result = await callModel(cfg, llmMessages, ctrl, (delta) => {
       emit(ctrl, { type: 'delta', requestId, text: delta });
-    });
+    }, { tools });
 
     if (!result.toolCalls.length) {
       const finalText = result.content || '';
@@ -913,7 +1032,15 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
           toolResult = { ok: false, error: why };
         } else {
           try {
-            toolResult = await executeTool(name, checked.args, ctrl);
+            if (name === 'delegate_to_agent') {
+              if (!cfg.allowDelegation) {
+                toolResult = { ok: false, error: '多智能体未启用，请在设置里打开「允许委派子任务」' };
+              } else {
+                toolResult = await runDelegate(cfg, checked.args.roleId, checked.args.task, ctrl, requestId);
+              }
+            } else {
+              toolResult = await executeTool(name, checked.args, ctrl);
+            }
           } catch (e) {
             toolResult = { ok: false, error: (e && e.message) || String(e) };
           }
@@ -925,9 +1052,10 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
         name,
         ok: !!toolResult.ok,
         detail: toolResult.ok
-          ? (toolResult.opened || (name === 'read_current_page'
-            ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
-            : '已执行'))
+          ? (toolResult.opened || P.truncateText(toolResult.text || toolResult.path || '', 80) ||
+            (name === 'read_current_page'
+              ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
+              : '已执行'))
           : (toolResult.error || '执行失败')
       });
       const toolMsg = {
@@ -1133,14 +1261,34 @@ function setupAgent() {
   installed = true;
 
   ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
-  ipcMain.handle('mb-agent-config-set', (_e, patch) => {
+  ipcMain.handle('mb-agent-config-set', async (_e, patch) => {
     const checked = P.validateConfigPatch(patch, loadConfig());
     if (!checked.ok) return { ok: false, error: checked.error };
     try {
-      return { ok: true, config: saveConfig(checked.config) };
+      // 工作区根目录创建好；MCP 配置变更时同步进程（启停）。
+      TOOLS.ensureWorkspace(checked.config.workspaceRoot);
+      const publicConfig = saveConfig(checked.config);
+      if (patch && 'mcpServers' in patch) await syncMcpServers();
+      return { ok: true, config: publicConfig };
     } catch (e) {
       return { ok: false, error: (e && e.message) || String(e) };
     }
+  });
+
+  // 三期：技能 / MCP / 工作区
+  ipcMain.handle('mb-agent-skills-list', () => TOOLS.listSkillSummaries(app.getPath('userData')));
+  ipcMain.handle('mb-agent-mcp-status', () => mcpStatus());
+  ipcMain.handle('mb-agent-mcp-sync', () => syncMcpServers());
+  ipcMain.handle('mb-agent-workspace', () => {
+    const cfg = loadConfig();
+    const root = workspaceRoot(cfg);
+    const ensured = TOOLS.ensureWorkspace(root);
+    return {
+      ok: ensured.ok,
+      root: root,
+      error: ensured.error || '',
+      entries: ensured.ok ? TOOLS.listDir(root, '.') : []
+    };
   });
   ipcMain.handle('mb-agent-test', (_e, patch) => testConfig(patch && typeof patch === 'object' ? patch : null));
   ipcMain.handle('mb-agent-render-markdown', (_e, src) => P.renderMarkdownSafe(src));
@@ -1183,7 +1331,11 @@ function setupAgent() {
 
   app.on('before-quit', () => {
     for (const ctrl of activeRequests.values()) abortController(ctrl);
+    if (mcpClient) mcpClient.shutdown(); // 三期：清理所有 MCP 子进程
   });
+
+  // 启动时异步同步已启用的 MCP server（不阻塞窗口显示）。
+  setImmediate(() => { syncMcpServers().catch(() => {}); });
 }
 
 module.exports = {
@@ -1216,5 +1368,12 @@ module.exports = {
   testConfig,
   requestApproval,
   abortController,
+  // 三期导出（供诊断脚本直测）
+  getMcpClient,
+  syncMcpServers,
+  mcpStatus,
+  loadedSkills,
+  workspaceRoot,
+  runDelegate,
   renderMarkdownSafe: P.renderMarkdownSafe
 };

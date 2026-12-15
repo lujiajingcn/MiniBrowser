@@ -144,6 +144,56 @@ test('renderMarkdownSafe：丢原始 HTML、禁 javascript: 链接', () => {
   assert.ok(html.includes('rel="noopener noreferrer"'));
 });
 
+test('三期：文件 / delegate / MCP 工具参数校验与风险分级', () => {
+  const w = P.parseToolArguments('write_file', '{"path":"a.txt","content":"hi"}');
+  assert.equal(w.ok, true);
+  assert.equal(w.args.content, 'hi');
+  assert.equal(P.parseToolArguments('read_file', '{"path":"../x"}').ok, true); // 路径校验在 resolveWorkspacePath
+  assert.equal(P.parseToolArguments('write_file', '{"path":"a","content":""}').ok, false);
+  const d = P.parseToolArguments('delegate_to_agent', '{"roleId":"reviewer","task":"检查代码"}');
+  assert.equal(d.ok, true);
+  const m = P.parseToolArguments('mcp__fs__read_file', '{"path":"x"}');
+  assert.equal(m.ok, true);
+  assert.equal(m.mcp.serverId, 'fs');
+  assert.equal(P.toolNeedsApproval('read_file'), false);
+  assert.equal(P.toolNeedsApproval('write_file'), true);
+  assert.equal(P.toolNeedsApproval('delegate_to_agent'), true);
+  assert.equal(P.toolNeedsApproval('mcp__fs__read_file'), true); // 未知风险 fail-closed
+  assert.ok(P.describeToolAction('write_file', { path: 'a.txt', content: 'abc' }).title.includes('写入'));
+});
+
+test('三期：配置新字段校验（角色 / 技能 / MCP / 工作区）', () => {
+  const base = P.DEFAULT_CONFIG;
+  assert.equal(P.validateConfigPatch({ activeRole: 'nope', roles: [] }, base).ok, false);
+  const roles = [{ id: 'reviewer', name: '审查员', systemPrompt: '审查代码' }];
+  const r = P.validateConfigPatch({ roles, activeRole: 'reviewer', enabledSkills: ['style'] }, base);
+  assert.equal(r.ok, true);
+  assert.equal(r.config.activeRole, 'reviewer');
+  const srv = P.validateConfigPatch({ mcpServers: [{ id: 'fs', command: 'node', args: ['s.js'] }] }, base);
+  assert.equal(srv.ok, true);
+  assert.equal(srv.config.mcpServers[0].id, 'fs');
+  assert.equal(P.validateConfigPatch({ mcpServers: [{ id: '../bad', command: 'node' }] }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ enabledSkills: ['a/b'] }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ workspaceRoot: 'C:/tmp/ws' }, base).config.workspaceRoot.length > 0, true);
+});
+
+test('三期：allToolDefinitions / buildSystemPrompt', () => {
+  const defs = P.allToolDefinitions([{ serverId: 'fs', tools: [{ name: 'read', description: '读', inputSchema: { type: 'object' } }] }]);
+  assert.ok(defs.some((d) => d.function.name === 'mcp__fs__read'));
+  assert.ok(defs.some((d) => d.function.name === 'read_file'));
+  const cfg = {
+    roles: [{ id: 'r', name: '角色R', systemPrompt: '角色指令', skills: ['s1'] }],
+    activeRole: 'r',
+    enabledSkills: ['s2'],
+    loadedSkills: [{ id: 's1', name: '技能一', body: '技能指令一' }, { id: 's2', name: '技能二', body: '技能指令二' }]
+  };
+  const prompt = P.buildSystemPrompt(cfg);
+  assert.ok(prompt.includes('角色指令'));
+  assert.ok(prompt.includes('技能指令一'));
+  assert.ok(!prompt.includes('技能指令二'));
+  assert.equal(P.buildSystemPrompt(null).includes('网页助手'), true);
+});
+
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }

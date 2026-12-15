@@ -130,7 +130,54 @@
     const saveBtn = h('button', 'ag-btn primary', '保存');
     const testBtn = h('button', 'ag-btn', '测试连接');
     actions.append(saveBtn, testBtn);
-    config.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions);
+    // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）
+    const advancedToggle = h('button', 'ag-adv-toggle', '⚙ 高级：角色 / 技能 / MCP / 工作区');
+    advancedToggle.type = 'button';
+    const advanced = h('div', 'ag-advanced hidden');
+
+    const roleRow = h('div', 'ag-row');
+    roleRow.append(h('span', 'ag-label', '角色'));
+    const roleSel = h('select', 'ag-input');
+    roleRow.appendChild(roleSel);
+
+    const roleNameRow = h('div', 'ag-row');
+    roleNameRow.append(h('span', 'ag-label', '新角色名'));
+    const roleNameInput = h('input', 'ag-input');
+    roleNameInput.placeholder = '如：代码审查员';
+    roleNameRow.appendChild(roleNameInput);
+    const rolePromptInput = h('textarea', 'ag-input');
+    rolePromptInput.rows = 2;
+    rolePromptInput.placeholder = '角色系统提示词（该角色回答问题时的身份与工作方法）';
+    const roleBtns = h('div', 'ag-config-actions');
+    const roleAddBtn = h('button', 'ag-btn-mini', '添加角色');
+    const roleDelBtn = h('button', 'ag-btn-mini danger', '删除所选');
+    roleBtns.append(roleAddBtn, roleDelBtn);
+
+    const skillHead = h('div', 'ag-subhead', '技能（勾选后在对话中注入指令）');
+    const skillList = h('div', 'ag-skill-list');
+
+    const delegateRow = h('label', 'ag-check');
+    const delegateChk = h('input');
+    delegateChk.type = 'checkbox';
+    delegateRow.append(delegateChk,
+      h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
+
+    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存」自动重连）');
+    const mcpInput = h('textarea', 'ag-input ag-code');
+    mcpInput.rows = 3;
+    mcpInput.spellcheck = false;
+    mcpInput.placeholder = '[{"id":"fs","command":"node","args":["mcp-server.js"],"enabled":true}]';
+    const mcpStatus = h('div', 'ag-config-status', '');
+    const mcpSyncBtn = h('button', 'ag-btn-mini', '重连 MCP');
+
+    const workspaceHead = h('div', 'ag-subhead', '工作区（文件工具只能访问这里）');
+    const workspacePath = h('div', 'ag-workspace-path', '');
+
+    advanced.append(roleRow, roleNameRow, rolePromptInput, roleBtns, skillHead, skillList,
+      delegateRow, mcpHead, mcpInput, mcpStatus, mcpSyncBtn, workspaceHead, workspacePath);
+
+    config.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions,
+      advancedToggle, advanced);
     root.appendChild(config);
 
     const context = h('div', 'ag-context hidden');
@@ -170,6 +217,8 @@
       toolbar, newBtn, delBtn, setBtn, history, historyCount, historyList,
       historyToggle, historyHeadRight,
       config, presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
+      advancedToggle, advanced, roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
+      skillList, delegateChk, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
       messages, promptSelect, input, sendBtn, stopBtn
     });
@@ -700,6 +749,76 @@
     }
   }
 
+  // ---------- 三期：角色 / 技能 / MCP ----------
+
+  function fillRoles(roles, activeId) {
+    el.roleSel.innerHTML = '';
+    el.roleSel.appendChild(new Option('默认助手', 'default'));
+    for (const r of roles) el.roleSel.appendChild(new Option(r.name || r.id, r.id));
+    el.roleSel.value = roles.some((r) => r.id === activeId) ? activeId : 'default';
+  }
+
+  function refreshSkills(enabledIds) {
+    el.skillList.innerHTML = '';
+    if (!api.agentSkillsList) {
+      el.skillList.appendChild(h('div', 'ag-note muted', '技能列表不可用'));
+      return;
+    }
+    api.agentSkillsList().then((list) => {
+      el.skillList.innerHTML = '';
+      if (!list || !list.length) {
+        el.skillList.appendChild(h('div', 'ag-note muted',
+          '未发现技能。把 SKILL.md 放到 %APPDATA%\\MiniBrowser\\AgentSkills\\<名称>\\ 下即可。'));
+        return;
+      }
+      for (const s of list) {
+        const row = h('label', 'ag-check');
+        const chk = h('input');
+        chk.type = 'checkbox';
+        chk.checked = enabledIds.includes(s.id);
+        chk.dataset.skillId = s.id;
+        row.append(chk, h('span', '', s.name + (s.description ? ' — ' + s.description : '')));
+        el.skillList.appendChild(row);
+      }
+    }).catch(() => {
+      el.skillList.textContent = '技能列表加载失败';
+    });
+  }
+
+  function refreshMcpStatus() {
+    if (!api.agentMcpStatus) return;
+    api.agentMcpStatus().then((list) => {
+      if (!list || !list.length) {
+        el.mcpStatus.textContent = '';
+        return;
+      }
+      el.mcpStatus.textContent = list.map((s) =>
+        (s.id + '：' + (s.ready ? '已连接（' + s.tools.length + ' 个工具）' : '未连接' +
+          (s.stderr ? ' — ' + s.stderr.slice(-80) : '')))).join('；');
+    }).catch(() => {});
+  }
+
+  /** 读取高级设置表单的值；返回 null 表示 JSON 解析失败。 */
+  function advancedPatch(patch) {
+    const roleId = el.roleSel.value || 'default';
+    const roles = (cfg && cfg.roles) || [];
+    patch.activeRole = roleId;
+    patch.allowDelegation = el.delegateChk.checked;
+    patch.enabledSkills = Array.from(el.skillList.querySelectorAll('input[data-skill-id]'))
+      .filter((chk) => chk.checked)
+      .map((chk) => chk.dataset.skillId);
+    try {
+      const servers = JSON.parse(el.mcpInput.value.trim() || '[]');
+      if (!Array.isArray(servers)) throw new Error('不是数组');
+      patch.mcpServers = servers;
+    } catch (e) {
+      el.mcpStatus.textContent = 'MCP 配置不是合法 JSON 数组：' + e.message;
+      el.mcpStatus.className = 'ag-config-status warn';
+      return null;
+    }
+    return patch;
+  }
+
   function fillConfig(c) {
     if (!c) return;
     cfg = c;
@@ -709,6 +828,13 @@
     el.keyInput.placeholder = c.hasKey ? ('已保存：' + (c.keyPreview || '****') + '，留空不修改') : '留空表示不修改';
     el.pageChk.checked = !!c.includePage;
     el.titleChk.checked = c.autoTitle !== false;
+    // 三期字段（旧版本配置没有这些字段时给出安全默认）
+    el.delegateChk.checked = !!c.allowDelegation;
+    el.workspacePath.textContent = c.workspaceRoot || '（未设置）';
+    el.mcpInput.value = JSON.stringify(c.mcpServers || [], null, 2);
+    fillRoles(c.roles || [], c.activeRole || 'default');
+    refreshSkills(c.enabledSkills || []);
+    refreshMcpStatus();
     el.presetSel.innerHTML = '';
     el.presetSel.appendChild(new Option('自定义…', ''));
     for (const p of c.presets || []) el.presetSel.appendChild(new Option(p.label, p.id));
@@ -843,6 +969,61 @@
       }
     });
     el.setBtn.addEventListener('click', () => el.config.classList.toggle('hidden'));
+    // 三期：高级区折叠 / 角色增删改 / MCP 手动重连
+    el.advancedToggle.addEventListener('click', () => {
+      el.advanced.classList.toggle('hidden');
+      if (!el.advanced.classList.contains('hidden')) {
+        refreshSkills((cfg && cfg.enabledSkills) || []);
+        refreshMcpStatus();
+      }
+    });
+    el.roleAddBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const name = el.roleNameInput.value.trim();
+      const prompt = el.rolePromptInput.value.trim();
+      if (!name || !prompt) {
+        el.status.textContent = '请填写角色名与系统提示词';
+        el.status.className = 'ag-config-status warn';
+        return;
+      }
+      const id = 'role-' + Date.now().toString(36);
+      const roles = ((cfg && cfg.roles) || []).concat([{ id, name, systemPrompt: prompt, skills: [] }]);
+      const patch = { roles, activeRole: id };
+      if (advancedPatch(patch) === null) return;
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.roleNameInput.value = '';
+        el.rolePromptInput.value = '';
+        el.status.textContent = '已添加角色：' + name;
+      } else {
+        el.status.textContent = '添加失败：' + ((r && r.error) || '未知错误');
+        el.status.className = 'ag-config-status warn';
+      }
+    });
+    el.roleDelBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const id = el.roleSel.value;
+      if (id === 'default') return;
+      const roles = ((cfg && cfg.roles) || []).filter((r) => r.id !== id);
+      const patch = { roles, activeRole: 'default' };
+      if (advancedPatch(patch) === null) return;
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.status.textContent = '已删除角色';
+      } else {
+        el.status.textContent = '删除失败：' + ((r && r.error) || '未知错误');
+        el.status.className = 'ag-config-status warn';
+      }
+    });
+    el.mcpSyncBtn.addEventListener('click', async () => {
+      if (!api.agentMcpSync) return;
+      el.mcpStatus.textContent = '正在重连 MCP…';
+      const list = await api.agentMcpSync();
+      el.mcpStatus.textContent = (list || []).map((s) =>
+        s.id + '：' + (s.ok ? '已连接（' + s.tools.length + ' 工具）' : '失败 — ' + s.error)).join('；') || '无 MCP server';
+    });
     el.presetSel.addEventListener('change', () => {
       const p = (cfg && cfg.presets || []).find((x) => x.id === el.presetSel.value);
       if (!p) return;
@@ -858,6 +1039,7 @@
         autoTitle: el.titleChk.checked
       };
       if (el.keyInput.value) patch.apiKey = el.keyInput.value;
+      if (advancedPatch(patch) === null) return;
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);

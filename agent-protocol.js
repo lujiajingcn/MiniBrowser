@@ -13,6 +13,9 @@
  */
 
 const { marked } = require('./vendor/marked.js');
+const FS = require('./agent-fs-core.js');
+const SKILL = require('./agent-skill-core.js');
+const MCP = require('./agent-mcp.js');
 
 const DEFAULT_CONFIG = {
   baseUrl: 'https://api.deepseek.com/v1',
@@ -22,7 +25,15 @@ const DEFAULT_CONFIG = {
   maxTokens: 2048,
   temperature: 0.3,
   // 标题自动总结会额外调用一次模型；关掉后只用本地文本兜底，不产生 API 花费。
-  autoTitle: true
+  autoTitle: true,
+  // 三期：本地文件工作区（绝对路径，主进程会填默认为 <userData>/AgentWorkspace）。
+  workspaceRoot: '',
+  // 三期：角色 / 技能 / MCP server / delegate 子智能体
+  activeRole: 'default',
+  roles: [],
+  enabledSkills: [],
+  mcpServers: [],
+  allowDelegation: false
 };
 
 // 预设只负责填 baseUrl / model；密钥始终由用户自己填，不内置任何值。
@@ -54,15 +65,26 @@ const SYSTEM_PROMPT = [
   '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
   '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。',
   '打开外部网址与保存文字收藏属于有副作用的工具，需用户确认后才会执行；',
-  '若返回「用户已拒绝」，请如实说明该操作未执行，不要重试或改换别的工具绕过确认。'
+  '若返回「用户已拒绝」，请如实说明该操作未执行，不要重试或改换别的工具绕过确认。',
+  '三期新增工具：list_dir（列出工作区目录）、read_file（读工作区内 UTF-8 文本，单次上限 1 MB）、',
+  'write_file（写工作区内的文本文件，需用户确认）、delegate_to_agent（把子任务交给另一个角色，仅在启用时可用）。',
+  '这些文件工具只能访问「工作区」内的相对路径；用户给绝对路径或工作区外的路径时，要说明限制，',
+  '不要尝试用 .. 绕过。写文件前先说明将写入什么，等用户确认。',
+  'mcp__ 开头的工具来自用户配置的 MCP server，按工具描述使用；调用结果若提示需确认，',
+  '如实转述给用户，不要换工具绕过。'
 ].join('');
 
 // 工具风险分级：只读工具自动执行；有副作用（改变浏览状态或落盘）的工具需用户确认。
 const TOOL_RISK = {
   read_current_page: 'safe',
   search_web: 'safe',
+  list_dir: 'safe',
+  read_file: 'safe',
   open_tab: 'confirm',
-  save_text_clip: 'confirm'
+  save_text_clip: 'confirm',
+  write_file: 'confirm',
+  // delegate 会额外调用模型（花钱）并执行子任务，视同有副作用。
+  delegate_to_agent: 'confirm'
 };
 
 const TOOL_DEFINITIONS = [
@@ -125,6 +147,64 @@ const TOOL_DEFINITIONS = [
         additionalProperties: false
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_dir',
+      description: '列出智能体工作区里的目录或文件（仅相对工作区的路径，如「notes」或「.」表示根目录）。',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '工作区内的相对目录路径' } },
+        required: ['path'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: '读取智能体工作区内的 UTF-8 文本文件（相对路径）。单次最多 1 MB，二进制文件会被拒绝。',
+      parameters: {
+        type: 'object',
+        properties: { path: { type: 'string', description: '工作区内的相对文件路径' } },
+        required: ['path'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'write_file',
+      description: '把文本写入智能体工作区内的文件（相对路径）。会覆盖同名文件，需用户确认后执行。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '工作区内的相对文件路径，父目录会自动创建' },
+          content: { type: 'string', description: '要写入的 UTF-8 文本' }
+        },
+        required: ['path', 'content'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'delegate_to_agent',
+      description: '把子任务交给指定角色处理（该角色有自己的系统提示与技能）。仅在用户启用多智能体时可用，每次对话最多 3 次。',
+      parameters: {
+        type: 'object',
+        properties: {
+          roleId: { type: 'string', description: '目标角色 id，可在角色列表里查看' },
+          task: { type: 'string', description: '交给该角色的具体任务描述' }
+        },
+        required: ['roleId', 'task'],
+        additionalProperties: false
+      }
+    }
   }
 ];
 
@@ -150,6 +230,16 @@ function describeToolAction(name, args) {
         text.length + ' 字' + (a.url ? ' · ' + safeHttpUrl(a.url) : '')
     };
   }
+  if (name === 'write_file') {
+    return { title: '写入工作区文件', detail: String(a.path || '').slice(0, 200) + ' · ' +
+      String(a.content || '').length + ' 字（会覆盖同名文件）' };
+  }
+  if (name === 'delegate_to_agent') {
+    return { title: '调用子智能体', detail: '角色 ' + String(a.roleId || '') + '：' +
+      String(a.task || '').replace(/\s+/g, ' ').slice(0, 120) + '（会额外调用模型）' };
+  }
+  const mcp = MCP.parseMcpToolName(name);
+  if (mcp) return { title: '调用 MCP 工具：' + mcp.toolName, detail: '服务 ' + mcp.serverId + '（外部工具，需确认后执行）' };
   return { title: '执行工具：' + String(name || ''), detail: '' };
 }
 
@@ -302,6 +392,20 @@ function finalizeToolCalls(acc) {
 
 /** 工具白名单 + 参数校验：模型给什么都不能直接送进宿主动作。 */
 function parseToolArguments(name, raw) {
+  // MCP 工具是动态注册的，不在静态白名单里；由 mcp__ 前缀识别，参数只做
+  // 「合法 JSON 对象」这一层校验，具体 schema 由 MCP server 负责。
+  const mcp = MCP.parseMcpToolName(name);
+  if (mcp) {
+    let args = {};
+    try {
+      const parsed = JSON.parse(typeof raw === 'string' && raw.trim() ? raw : '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+      else return { ok: false, error: 'MCP 工具参数必须是 JSON 对象' };
+    } catch (_) {
+      return { ok: false, error: 'MCP 工具参数不是合法 JSON' };
+    }
+    return { ok: true, args, mcp: { serverId: mcp.serverId, toolName: mcp.toolName } };
+  }
   if (!ALLOWED_TOOLS.has(name)) return { ok: false, error: '未知工具：' + String(name) };
   let args = {};
   try {
@@ -309,6 +413,16 @@ function parseToolArguments(name, raw) {
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
   } catch (_) {
     return { ok: false, error: '工具参数不是合法 JSON' };
+  }
+  if (name === 'read_file' || name === 'write_file' || name === 'list_dir') {
+    return FS.parseFileToolArguments(name, JSON.stringify(args));
+  }
+  if (name === 'delegate_to_agent') {
+    const roleId = String(args.roleId || '').trim().slice(0, 48);
+    const task = String(args.task || '').trim();
+    if (!SKILL.validSkillId(roleId)) return { ok: false, error: '角色 id 不合法' };
+    if (!task || task.length > 20000) return { ok: false, error: '子任务描述为空或过长' };
+    return { ok: true, args: { roleId, task } };
   }
   if (name === 'read_current_page') {
     // 相邻页数量（0~3）：模型想多看几页时可以指定。
@@ -340,6 +454,37 @@ function parseToolArguments(name, raw) {
   return { ok: false, error: '工具未实现：' + name };
 }
 
+/**
+ * 合并内置工具 + MCP 动态工具，供 callModel 的 tools 参数使用。
+ * mcpTools 是 [{ serverId, tools:[{ name, description, inputSchema }] }]。
+ */
+function allToolDefinitions(mcpServersTools) {
+  const out = TOOL_DEFINITIONS.slice();
+  for (const s of Array.isArray(mcpServersTools) ? mcpServersTools : []) {
+    if (!s || !s.serverId) continue;
+    out.push(...MCP.toToolDefinitions(s.serverId, s.tools));
+  }
+  return out;
+}
+
+/** 构造最终 system prompt：基础 + 角色 + 技能（技能只在角色未指定时取全局启用项）。 */
+function buildSystemPrompt(cfg) {
+  const c = cfg || {};
+  let base = SYSTEM_PROMPT;
+  const role = Array.isArray(c.roles)
+    ? c.roles.find((r) => r && r.id === c.activeRole)
+    : null;
+  if (role && role.systemPrompt) {
+    base += '\n\n【当前角色：' + String(role.name || role.id).slice(0, 80) + '】\n' + role.systemPrompt;
+  }
+  const skillIds = role && role.skills && role.skills.length
+    ? role.skills
+    : (Array.isArray(c.enabledSkills) ? c.enabledSkills : []);
+  const skills = (Array.isArray(c.loadedSkills) ? c.loadedSkills : [])
+    .filter((s) => s && skillIds.includes(s.id));
+  return base + SKILL.buildSkillsPrompt(skills);
+}
+
 function maskApiKey(key) {
   const s = String(key || '');
   if (!s) return '';
@@ -367,6 +512,60 @@ function validateConfigPatch(patch, current) {
   }
   if ('includePage' in patch) next.includePage = !!patch.includePage;
   if ('autoTitle' in patch) next.autoTitle = !!patch.autoTitle;
+  if ('allowDelegation' in patch) next.allowDelegation = !!patch.allowDelegation;
+  if ('workspaceRoot' in patch) {
+    const root = FS.normalizeRoot(patch.workspaceRoot);
+    if (!root) return { ok: false, error: '工作区根目录不能为空' };
+    next.workspaceRoot = root;
+  }
+  if ('roles' in patch) {
+    if (!Array.isArray(patch.roles) || patch.roles.length > 20) {
+      return { ok: false, error: '角色数量不能超过 20 个' };
+    }
+    const roles = [];
+    const seen = new Set();
+    for (const rawRole of patch.roles) {
+      const r = SKILL.normalizeRole(rawRole);
+      if (!r.ok) return r;
+      if (seen.has(r.role.id)) return { ok: false, error: '角色 id 重复：' + r.role.id };
+      seen.add(r.role.id);
+      roles.push(r.role);
+    }
+    next.roles = roles;
+  }
+  if ('enabledSkills' in patch) {
+    if (!Array.isArray(patch.enabledSkills) || patch.enabledSkills.length > 20) {
+      return { ok: false, error: '启用的技能数量不能超过 20 个' };
+    }
+    const skills = [];
+    for (const id of patch.enabledSkills) {
+      if (!SKILL.validSkillId(id)) return { ok: false, error: '技能 id 不合法：' + String(id) };
+      if (!skills.includes(String(id))) skills.push(String(id));
+    }
+    next.enabledSkills = skills;
+  }
+  if ('mcpServers' in patch) {
+    if (!Array.isArray(patch.mcpServers) || patch.mcpServers.length > 10) {
+      return { ok: false, error: 'MCP server 数量不能超过 10 个' };
+    }
+    const servers = [];
+    const seen = new Set();
+    for (const rawServer of patch.mcpServers) {
+      const r = MCP.normalizeServerConfig(rawServer);
+      if (!r.ok) return r;
+      if (seen.has(r.config.id)) return { ok: false, error: 'MCP server id 重复：' + r.config.id };
+      seen.add(r.config.id);
+      servers.push(r.config);
+    }
+    next.mcpServers = servers;
+  }
+  if ('activeRole' in patch) {
+    const role = String(patch.activeRole || 'default').trim();
+    if (role !== 'default' && !next.roles.some((r) => r.id === role)) {
+      return { ok: false, error: '所选角色不存在' };
+    }
+    next.activeRole = role;
+  }
   if ('maxTokens' in patch) {
     const n = parseInt(patch.maxTokens, 10);
     if (!Number.isFinite(n) || n < 256 || n > 32000) {
@@ -457,6 +656,8 @@ module.exports = {
   SYSTEM_PROMPT,
   TOOL_DEFINITIONS,
   ALLOWED_TOOLS,
+  allToolDefinitions,
+  buildSystemPrompt,
   TOOL_RISK,
   TOOL_APPROVAL_TIMEOUT_MS,
   toolNeedsApproval,
