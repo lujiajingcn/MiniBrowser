@@ -19,6 +19,7 @@ const path = require('node:path');
 const { app, ipcMain, net, shell, safeStorage, BrowserWindow, dialog } = require('electron');
 const P = require('./agent-protocol.js');
 const { saveTextClip } = require('./text-clips.js');
+const PDF = require('./pdf-text.js');
 
 const CONFIG_NAME = 'agent-config.json';
 const SESSIONS_DIR = 'AgentSessions';
@@ -639,7 +640,20 @@ async function executeTool(name, args, ctrl) {
   if (name === 'read_current_page') {
     const ctx = await requestRendererContext(ctrl.win);
     if (ctx.error) return { ok: false, error: ctx.error };
-    return {
+    let pdfInfo = null;
+    // PDF（Chromium 内置阅读器）：正文画在插件画布里，DOM 里读不到，
+    // 这里交给主进程用 pdf.js 按「阅读器当前页」取文字。
+    if ((ctx.isPdf || PDF.isPdfUrl(ctx.url)) && !ctx.pageText) {
+      const pdf = await PDF.readCurrentPageText(ctx.url);
+      if (pdf.ok) {
+        ctx.pageText = pdf.text || '';
+        delete ctx.pageTextError;
+        pdfInfo = { page: pdf.page, total: pdf.total, note: pdf.note || '' };
+      } else {
+        ctx.pageTextError = pdf.error;
+      }
+    }
+    const out = {
       ok: true,
       url: String(ctx.url || ''),
       title: String(ctx.title || ''),
@@ -648,6 +662,12 @@ async function executeTool(name, args, ctrl) {
       // 正文读取失败但 URL/标题/选区仍可用时如实告知模型，避免它编造正文。
       ...(ctx.pageTextError ? { pageTextError: String(ctx.pageTextError) } : {})
     };
+    if (pdfInfo) {
+      out.pdfPage = pdfInfo.page;
+      out.pdfPages = pdfInfo.total;
+      if (pdfInfo.note) out.note = pdfInfo.note;
+    }
+    return out;
   }
   if (name === 'open_tab' || name === 'search_web') {
     const isSearch = name === 'search_web';
@@ -862,9 +882,23 @@ async function startChat(payload, win) {
 
   const session = (payload.sessionId && loadSession(payload.sessionId)) || createSession();
   const ctx = (payload && payload.context) || {};
-  const block = P.formatContextBlock(ctx, {
-    pageText: cfg.includePage ? ctx.pageText : ''
-  });
+  // PDF（Chromium 内置阅读器）：正文画在插件画布里，渲染层拿不到文字，
+  // 这里按「阅读器当前页」补齐，让「自动附带当前页」在 PDF 上同样生效。
+  let pageText = cfg.includePage ? String(ctx.pageText || '') : '';
+  const ctxOpts = { pageText };
+  if (cfg.includePage && !pageText && (ctx.isPdf || PDF.isPdfUrl(ctx.url))) {
+    const pdf = await PDF.readCurrentPageText(ctx.url);
+    if (pdf.ok) {
+      pageText = String(pdf.text || '');
+      ctxOpts.pageText = pageText;
+      if (pdf.page) ctxOpts.pdfPage = pdf.page;
+      if (pdf.total) ctxOpts.pdfPages = pdf.total;
+      if (pdf.note) ctxOpts.pdfNote = pdf.note;
+    } else if (pdf.error) {
+      ctxOpts.pageTextError = pdf.error;
+    }
+  }
+  const block = P.formatContextBlock(ctx, ctxOpts);
   session.messages.push({
     role: 'user',
     content: block + text,

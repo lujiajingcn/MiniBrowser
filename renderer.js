@@ -5676,7 +5676,10 @@ window.mbAgentHost = {
         'var x=at.length>=40?a:((c.length>at.length)?c:a);' +
         'return JSON.stringify({text:x.slice(0,20000),aLen:a.length,cLen:c.length,' +
         'bodyLen:b?b.innerHTML.length:0,ready:document.readyState,url:location.href,' +
-        'title:document.title||""});})()',
+        'title:document.title||"",' +
+        // PDF（Chromium 内置阅读器）：DOM 里只有 <embed>，正文取不到，
+        // 标记出来让主进程按「阅读器当前页」解析。
+        'isPdf:!!document.querySelector(\'embed[type="application/pdf"]\')});})()',
         false
       ).then((v) => {
         try { return JSON.parse(v || '{}'); } catch (_) { return { text: String(v || '') }; }
@@ -5693,6 +5696,8 @@ window.mbAgentHost = {
         ctx.pageTextError = '读取网页正文失败：' + r.error;
       } else {
         ctx.pageText = String((r && r.text) || '');
+        // PDF 由主进程按「阅读器当前页」解析，这里只做标记。
+        ctx.isPdf = !!(r && r.isPdf);
         // 带上诊断，便于区分「空壳页」与「有 DOM 但无文本」。
         if (!ctx.pageText) {
           ctx.pageTextError = '正文为空（DOM ' + (r && r.bodyLen || 0) +

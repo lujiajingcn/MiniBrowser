@@ -42,6 +42,8 @@ const SYSTEM_PROMPT = [
   '可用工具：read_current_page（读取当前网页正文）、search_web（用必应搜索并打开新标签）、',
   'open_tab（打开指定网址）、save_text_clip（把一段文字存入浏览器的文字收藏）。',
   '需要引用当前网页内容时，先调用 read_current_page；不要凭空编造网页里没有的内容。',
+  '当前页面是本地 PDF 时，read_current_page 与上下文里给出的是阅读器正在显示的那一页文字（会标明页码），',
+  '回答时以该页内容为准，不要臆造其它页的内容。',
   '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
   '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
   '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。'
@@ -52,7 +54,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_current_page',
-      description: '读取当前活动标签页的可见正文与页面信息。用户问“这个页面讲了什么/总结/翻译本页”时使用。',
+      description: '读取当前活动标签页的可见正文与页面信息。用户问“这个页面讲了什么/总结/翻译本页”时使用。若当前是本地 PDF，返回阅读器正在显示的那一页的文字，并带上页码。',
       parameters: { type: 'object', properties: {}, additionalProperties: false }
     }
   },
@@ -316,6 +318,9 @@ function formatContextBlock(ctx, opts) {
   if (ctx.linkTitle) lines.push('选中链接页面标题：' + String(ctx.linkTitle).slice(0, 300));
   if (ctx.linkText) lines.push('选中链接正文：\n' + truncateText(ctx.linkText, MAX_PAGE_CHARS));
   if (ctx.linkTextError) lines.push('（选中链接正文读取失败：' + String(ctx.linkTextError).slice(0, 200) + '）');
+  if (o.pdfPage) lines.push('（PDF 文档当前第 ' + o.pdfPage + ' 页' + (o.pdfPages ? '，共 ' + o.pdfPages + ' 页' : '') + '）');
+  if (o.pdfNote) lines.push('（' + String(o.pdfNote).slice(0, 200) + '）');
+  if (o.pageTextError) lines.push('（当前页面正文读取失败：' + String(o.pageTextError).slice(0, 200) + '）');
   if (o.pageText) lines.push('当前页面正文：\n' + truncateText(o.pageText, MAX_PAGE_CHARS));
   if (lines.length === 1) return '';
   return lines.join('\n') + '\n\n';
