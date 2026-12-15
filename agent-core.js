@@ -25,10 +25,16 @@ const SESSIONS_DIR = 'AgentSessions';
 const STREAM_TIMEOUT_MS = 120000;
 const TEST_TIMEOUT_MS = 20000;
 const CONTEXT_TIMEOUT_MS = 20000;
+const TITLE_TIMEOUT_MS = 15000;
+const TITLE_MAX_CHARS = 24;
+const TITLE_BACKFILL_BATCH = 12;
 
 let configCache = null;
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
+const titlingInFlight = new Set(); // 正在生成标题的 session id，避免重复请求模型
+let titleBackfillRunning = false;
+let sourceBackfillRunning = false;
 
 function configFile() {
   return path.join(app.getPath('userData'), CONFIG_NAME);
@@ -111,14 +117,20 @@ function sessionFile(id) {
 function createSession() {
   const id = 'sess-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
   const now = Date.now();
-  return { id, title: '新对话', createdAt: now, updatedAt: now, messages: [] };
+  return {
+    id, title: '新对话', titleSource: 'pending',
+    // 页面来源元数据：首条用户消息时写入；避免从 prompt 文本里反解析。
+    sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
+    createdAt: now, updatedAt: now, messages: []
+  };
 }
 
-function saveSession(session) {
+function saveSession(session, opts) {
   if (!session || !isValidSessionId(session.id)) return { ok: false, error: '无效会话 ID' };
   try {
     fs.mkdirSync(sessionsDir(), { recursive: true });
-    session.updatedAt = Date.now();
+    // 回填旧标题时不刷新 updatedAt，避免历史列表顺序被后台任务打乱。
+    if (!opts || opts.touch !== false) session.updatedAt = Date.now();
     fs.writeFileSync(sessionFile(session.id), JSON.stringify(session, null, 2), 'utf8');
     return { ok: true };
   } catch (e) {
@@ -165,6 +177,10 @@ function listSessions() {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return b.updatedAt - a.updatedAt;
   });
+  // 历史列表被读取时顺带在后台回填旧来源与旧标题，不阻塞 UI。
+  // 先回填来源，标题总结才能用页面标题/域名区分重复提问。
+  setImmediate(backfillSessionSources);
+  setImmediate(backfillSessionTitles);
   return out;
 }
 
@@ -188,6 +204,7 @@ function renameSession(id, title) {
   if (!s) return { ok: false, error: '会话不存在' };
   const t = String(title == null ? '' : title).trim().slice(0, 80) || '新对话';
   s.title = t;
+  s.titleSource = 'manual'; // 手动重命名后，自动总结永不覆盖
   const r = saveSession(s);
   return r.ok ? { ok: true, id, title: t } : r;
 }
@@ -231,6 +248,11 @@ async function deleteSessions(ids) {
 function sessionToMarkdown(s) {
   const lines = ['# ' + (s.title || '新对话'), ''];
   lines.push('> 导出时间：' + new Date().toLocaleString('zh-CN'));
+  const meta = s.sourceUrl ? s : sourceMetaFromSession(s);
+  if (meta.sourceUrl) {
+    const title = String(meta.sourceTitle || '').replace(/[\r\n]+/g, ' ').trim();
+    lines.push('> 来源页面：' + (title ? title + ' — ' : '') + '<' + meta.sourceUrl + '>');
+  }
   lines.push('');
   for (const m of (s.messages || [])) {
     if (m.role === 'user') {
@@ -332,6 +354,283 @@ function requestRendererContext(win) {
       finish({ error: '无法向页面请求上下文' });
     }
   });
+}
+
+// ---------- 会话标题自动总结 ----------
+// 新会话在首轮回答后生成标题；旧会话里由提问开头直接截断出来的标题在后台回填。
+// 手动重命名（titleSource=manual）优先级最高，自动总结永不覆盖。
+
+function firstUserText(session) {
+  const m = session && Array.isArray(session.messages)
+    ? session.messages.find((x) => x && x.role === 'user')
+    : null;
+  if (!m) return '';
+  if (m.displayText) return String(m.displayText).trim();
+  // 老数据没有 displayText 时，剥掉 [浏览器上下文] 块再取用户真正输入。
+  return String(m.content || '')
+    .replace(/^\[浏览器上下文\][\s\S]*?\n\n/, '')
+    .trim();
+}
+
+function plainText(s) {
+  return String(s == null ? '' : s)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^[>#*-]+\s*/gm, '')
+    .replace(/[*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function contextValue(content, key) {
+  const m = String(content || '').match(new RegExp('^' + key + '：(.+)$', 'm'));
+  return m ? m[1].trim() : '';
+}
+
+// URL 脱敏：去掉片段和常见鉴权/跟踪参数，保留 path 以便识别具体页面。
+function sanitizeSourceUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch (_) { return ''; }
+  if (!/^https?:$/i.test(u.protocol)) return '';
+  u.hash = '';
+  const sensitive = /^(token|access_token|auth|authorization|session|sessionid|sid|code|sig|signature|key|apikey|api_key|utm_.*)$/i;
+  for (const k of Array.from(u.searchParams.keys())) {
+    if (sensitive.test(k)) u.searchParams.delete(k);
+  }
+  return u.toString();
+}
+
+function sourceHost(raw) {
+  try { return new URL(String(raw || '')).hostname.replace(/^www\./, ''); } catch (_) { return ''; }
+}
+
+function sourceMetaFromContext(ctx) {
+  if (!ctx || typeof ctx !== 'object') return {};
+  const url = sanitizeSourceUrl(ctx.url);
+  if (!url) return {};
+  return {
+    sourceUrl: url,
+    sourceTitle: String(ctx.title || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+    sourceHost: sourceHost(url)
+  };
+}
+
+/** 从首条用户消息的上下文块里恢复来源（兼容历史会话）。 */
+function sourceMetaFromSession(session) {
+  const first = session && Array.isArray(session.messages)
+    ? session.messages.find((m) => m && m.role === 'user')
+    : null;
+  if (!first) return {};
+  const content = String(first.content || '');
+  return sourceMetaFromContext({
+    url: contextValue(content, '页面地址'),
+    title: contextValue(content, '页面标题')
+  });
+}
+
+function titleSlice(s, max) {
+  const limit = max || TITLE_MAX_CHARS;
+  const t = String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+  // 标题不能用 P.truncateText：它会追加「…（已截断）」，放在历史列表里很难看。
+  return t.length > limit ? t.slice(0, limit) : t;
+}
+
+function cleanGeneratedTitle(raw, fallback) {
+  let t = String(raw == null ? '' : raw)
+    .replace(/^\s*["'“‘「『`]+|["'”’」』`]+\s*$/g, '')
+    .replace(/^\s*(标题|会话标题|title)\s*[:：]\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[。！？!?，,；;：:、~～]+$/, '')
+    .trim();
+  t = titleSlice(t);
+  return t || fallback || '';
+}
+
+function fallbackTitle(session, question, answer) {
+  const firstUser = Array.isArray(session.messages)
+    ? session.messages.find((x) => x && x.role === 'user')
+    : null;
+  const content = firstUser ? String(firstUser.content || '') : '';
+  const pageTitle = session.sourceTitle || contextValue(content, '页面标题');
+  const url = contextValue(content, '页面地址');
+  const a = plainText(answer);
+  const sentence = a.split(/[。！？!?\n]/).map((x) => x.trim()).find((x) => x.length >= 6) || a;
+  if (sentence) return titleSlice(sentence);
+  if (pageTitle) return titleSlice(pageTitle);
+  let host = '';
+  try { host = new URL(url).hostname.replace(/^www\./, ''); } catch (_) { /* ignore */ }
+  if (host) return titleSlice(host + ' 页面分析');
+  const q = plainText(question).replace(/^(请|帮我|分析|总结|解释)[^，。：:\n]{0,6}/, '');
+  return titleSlice(q || '新对话');
+}
+
+function isQuestionDerivedTitle(session) {
+  if (!session || !Array.isArray(session.messages) || !session.messages.length) return false;
+  if (session.titleSource === 'manual' || session.titleSource === 'auto' || session.titleSource === 'pending') return false;
+  const q = firstUserText(session);
+  if (!q) return false;
+  const t = String(session.title || '').trim();
+  if (!t || t === '新对话') return true;
+  const prefix = titleSlice(q);
+  return t === prefix || q.startsWith(t) || (t.length >= 8 && prefix.startsWith(t.slice(0, 8)));
+}
+
+function callTitleModel(cfg, question, answer, source) {
+  return new Promise((resolve) => {
+    if (!cfg || !cfg.baseUrl) {
+      resolve({ ok: false, error: '未配置接口' });
+      return;
+    }
+    let req;
+    try {
+      const headers = { 'content-type': 'application/json' };
+      if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
+      req = net.request({
+        url: String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions',
+        method: 'POST',
+        headers
+      });
+    } catch (e) {
+      resolve({ ok: false, error: (e && e.message) || String(e) });
+      return;
+    }
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try { req.abort(); } catch (_) { /* ignore */ }
+      finish({ ok: false, error: '标题生成超时（15 秒）' });
+    }, TITLE_TIMEOUT_MS);
+    let raw = '';
+    req.on('response', (res) => {
+      res.on('data', (c) => {
+        raw += c.toString('utf8');
+        if (raw.length > 20000) raw = raw.slice(0, 20000);
+      });
+      res.on('end', () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          finish({ ok: false, error: 'HTTP ' + res.statusCode });
+          return;
+        }
+        try {
+          const obj = JSON.parse(raw);
+          const c = obj && obj.choices && obj.choices[0];
+          const text = c ? ((c.message && c.message.content) || c.text || '') : '';
+          finish({ ok: true, text: String(text) });
+        } catch (_) {
+          finish({ ok: false, error: '返回体不是合法 JSON' });
+        }
+      });
+      res.on('error', (e) => finish({ ok: false, error: (e && e.message) || String(e) }));
+    });
+    req.on('error', (e) => finish({ ok: false, error: (e && e.message) || String(e) }));
+    const system = '你是会话标题生成器。只输出一个简短中文标题，不超过16个汉字，概括这段对话的主题。不要照抄用户提问的开头，不要引号、编号、解释或标点。若提供来源页面，可用它区分不同对话，但标题主体仍是问答内容。';
+    const sourceHint = source && (source.sourceTitle || source.sourceHost)
+      ? '\n\n来源页面：' + [source.sourceTitle, source.sourceHost].filter(Boolean).join('（') + (source.sourceHost ? '）' : '')
+      : '';
+    const user = '用户问题：\n' + P.truncateText(question, 600) + '\n\n助手回答：\n' + P.truncateText(answer, 800) + sourceHint;
+    req.write(JSON.stringify({
+      model: cfg.model,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      stream: false,
+      temperature: 0.3,
+      max_tokens: 32
+    }));
+    req.end();
+  });
+}
+
+async function generateSessionTitle(session, cfg, opts) {
+  if (!session || !isValidSessionId(session.id)) return null;
+  if (titlingInFlight.has(session.id)) return null;
+  titlingInFlight.add(session.id);
+  try {
+    const fresh = loadSession(session.id) || session;
+    if (fresh.titleSource === 'manual' || fresh.titleSource === 'auto') return null;
+    const question = firstUserText(fresh);
+    const answerMsg = [...fresh.messages].reverse().find((m) => m && m.role === 'assistant' && m.content);
+    const answer = plainText(answerMsg && answerMsg.content).slice(0, 1000);
+    if (!question && !answer) return null;
+    let title = '';
+    if (!opts || !opts.localOnly) {
+      const r = await callTitleModel(cfg || loadConfig(), question, answer, fresh);
+      if (r.ok) title = cleanGeneratedTitle(r.text, '');
+    }
+    if (!title) title = cleanGeneratedTitle(fallbackTitle(fresh, question, answer), '新对话');
+    const cur = loadSession(session.id) || fresh;
+    if (cur.titleSource === 'manual' || cur.titleSource === 'auto') return null;
+    cur.title = title;
+    cur.titleSource = 'auto';
+    cur.titleAutoAt = Date.now();
+    saveSession(cur, { touch: false });
+    return title;
+  } catch (_) {
+    return null;
+  } finally {
+    titlingInFlight.delete(session.id);
+  }
+}
+
+function broadcastTitleEvent(sessionId, title) {
+  const payload = { type: 'title', sessionId, title };
+  for (const win of BrowserWindow.getAllWindows()) sendToRenderer(win, 'mb-agent-event', payload);
+}
+
+async function backfillSessionSources() {
+  if (sourceBackfillRunning) return;
+  sourceBackfillRunning = true;
+  try {
+    let names = [];
+    try { names = fs.readdirSync(sessionsDir()); } catch (_) { return; }
+    for (const name of names) {
+      if (!/\.json$/i.test(name)) continue;
+      const s = loadSession(name.replace(/\.json$/i, ''));
+      if (!s || s.sourceScanned) continue;
+      s.sourceScanned = true;
+      const meta = sourceMetaFromSession(s);
+      if (meta.sourceUrl) Object.assign(s, meta);
+      saveSession(s, { touch: false });
+    }
+  } catch (_) {
+    /* 后台回填失败不影响任何前台功能 */
+  } finally {
+    sourceBackfillRunning = false;
+  }
+}
+
+async function backfillSessionTitles() {
+  if (titleBackfillRunning) return;
+  titleBackfillRunning = true;
+  try {
+    const cfg = loadConfig();
+    const local = /^https?:\/\/(localhost|127\.0\.0\.1)(:|$)/i.test(cfg.baseUrl || '');
+    if (!cfg.baseUrl || (!cfg.apiKey && !local)) return;
+    let names = [];
+    try { names = fs.readdirSync(sessionsDir()); } catch (_) { return; }
+    let done = 0;
+    for (const name of names) {
+      if (!/\.json$/i.test(name)) continue;
+      const s = loadSession(name.replace(/\.json$/i, ''));
+      if (!isQuestionDerivedTitle(s)) continue;
+      const title = await generateSessionTitle(s, cfg, { touch: false });
+      if (title) {
+        done++;
+        broadcastTitleEvent(s.id, title);
+      }
+      if (done >= TITLE_BACKFILL_BATCH) break;
+    }
+  } catch (_) {
+    /* 后台回填失败不影响任何前台功能 */
+  } finally {
+    titleBackfillRunning = false;
+  }
 }
 
 // ---------- 工具白名单执行 ----------
@@ -565,8 +864,11 @@ async function startChat(payload, win) {
     displayText: text,
     at: Date.now()
   });
-  const userCount = session.messages.filter((m) => m.role === 'user').length;
-  if (userCount === 1) session.title = text.slice(0, 24);
+  // 只在首条消息记录来源；后续追问不覆盖，导出时可直接引用。
+  const userCount = session.messages.filter((m) => m && m.role === 'user').length;
+  if (userCount === 1 && !session.sourceUrl) Object.assign(session, sourceMetaFromContext(ctx));
+  session.sourceScanned = true;
+  // 标题不再直接用提问开头（快捷提问会造成大量重复标题）；首轮回答完成后再总结。
   trimHistory(session);
   saveSession(session);
 
@@ -578,6 +880,13 @@ async function startChat(payload, win) {
     .then((finalText) => {
       saveSession(session);
       emit(ctrl, { type: 'done', requestId, sessionId: session.id, text: finalText });
+      const needsTitle = !session.title || session.title === '新对话' || session.titleSource === 'question';
+      if (needsTitle && String(finalText || '').trim()) {
+        // 不阻塞回答：模型总结失败时会用页面标题/回答首句做本地兜底。
+        generateSessionTitle(session, cfg).then((title) => {
+          if (title) emit({ win }, { type: 'title', sessionId: session.id, title });
+        }).catch(() => {});
+      }
     })
     .catch((e) => {
       saveSession(session);
@@ -756,6 +1065,14 @@ module.exports = {
   sessionToMarkdown,
   createSession,
   isValidSessionId,
+  firstUserText,
+  isQuestionDerivedTitle,
+  cleanGeneratedTitle,
+  sanitizeSourceUrl,
+  sourceMetaFromSession,
+  generateSessionTitle,
+  backfillSessionSources,
+  backfillSessionTitles,
   startChat,
   stopChat,
   testConfig,

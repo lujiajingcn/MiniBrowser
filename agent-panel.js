@@ -564,6 +564,8 @@
   }
 
   function onAgentEvent(ev) {
+    // 标题可能在回答完成后才总结出来，不绑定 requestId；收到就刷新历史列表。
+    if (ev && ev.type === 'title') { refreshSessions(); return; }
     if (!ev || !ev.requestId || ev.requestId !== streamingId) return;
     const target = answerEl;
     if (ev.type === 'status') {
