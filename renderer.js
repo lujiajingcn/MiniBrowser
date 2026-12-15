@@ -1285,7 +1285,15 @@ function showPageContextMenu(x, y) {
   // 无框模式下工具栏隐藏，右键菜单是打开本地文件的备用入口。
   item('打开本地文件…', () => { openLocalFile(); });
   divider();
-  item('开发者工具', () => {
+  item('开发者工具（应用，查看智能体日志）', () => {
+    if (window.electronAPI && window.electronAPI.openHostDevTools) {
+      window.electronAPI.openHostDevTools();
+      toast('已打开应用开发者工具（Console 可看 [mb] 智能体日志）');
+    } else {
+      toast('开发者工具桥接未就绪，请重启应用');
+    }
+  });
+  item('开发者工具（当前网页）', () => {
     const wv = activeWebview();
     if (wv) wv.openDevTools();
   });
@@ -1322,6 +1330,16 @@ function showSelectionContextMenu(x, y, payload) {
   const text = String((payload && payload.selection) || '');
   const url = String((payload && payload.pageUrl) || '');
   const title = String((payload && payload.pageTitle) || '');
+  // 选中文字所在链接（如信息流里的文章标题），与「当前网页 URL」分开标注。
+  // 双保险：优先用「选区所在链接」；若提取不到（很多 SPA 卡片的选区不在 <a> 下），
+  // 退回「右键落点所在链接」——用户是选中文字后就近右键，落点通常仍在标题卡片内。
+  const linkUrl = String((payload && payload.link && payload.link.url) || '');
+  const selectionUrl = String((payload && payload.selectionUrl) || linkUrl || '');
+  console.log('[mb] 来源链接提取', {
+    selectionUrl: (payload && payload.selectionUrl) || '',
+    linkUrl,
+    used: selectionUrl
+  });
   contextMenuList.innerHTML = '';
 
   function item(label, action, opts) {
@@ -1368,9 +1386,12 @@ function showSelectionContextMenu(x, y, payload) {
     }
   });
   // 选中内容直接送进左侧智能体：面板会把问题预填好并带上选区，用户确认后再发送。
+  // 同时带上「当前网页 URL」与「选中文字所在链接 URL」，让模型知道这段文字的出处。
   if (text.trim()) {
-    item('在智能体中解释选中内容', () => {
-      if (window.mbAgentAsk) window.mbAgentAsk(text, { url, title });
+    const meta = { url, title, selectionUrl };
+    const hasSource = !!(url || selectionUrl);
+    item('在智能体中解释选中内容' + (hasSource ? '（附带来源链接）' : ''), () => {
+      if (window.mbAgentAsk) window.mbAgentAsk(text, meta);
       else toast('智能体面板尚未就绪');
     });
   }
@@ -1785,8 +1806,16 @@ bookmarkBtn.addEventListener('click', (e) => {
   toggleBookmark();
 });
 devtoolsBtn.addEventListener('click', () => {
-  const wv = activeWebview();
-  if (wv) wv.openDevTools();
+  // 打开宿主窗口 DevTools：侧边栏 / 智能体的日志（来源链接提取、链接正文轮询等）
+  // 都输出在这里。原先打开 <webview> 网页 DevTools 的做法在无框/焦点位于网页时常无反应。
+  if (window.electronAPI && window.electronAPI.openHostDevTools) {
+    window.electronAPI.openHostDevTools();
+    toast('已打开应用开发者工具（Console 可看 [mb] 智能体日志）');
+  } else {
+    // 降级：环境未提供宿主通道时，仍尝试打开网页 DevTools。
+    const wv = activeWebview();
+    if (wv) wv.openDevTools();
+  }
 });
 videoDlBtn.addEventListener('click', () => {
   requestAndDownloadVideo();
@@ -5307,7 +5336,12 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
 (function syncChromeHeight() {
   const root = document.documentElement;
   const webviewContainer = document.getElementById('webview-container');
+  // 前几项是 CSS 选择器字符串，必须先 querySelector 转成 Element；
+  // 直接把字符串传给 ResizeObserver.observe() 会抛 TypeError 并中断整个
+  // renderer.js（mbAgentHost 等后续初始化全部不执行）。这里统一转成元素，
+  // 并过滤掉找不到的节点。
   const anchors = ['.toolbar', '#bookmarks-bar', '#tab-bar', webviewContainer]
+    .map((s) => (typeof s === 'string' ? document.querySelector(s) : s))
     .filter(Boolean);
   if (!webviewContainer || !anchors.length) return;
 
@@ -5331,8 +5365,16 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
   update();
   window.addEventListener('resize', update);
   if (typeof ResizeObserver !== 'undefined') {
-    const ro = new ResizeObserver(update);
-    anchors.forEach((el) => ro.observe(el));
+    try {
+      const ro = new ResizeObserver(update);
+      anchors.forEach((el) => {
+        // 双保险：即便某个 anchor 不是有效 Element 也不能让 observe 抛错，
+        // 否则会中断整个 renderer.js 后续初始化（mbAgentHost 就在这里之后）。
+        if (el && typeof el.nodeType === 'number') {
+          try { ro.observe(el); } catch (_) { /* 忽略单个非法 anchor */ }
+        }
+      });
+    } catch (_) { /* ResizeObserver 不可用时静默降级 */ }
   }
 })();
 
@@ -5384,28 +5426,236 @@ if (window.electronAPI && window.electronAPI.onVideoSniffUpdated) {
 // ---------- 智能体宿主桥 ----------
 // agent-panel.js 在 renderer.js 之后加载，只通过这两个方法与浏览器本体交互：
 // 网页正文必须从 guest 进程取（宿主 DOM 读不到 webview 内部），开标签则复用既有 createTab。
+// 读取正文的内部超时：远小于主进程 CONTEXT_TIMEOUT_MS，确保渲染层一定先回传，
+// 不会让主进程干等到总超时。webview 繁忙/跨域/仍在加载时 executeJavaScript 可能
+// 长时间不 resolve，竞速到点即放弃正文，但仍把 URL/标题/选区交回去。
+const AGENT_PAGE_READ_MS = 6000;
+// 读取「选中文字所在链接」是新开一个隐藏 webview 加载整页，比读已加载的当前页慢，
+// 给到 12 秒总预算；失败/超时都降级为「无正文」，不影响模型基于选区本身回答。
+const AGENT_LINK_READ_MS = 12000;
+
+/**
+ * 用临时隐藏 webview 读取指定 URL 的正文（不进标签系统、不挂业务 preload）。
+ * 之所以不复用当前 webview：选中文字所在链接往往不是当前页，且知乎等站点需要
+ * JS 渲染 + 登录态，用 net.request 拿 HTML 会是空壳；隐藏 webview 共享 session，
+ * 能拿到登录后渲染好的正文。
+ * @param {string} rawUrl
+ * @returns {Promise<{url:string,title:string,text:string,error?:string}>}
+ */
+function readUrlViaHiddenWebview(rawUrl) {
+  const url = String(rawUrl || '');
+  if (!/^https?:\/\//i.test(url)) {
+    console.log('[mb] readUrl 结束', { reason: '非http链接', url, textLen: 0, error: '非 http(s) 链接' });
+    return Promise.resolve({ url, title: '', text: '', error: '非 http(s) 链接' });
+  }
+  return new Promise((resolve) => {
+    let wv = null;
+    let done = false;
+    let timer = null;
+    let settleTimer = null;
+    let lastRead = null; // 最后一次轮询读到的 {url,title,text}，超时时作为降级结果
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (settleTimer) clearInterval(settleTimer);
+      if (wv) {
+        try { if (wv.parentNode) wv.parentNode.removeChild(wv); } catch (_) {}
+        wv = null;
+      }
+    };
+    const finish = (value, reason) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      const final = value || { url, title: '', text: '' };
+      // 无条件日志：无论从哪条分支结束，都能看到真实返回值，避免「预读结果为空
+      // 但没有任何内部日志」这种无法定位的情况。reason 由调用方标注来源。
+      console.log('[mb] readUrl 结束', {
+        reason: reason || 'unknown',
+        url: final.url,
+        textLen: final.text ? final.text.length : 0,
+        error: final.error || ''
+      });
+      resolve(final);
+    };
+    try {
+      wv = document.createElement('webview');
+      wv.className = 'webview agent-hidden-webview';
+      // 必须用与正常标签页完全相同的 UA：知乎等站点对 Electron 默认 UA（含 Electron/x）
+      // 会返回空壳或验证页。登录态本身共享默认 session，问题出在 UA 识别。
+      wv.useragent = WEBVIEW_UA;
+      // 刻意不设 preload：避免业务 preload 拦截导航/新窗口/视频上报干扰纯读取。
+      // 关键：不能用 display:none —— 知乎这类 SPA 在无布局状态下 body.innerText 为空。
+      // 改为「移出屏幕但保留尺寸」，guest 页仍有正常布局，innerText 能拿到渲染后的正文。
+      wv.style.cssText =
+        'position:absolute!important;left:-10000px!important;top:0!important;' +
+        'width:1200px!important;height:900px!important;opacity:0!important;' +
+        'pointer-events:none!important;z-index:-1!important;';
+
+      // 读一次正文。
+      // 关键修正（真实知乎复现得出）：不能用「innerText/textContent 取更长者」——
+      // 知乎的反爬/错误页（如「你似乎来到了没有知识存在的荒原」）里 textContent 含
+      // 大段 <script> 的 JSON（fetchRoot 等），远长于可见文本，取更长者会把脚本垃圾
+      // 当正文返回。改为：以 innerText 为主；textContent 兜底前先移除 script/style 节点。
+      // 并识别反爬/登录墙页面，直接判为无效，等真实正文或超时给出明确错误。
+      const readOnce = async () => {
+        if (done || !wv || typeof wv.executeJavaScript !== 'function') return;
+        try {
+          const r = await wv.executeJavaScript(
+            '(function(){' +
+            'var t=(document.title||"");var b=document.body;' +
+            'var a=b&&b.innerText?b.innerText:"";' +
+            'var c="";' +
+            'if(b&&b.textContent){' +
+            '  var clone=b.cloneNode(true);' +
+            '  var bad=clone.querySelectorAll("script,style,noscript,template");' +
+            '  for(var i=0;i<bad.length;i++){try{bad[i].parentNode.removeChild(bad[i]);}catch(e){}}' +
+            '  c=clone.textContent||"";' +
+            '}' +
+            'var x=a.length>=c.length?a:c;' +
+            'return JSON.stringify({title:t,text:x.slice(0,20000),url:location.href,' +
+            'ready:document.readyState,bodyLen:b?b.innerHTML.length:0,' +
+            'aLen:a.length,cLen:c.length});})()',
+            false
+          );
+          const obj = JSON.parse(r || '{}');
+          const text = String(obj.text || '');
+          const title = String(obj.title || '');
+          const one = { url: String(obj.url || url), title, text };
+          // 反爬/登录墙/错误页特征：命中即视为无效正文，不提前结束。
+          const blockSignals = [
+            '你似乎来到了没有知识存在的荒原', '没有知识存在的荒原',
+            '自动跳转至回答所在的问题页', '登录知乎，您可以享受以下权益'
+          ];
+          const blocked = blockSignals.some((s) => title.indexOf(s) >= 0 || text.indexOf(s) >= 0);
+          // 用 console.log（Info 级别）：console.debug 属 Verbose，会被 DevTools 默认
+          // 的 "Default levels" 过滤掉，用户看不到，等于没有诊断。
+          // 节流：状态未变化时不重复打印，避免 12 秒内刷出几十条相同日志。
+          const pollKey = [one.url, one.title, text.length, obj.bodyLen, blocked].join('|');
+          if (readOnce.lastKey !== pollKey) {
+            readOnce.lastKey = pollKey;
+            console.log('[mb] 链接正文轮询', {
+              url: one.url,
+              title: one.title,
+              textLen: text.length,
+              bodyLen: obj.bodyLen,
+              ready: obj.ready,
+              aLen: obj.aLen,
+              cLen: obj.cLen,
+              blocked
+            });
+          }
+          if (blocked) return; // 等真实内容；超时分支会给出明确错误
+          // 记录最长的一次结果，超时/未达阈值时用它降级，而不是直接返回空。
+          if (!lastRead || text.length > lastRead.text.length) lastRead = one;
+          // 拿到像样的正文就提前结束（>=200 字，避免把导航壳当正文）。
+          if (text.length >= 200) finish(one, '正文达标');
+        } catch (e) {
+          // 打印首次错误，便于区分「页面尚未就绪」与「executeJavaScript 真失败」。
+          if (!readOnce.firstErr) {
+            readOnce.firstErr = true;
+            console.log('[mb] 链接正文轮询首次读取异常', (e && e.message) || String(e));
+          }
+          /* 页面尚未就绪，下一次轮询再试 */
+        }
+      };
+
+      wv.addEventListener('did-finish-load', () => {
+        console.log('[mb] 隐藏 webview 已加载完成', { url, title: '' });
+        // SPA 首屏后正文可能是异步渲染的：先立即读一次，之后每 700ms 轮询，
+        // 取到足够正文即结束；否则一直轮询到总超时，用最后一次读到的内容。
+        readOnce();
+        settleTimer = setInterval(readOnce, 700);
+      });
+      wv.addEventListener('did-fail-load', (ev) => {
+        if (ev && ev.errorCode === -3) return; // ERR_ABORTED，忽略
+        console.log('[mb] 隐藏 webview 加载失败', { url, code: ev && ev.errorCode, desc: ev && ev.errorDescription });
+        finish({ url, title: '', text: '', error: '链接加载失败（' + ((ev && ev.errorDescription) || '未知') + '）' }, '加载失败');
+      });
+      (container || document.body).appendChild(wv);
+      wv.src = url;
+      timer = setTimeout(() => {
+        if (lastRead && lastRead.text) {
+          // 轮询期间读到了一些内容（可能不足 200 字），总比空强，仍交给模型。
+          finish(lastRead, '超时-有部分正文');
+        } else {
+          finish({
+            url,
+            title: '',
+            text: '',
+            error: '读取链接正文超时（' + (AGENT_LINK_READ_MS / 1000) + ' 秒，页面可能需登录或拦截了自动访问）'
+          }, '超时-无正文');
+        }
+      }, AGENT_LINK_READ_MS);
+    } catch (e) {
+      finish({ url, title: '', text: '', error: '创建读取视图失败：' + ((e && e.message) || String(e)) }, '创建失败');
+    }
+  });
+}
+
 window.mbAgentHost = {
   getContext: async () => {
     const tab = activeTab();
     const wv = activeWebview();
+    const meta = window.mbAgentPendingMeta || {};
     const ctx = {
-      url: tab ? String(tab.url || '') : '',
-      title: tab ? String(tab.title || '') : '',
+      url: String(meta.url || (tab ? tab.url : '') || ''),
+      title: String(meta.title || (tab ? tab.title : '') || ''),
+      selectionUrl: String(meta.selectionUrl || ''),
       selection: String(window.mbAgentPendingSelection || ''),
       pageText: ''
     };
-    if (!wv || typeof wv.executeJavaScript !== 'function') return ctx;
+    if (!wv || typeof wv.executeJavaScript !== 'function') {
+      ctx.pageTextError = '当前标签没有可读取的网页视图';
+      return ctx;
+    }
+    let timer = null;
+    const guard = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ __timeout: true }), AGENT_PAGE_READ_MS);
+    });
     try {
-      const text = await wv.executeJavaScript(
-        '(function(){var b=document.body;return b&&b.innerText?b.innerText.slice(0,20000):"";})()',
+      // 与隐藏 webview 读取保持一致：innerText 与 textContent 取更长者。
+      // SPA（知乎等）在无布局/不可见/虚拟列表状态下 body.innerText 可能为空，
+      // 此时 textContent 能拿到原始文本——之前这里只读 innerText，导致明明
+      // 渲染了内容的知乎首页也被判成「正文为空」。
+      const read = wv.executeJavaScript(
+        '(function(){var b=document.body;' +
+        'var a=b&&b.innerText?b.innerText:"";' +
+        'var c=b&&b.textContent?b.textContent:"";' +
+        'var x=a.length>=c.length?a:c;' +
+        'return JSON.stringify({text:x.slice(0,20000),aLen:a.length,cLen:c.length,' +
+        'bodyLen:b?b.innerHTML.length:0,ready:document.readyState,url:location.href,' +
+        'title:document.title||""});})()',
         false
-      );
-      ctx.pageText = String(text || '');
+      ).then((v) => {
+        try { return JSON.parse(v || '{}'); } catch (_) { return { text: String(v || '') }; }
+      }).catch((e) => ({ error: (e && e.message) || String(e) }));
+      const r = await Promise.race([read, guard]);
+      console.log('[mb] 当前页正文读取', {
+        url: r && r.url, aLen: r && r.aLen, cLen: r && r.cLen,
+        bodyLen: r && r.bodyLen, ready: r && r.ready,
+        textLen: r && r.text ? r.text.length : 0, error: r && r.error
+      });
+      if (r && r.__timeout) {
+        ctx.pageTextError = '读取网页正文超时（' + (AGENT_PAGE_READ_MS / 1000) + ' 秒，页面可能仍在加载或较繁忙）';
+      } else if (r && r.error) {
+        ctx.pageTextError = '读取网页正文失败：' + r.error;
+      } else {
+        ctx.pageText = String((r && r.text) || '');
+        // 带上诊断，便于区分「空壳页」与「有 DOM 但无文本」。
+        if (!ctx.pageText) {
+          ctx.pageTextError = '正文为空（DOM ' + (r && r.bodyLen || 0) +
+            ' 字符，innerText ' + (r && r.aLen || 0) + '，textContent ' + (r && r.cLen || 0) +
+            '，ready=' + ((r && r.ready) || '?') + '）';
+        }
+      }
     } catch (_) {
-      /* 跨域/未就绪的页面读不到正文，保留 URL 与标题 */
+      ctx.pageTextError = '读取网页正文失败';
+    } finally {
+      if (timer) clearTimeout(timer);
     }
     return ctx;
   },
+  readUrl: (url) => readUrlViaHiddenWebview(url),
   openTab: (url) => {
     const safe = String(url || '');
     if (/^https?:\/\//i.test(safe)) createTab(safe);

@@ -108,6 +108,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createWindow: (url) => ipcRenderer.send('mb-create-window', url),
   // 无边框窗口控制：action = 'min' | 'max' | 'close'
   windowControl: (action) => ipcRenderer.send('mb-win-control', action),
+  // 打开宿主窗口的开发者工具（看侧边栏/智能体日志；区别于 <webview> 网页的 DevTools）
+  openHostDevTools: () => ipcRenderer.send('mb-open-host-devtools'),
   // 「钉在桌面」：窗口置顶但不抢焦点（类似 QQ 截图的「钉在桌面」）。
   // on 省略时表示切换；返回值是设置后的实际状态（以主进程为准）。
   setPinned: (on) => ipcRenderer.invoke('mb-pin-window', on),

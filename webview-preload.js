@@ -175,15 +175,46 @@ const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPa
  *    维持既有边界（不为此放宽主进程的 nodeIntegrationInSubFrames）。
  */
 
-// 跨世界安全地定位事件路径上的第一个 <a href>
+// 跨世界安全地定位事件路径上的第一个可用链接元素。
 function findAnchor(path) {
   if (!path) return null;
   for (let i = 0; i < path.length; i++) {
     const el = path[i];
     if (!el || el.nodeType !== 1) continue; // 只要元素节点
-    if (el.tagName === 'A' && el.href) return el;
+    if (el.tagName === 'A' && hrefOfAnchor(el)) return el;
   }
   return null;
+}
+
+// 从一个 <a> 元素里取出可用的绝对 http(s) 链接。
+// 知乎等信息流卡片常见三种形态，单靠 a.href 会漏掉后两种：
+//   1) <a href="/question/123">…</a>          —— 标准 href
+//   2) <a href="javascript:;" data-href="…"> —— href 占位，真实地址在 data-*
+//   3) <a data-url="…">…</a>                  —— 无 href，靠 JS 事件跳转
+// 这里按顺序尝试，并用 shouldOpenNewTab 过滤掉锚点/非 web 协议。
+function hrefOfAnchor(a) {
+  if (!a || a.nodeType !== 1 || a.tagName !== 'A') return '';
+  let attrs;
+  try {
+    attrs = ['href', 'data-href', 'data-url', 'data-link', 'data-target-url']
+      .map((n) => a.getAttribute && a.getAttribute(n));
+  } catch (_) {
+    attrs = [];
+  }
+  for (const raw of attrs) {
+    if (!raw) continue;
+    const s = String(raw).trim();
+    if (!s || s === '#' || /^(javascript:|about:|tel:|mailto:)/i.test(s)) continue;
+    try {
+      const u = new URL(s, location.href);
+      if (!/^https?:$/i.test(u.protocol)) continue;
+      if (!shouldOpenNewTab(u.href)) continue;
+      return u.href;
+    } catch (_) {
+      /* 非法 href，试下一个属性 */
+    }
+  }
+  return '';
 }
 
 // 判断一个 href 是否应在「新标签页」打开
@@ -216,6 +247,75 @@ function emitNewWindow(url, details = {}) {
 
 function normalizeHref(href) {
   return det.normalizeUrl(href, location.href);
+}
+
+// 从当前选区反查其所在链接的 URL。
+// 与 findAnchor(e.composedPath()) 的区别：findAnchor 看的是「右键落点」所在的 <a>；
+// 用户拖选一段文字时落点未必在链接上（比如从标题文字中间拖到末尾），
+// 而「选中文字的 URL」要看选区自身落在哪个 <a> 里。
+// 取 range 的起止节点与公共祖先，逐个向上找最近且带 href 的 <a>。
+function findAnchorInSelection(sel) {
+  if (!sel || typeof sel.getRangeAt !== 'function' || sel.rangeCount === 0) return null;
+  let range;
+  try {
+    range = sel.getRangeAt(0);
+  } catch (_) {
+    return null;
+  }
+  if (sel.isCollapsed) return null;
+  const nodes = [range.startContainer, range.endContainer, range.commonAncestorContainer];
+  // 第一优先：从选区起止节点 / 公共祖先向上找带可用链接的 <a>
+  for (const node of nodes) {
+    if (!node) continue;
+    let el = node.nodeType === 1 ? node : node.parentElement;
+    while (el) {
+      if (el.tagName === 'A' && hrefOfAnchor(el)) return el;
+      el = el.parentElement;
+    }
+  }
+  // 兜底：很多信息流卡片是「整卡可点」或标题用 JS 跳转——选区文字所在元素下
+  // 没有可用 <a>，但同一内容卡片里有指向原文的链接。按「锚文本与选区文字重叠」
+  // 优先匹配，避免误取到导航/头像等无关链接。
+  let selText = '';
+  try {
+    selText = sel.toString().replace(/\s+/g, ' ').trim();
+  } catch (_) {
+    /* ignore */
+  }
+  let box = range.commonAncestorContainer;
+  box = box && box.nodeType === 1 ? box : box && box.parentElement;
+  let hops = 0;
+  // 绝不遍历到 body/html：否则会把整页第一个链接误当成这段文字的来源。
+  while (box && hops < 5 && box !== document.body && box !== document.documentElement) {
+    if (typeof box.querySelectorAll === 'function') {
+      const anchors = [];
+      const all = box.querySelectorAll('a');
+      for (const a of all) {
+        if (hrefOfAnchor(a)) anchors.push(a);
+      }
+      // 优先：锚文本与选区互相包含 / 共享足够长的子串（>= 8 字）
+      if (selText) {
+        for (const a of anchors) {
+          const aText = (a.textContent || '').replace(/\s+/g, ' ').trim();
+          if (aText && (aText.indexOf(selText) >= 0 || selText.indexOf(aText) >= 0)) return a;
+          if (aText.length >= 8 && selText.length >= 8 && selText.indexOf(aText.slice(0, 8)) >= 0) return a;
+        }
+        // 次选：内容卡片里恰好只有一个有效链接（常见于空文本覆盖层 <a>），
+        // 视为该卡片的来源；多链接时不猜，避免误取导航/头像链接。
+        if (anchors.length === 1) return anchors[0];
+      }
+    }
+    box = box.parentElement;
+    hops++;
+  }
+  return null;
+}
+
+// 选中文字所在链接的绝对 URL（无则空串）。
+function selectionLinkUrl(sel) {
+  const a = findAnchorInSelection(sel);
+  if (!a) return '';
+  return hrefOfAnchor(a);
 }
 
 // 判断橡皮擦是否正在页面主世界工作。
@@ -338,25 +438,30 @@ function onContextMenuInner(e) {
   }
   const a = findAnchor(e.composedPath());
   let link = null;
-  if (a && a.href) {
-    const url = normalizeHref(a.href);
-    if (shouldOpenNewTab(url)) {
+  if (a) {
+    const url = hrefOfAnchor(a);
+    if (url) {
       link = { url, text: (a.textContent || '').trim().slice(0, 80) };
     }
   }
   let selection = '';
+  let selectionUrl = '';
   try {
     const sel = window.getSelection && window.getSelection();
     // 选中文字要用于「收藏为 JSON」，不能再截到 200 字；上限与主进程 MAX_TEXT_LEN 对齐。
     selection = sel ? sel.toString().slice(0, 200000) : '';
+    // 选中文字所在链接（如信息流里的文章标题），供智能体上下文标注来源。
+    selectionUrl = selectionLinkUrl(sel);
   } catch (_) {
     selection = '';
+    selectionUrl = '';
   }
   ipcRenderer.sendToHost('mb-context-menu', {
     x: e.clientX,
     y: e.clientY,
     link,
     selection,
+    selectionUrl,
     // 页面来源信息随右键一起带给外壳，收藏时写进 JSON 便于日后辨认出处
     pageUrl: (typeof location !== 'undefined' && location.href) || '',
     pageTitle: (typeof document !== 'undefined' && document.title) || ''

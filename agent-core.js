@@ -24,7 +24,7 @@ const CONFIG_NAME = 'agent-config.json';
 const SESSIONS_DIR = 'AgentSessions';
 const STREAM_TIMEOUT_MS = 120000;
 const TEST_TIMEOUT_MS = 20000;
-const CONTEXT_TIMEOUT_MS = 8000;
+const CONTEXT_TIMEOUT_MS = 20000;
 
 let configCache = null;
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
@@ -220,7 +220,14 @@ function requestRendererContext(win) {
   return new Promise((resolve) => {
     const token = 'ctx-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     let done = false;
-    const timer = setTimeout(() => finish({ error: '读取当前页面超时' }), CONTEXT_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      // 渲染层整体卡死才会走到这里（正常繁忙由其内部竞速降级提前回传）。
+      // 不再直接判工具失败：带上说明交给模型，让它提示用户而非直接放弃。
+      finish({
+        url: '', title: '', selection: '', pageText: '',
+        pageTextError: '读取当前页面超时（' + (CONTEXT_TIMEOUT_MS / 1000) + ' 秒，页面可能仍在加载或较繁忙）'
+      });
+    }, CONTEXT_TIMEOUT_MS);
     function finish(value) {
       if (done) return;
       done = true;
@@ -246,7 +253,9 @@ async function executeTool(name, args, ctrl) {
       url: String(ctx.url || ''),
       title: String(ctx.title || ''),
       selection: P.truncateText(ctx.selection || '', P.MAX_SELECTION_CHARS),
-      pageText: P.truncateText(ctx.pageText || '', P.MAX_PAGE_CHARS)
+      pageText: P.truncateText(ctx.pageText || '', P.MAX_PAGE_CHARS),
+      // 正文读取失败但 URL/标题/选区仍可用时如实告知模型，避免它编造正文。
+      ...(ctx.pageTextError ? { pageTextError: String(ctx.pageTextError) } : {})
     };
   }
   if (name === 'open_tab' || name === 'search_web') {
@@ -613,11 +622,12 @@ function setupAgent() {
   });
   ipcMain.handle('mb-agent-stop', (_e, requestId) => stopChat(requestId));
 
-  ipcMain.handle('mb-agent-context-response', (_e, payload) => {
+  // 渲染层用 ipcRenderer.send 回传（fire-and-forget），这里必须用 ipcMain.on 接收。
+  // 曾用 ipcMain.handle 接收，与 send 不匹配 → 回传永远丢失 → 读取当前页面必超时。
+  ipcMain.on('mb-agent-context-response', (_e, payload) => {
     const token = payload && payload.token;
     const cb = pendingContext.get(token);
     if (cb) cb(payload.payload || {});
-    return !!cb;
   });
 
   app.on('before-quit', () => {

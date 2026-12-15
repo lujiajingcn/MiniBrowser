@@ -624,6 +624,26 @@ app.whenReady().then(() => {
     }
   });
 
+  // 打开「宿主窗口」的开发者工具（区别于 <webview> 网页自己的 DevTools）。
+  // 智能体 / 侧边栏的日志（如来源链接提取、链接正文轮询）都输出在宿主渲染进程，
+  // 必须开这个才能看到。用 dock（嵌在主窗口内）模式，具体原因见下方 openDevTools 处注释。
+  ipcMain.on('mb-open-host-devtools', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || !win.webContents || win.webContents.isDestroyed()) return;
+    try {
+      const wc = win.webContents;
+      // 用 dock 模式（嵌在主窗口内），与 <webview> 的 openDevTools() 默认行为一致。
+      // 不要用 mode:'detach'/'undocked'：主窗口是 transparent + frameless，
+      // 实测这两种模式下 isDevToolsOpened() 会变成 true，但独立 DevTools 窗口
+      // 根本不会被创建/显示（getAllWindows 里查不到），用户看到的就是「点了没反应」。
+      // dock 模式随主窗口一起显示/置顶，能被可靠看到。
+      if (wc.isDevToolsOpened()) wc.closeDevTools();
+      wc.openDevTools({ mode: 'bottom' });
+    } catch (_) {
+      /* 已被打开或环境不支持时忽略 */
+    }
+  });
+
   // 无边框窗口的窗口控制：最小化 / 最大化切换 / 关闭（由渲染进程的工具栏按钮或右键菜单触发）
   ipcMain.on('mb-win-control', (event, action) => {
     const win = BrowserWindow.fromWebContents(event.sender);

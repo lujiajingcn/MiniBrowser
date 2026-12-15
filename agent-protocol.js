@@ -42,6 +42,8 @@ const SYSTEM_PROMPT = [
   '可用工具：read_current_page（读取当前网页正文）、search_web（用必应搜索并打开新标签）、',
   'open_tab（打开指定网址）、save_text_clip（把一段文字存入浏览器的文字收藏）。',
   '需要引用当前网页内容时，先调用 read_current_page；不要凭空编造网页里没有的内容。',
+  '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
+  '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
   '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。'
 ].join('');
 
@@ -309,7 +311,11 @@ function formatContextBlock(ctx, opts) {
   const lines = ['[浏览器上下文]'];
   if (ctx.url) lines.push('页面地址：' + String(ctx.url).slice(0, 500));
   if (ctx.title) lines.push('页面标题：' + String(ctx.title).slice(0, 300));
+  if (ctx.selectionUrl) lines.push('选中文字所在链接：' + String(ctx.selectionUrl).slice(0, 500));
   if (ctx.selection) lines.push('用户选中的文字：\n' + truncateText(ctx.selection, MAX_SELECTION_CHARS));
+  if (ctx.linkTitle) lines.push('选中链接页面标题：' + String(ctx.linkTitle).slice(0, 300));
+  if (ctx.linkText) lines.push('选中链接正文：\n' + truncateText(ctx.linkText, MAX_PAGE_CHARS));
+  if (ctx.linkTextError) lines.push('（选中链接正文读取失败：' + String(ctx.linkTextError).slice(0, 200) + '）');
   if (o.pageText) lines.push('当前页面正文：\n' + truncateText(o.pageText, MAX_PAGE_CHARS));
   if (lines.length === 1) return '';
   return lines.join('\n') + '\n\n';

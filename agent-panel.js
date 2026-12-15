@@ -19,6 +19,7 @@
   let currentId = '';
   let streamingId = '';
   let pendingSelection = '';
+  let preparing = false; // 正在预读选中链接正文，尚未发出 agentChat 请求
   let answerEl = null;
 
   const el = {};
@@ -38,14 +39,21 @@
     const toolbar = h('div', 'ag-toolbar');
     const newBtn = h('button', 'ag-btn', '新建');
     newBtn.title = '新建对话';
-    const sessionSel = h('select', 'ag-select');
-    sessionSel.title = '切换对话';
     const delBtn = h('button', 'ag-btn', '删除');
     delBtn.title = '删除当前对话';
     const setBtn = h('button', 'ag-btn', '设置');
     setBtn.title = '接口与模型设置';
-    toolbar.append(newBtn, sessionSel, delBtn, setBtn);
+    toolbar.append(newBtn, delBtn, setBtn);
     root.appendChild(toolbar);
+
+    // 历史会话列表（常驻可见）：替代原下拉框，每条显示标题 / 相对时间 / 摘要。
+    const history = h('div', 'ag-history');
+    const historyHead = h('div', 'ag-history-head');
+    const historyCount = h('span', 'ag-history-count', '');
+    historyHead.append(h('span', '', '历史对话'), historyCount);
+    const historyList = h('div', 'ag-history-list');
+    history.append(historyHead, historyList);
+    root.appendChild(history);
 
     const config = h('div', 'ag-config hidden');
     const presetRow = h('label', 'ag-row');
@@ -106,7 +114,7 @@
     root.appendChild(composer);
 
     Object.assign(el, {
-      toolbar, newBtn, sessionSel, delBtn, setBtn,
+      toolbar, newBtn, delBtn, setBtn, history, historyCount, historyList,
       config, presetSel, baseInput, modelInput, keyInput, pageChk, status, saveBtn, testBtn,
       context, contextText, contextClear,
       messages, input, sendBtn, stopBtn
@@ -125,17 +133,37 @@
     note('MiniBrowser 智能体已就绪。可询问当前网页、搜索资料或保存文字收藏。', 'muted');
   }
 
+  /** 把时间戳格式化成简短的相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前 / MM-DD。 */
+  function relTime(ts) {
+    const t = Number(ts) || 0;
+    if (!t) return '';
+    const diff = Date.now() - t;
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
+    if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + ' 小时前';
+    if (diff < 7 * 24 * 60 * 60 * 1000) return Math.floor(diff / 86400000) + ' 天前';
+    const d = new Date(t);
+    return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+  }
+
   function renderSessions() {
-    el.sessionSel.innerHTML = '';
+    el.historyList.innerHTML = '';
+    el.historyCount.textContent = sessions.length ? '(' + sessions.length + ')' : '';
     if (!sessions.length) {
-      el.sessionSel.appendChild(new Option('新对话', ''));
+      el.historyList.appendChild(h('div', 'ag-history-empty', '暂无历史对话'));
       return;
     }
     for (const s of sessions) {
-      el.sessionSel.appendChild(new Option(s.title + (s.preview ? ' — ' + s.preview : ''), s.id));
+      const item = h('button', 'ag-history-item' + (s.id === currentId ? ' active' : ''));
+      item.type = 'button';
+      item.dataset.id = s.id;
+      item.title = (s.title || '新对话') + (s.preview ? ' — ' + s.preview : '');
+      const title = h('span', 'ag-history-item-title', s.title || '新对话');
+      const meta = h('span', 'ag-history-item-meta',
+        relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : ''));
+      item.append(title, meta);
+      el.historyList.appendChild(item);
     }
-    if (currentId && sessions.some((s) => s.id === currentId)) el.sessionSel.value = currentId;
-    else el.sessionSel.value = '';
   }
 
   async function refreshSessions() {
@@ -211,14 +239,24 @@
     el.input.disabled = false;
   }
 
-  function updateContextChip(text) {
+  function updateContextChip(text, meta) {
     pendingSelection = String(text || '');
     if (pendingSelection) {
-      el.contextText.textContent = '选中内容：' + pendingSelection.replace(/\s+/g, ' ').slice(0, 40);
+      const preview = '选中内容：' + pendingSelection.replace(/\s+/g, ' ').slice(0, 40);
+      const m = meta || window.mbAgentPendingMeta;
+      // 提示条上标出会随消息一起发给模型的来源链接，让用户看得见「带上了什么」。
+      const sourceUrl = (m && (m.selectionUrl || m.url)) || '';
+      el.contextText.textContent = preview + (sourceUrl ? ' · 来源 ' + shortenUrl(sourceUrl) : '');
+      el.contextText.title = sourceUrl ? ('选中文字链接：' + (m.selectionUrl || '无') + '\n当前网页：' + (m.url || '无')) : preview;
       el.context.classList.remove('hidden');
     } else {
       el.context.classList.add('hidden');
     }
+  }
+
+  function shortenUrl(u) {
+    const s = String(u || '').replace(/^https?:\/\//, '').replace(/^www\./, '');
+    return s.length > 42 ? s.slice(0, 42) + '…' : s;
   }
 
   async function gatherContext() {
@@ -230,12 +268,36 @@
         ctx = {};
       }
     }
+    // 右键「在智能体中解释选中内容」时写入的来源信息（当前网页 URL /
+    // 选中文字所在链接 URL / 标题）。必须在这里合并，否则之前写好却从未读取，
+    // 来源信息到不了模型。getContext() 的字段优先，pendingMeta 作为补充。
+    const meta = window.mbAgentPendingMeta;
+    if (meta && typeof meta === 'object') {
+      for (const k of ['url', 'title', 'selectionUrl']) {
+        if (!ctx[k] && meta[k]) ctx[k] = meta[k];
+      }
+      if (!ctx.selection && meta.selection) ctx.selection = meta.selection;
+    }
     if (pendingSelection) ctx.selection = pendingSelection;
+    // 用户在信息流标题等链接上选中文字时，把该链接的正文也读出来一起给模型，
+    // 否则模型只有一句标题、只能泛泛而谈（截图里「没找到相关信息」即此因）。
+    // 隐藏 webview 读取失败/超时不影响其余上下文，只写 linkTextError 让模型如实说明。
+    if (ctx.selectionUrl && window.mbAgentHost && window.mbAgentHost.readUrl) {
+      let link = null;
+      try {
+        link = await window.mbAgentHost.readUrl(ctx.selectionUrl);
+      } catch (e) {
+        link = { error: '读取选中链接失败：' + ((e && e.message) || String(e)) };
+      }
+      if (link && link.text) ctx.linkText = link.text;
+      if (link && link.title && !ctx.linkTitle) ctx.linkTitle = link.title;
+      if (link && link.error) ctx.linkTextError = link.error;
+    }
     return ctx;
   }
 
   async function send() {
-    if (streamingId) return;
+    if (streamingId || preparing) return;
     const text = el.input.value.trim();
     if (!text) return;
     if (!api.agentChat) {
@@ -243,10 +305,47 @@
       return;
     }
     const requestId = 'req-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
-    const context = await gatherContext();
+    // gatherContext 可能要隐藏 webview 读取选中链接正文（最长 12 秒）。
+    // 这段时间锁住输入并显示提示，避免界面假死或重复提交；此时还没有
+    // agentChat 请求，不能进 setStreaming（否则「停止」会作用于不存在的请求）。
+    const willReadLink = !!(window.mbAgentPendingMeta && window.mbAgentPendingMeta.selectionUrl);
+    let waitingNote = null;
+    if (willReadLink) {
+      preparing = true;
+      el.input.disabled = true;
+      el.sendBtn.classList.add('hidden');
+      waitingNote = note('正在读取选中链接的正文…', 'muted');
+    }
+    let context;
+    try {
+      context = await gatherContext();
+      // 把预读结果直接显示在面板上（几秒后淡出），不依赖 DevTools——后者在
+      // 无框透明窗口下反复出问题，且 console.debug 会被默认级别过滤。
+      if (willReadLink) {
+        const linkLen = context && context.linkText ? context.linkText.length : 0;
+        const linkTitle = context && context.linkTitle ? String(context.linkTitle).slice(0, 30) : '';
+        const err = context && context.linkTextError ? String(context.linkTextError).slice(0, 60) : '';
+        const summary = linkLen > 0
+          ? '已读取选中链接正文 ' + linkLen + ' 字' + (linkTitle ? '（' + linkTitle + '）' : '')
+          : '选中链接正文读取为空' + (err ? '：' + err : '');
+        console.log('[mb] 预读结果', { linkLen, linkTitle, error: err });
+        const resultNote = note(summary, linkLen > 0 ? 'muted' : 'error');
+        setTimeout(() => { if (resultNote && resultNote.parentNode) resultNote.parentNode.removeChild(resultNote); }, 6000);
+      }
+    } finally {
+      if (willReadLink) {
+        preparing = false;
+        el.input.disabled = false;
+        el.sendBtn.classList.remove('hidden');
+        if (waitingNote && waitingNote.parentNode) waitingNote.parentNode.removeChild(waitingNote);
+      }
+    }
     bubble('user', text);
     el.input.value = '';
     updateContextChip('');
+    // 来源信息已随本次请求发出，清掉避免污染后续手动输入的问题。
+    window.mbAgentPendingMeta = null;
+    window.mbAgentPendingSelection = '';
     setStreaming(requestId);
     answerEl = bubble('assistant', '思考中…');
 
@@ -340,7 +439,10 @@
         note('删除失败：' + ((r && r.error) || '未知错误'), 'error');
       }
     });
-    el.sessionSel.addEventListener('change', () => loadChat(el.sessionSel.value));
+    el.historyList.addEventListener('click', (e) => {
+      const btn = e.target.closest('.ag-history-item');
+      if (btn && btn.dataset.id && btn.dataset.id !== currentId) loadChat(btn.dataset.id);
+    });
     el.setBtn.addEventListener('click', () => el.config.classList.toggle('hidden'));
     el.presetSel.addEventListener('change', () => {
       const p = (cfg && cfg.presets || []).find((x) => x.id === el.presetSel.value);
@@ -416,18 +518,18 @@
     }
   }
 
-  /** 供 renderer.js 右键菜单调用：展开侧边栏、带上选区并直接提问。 */
+  /** 供 renderer.js 右键菜单调用：展开侧边栏、带上选区与来源链接并预填问题。 */
   window.mbAgentAsk = function (selection, meta) {
     const text = String(selection || '').trim();
     if (!text) return;
     if (window.setSidebarCollapsed) window.setSidebarCollapsed(false);
-    updateContextChip(text);
-    el.input.value = '请解释下面这段网页文字：\n' + text.slice(0, 4000);
     const ctx = Object.assign({}, meta || {}, { selection: text });
+    window.mbAgentPendingMeta = ctx;
     window.mbAgentPendingSelection = text;
+    updateContextChip(text, ctx);
+    el.input.value = '请解释下面这段网页文字：\n' + text.slice(0, 4000);
     el.input.focus();
     // 带上来源信息，但让用户能先改问题再发送：这里只预填，不自动发。
-    window.mbAgentPendingMeta = ctx;
   };
 
   buildDom();
