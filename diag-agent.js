@@ -142,6 +142,28 @@ async function main() {
   if (!onDisk.includes('已读取页面')) fails.push('会话文件不含模型回答');
   if (!onDisk.includes('https://example.com')) fails.push('会话文件不含页面上下文');
 
+  // 场景：进入多选模式后把历史对话全部删除，批量操作条（全选/置顶/删除/完成）必须隐藏。
+  await js("window.confirm = () => true; true");
+  await js("document.querySelector('.ag-history-more').click(); true");
+  await wait(200);
+  await js("document.querySelector('.ag-session-menu-item[data-act=multiselect]').click(); true");
+  await wait(200);
+  const barShown = await js("!document.querySelector('.ag-batch-bar').classList.contains('hidden')");
+  if (!barShown) fails.push('多选模式下批量操作条未显示');
+
+  await js("document.querySelector('.ag-batch-btn[data-act=delete]').click(); true");
+  let barHidden = false;
+  for (let i = 0; i < 40; i++) {
+    await wait(150);
+    barHidden = await js("document.querySelector('.ag-batch-bar').classList.contains('hidden')");
+    if (barHidden) break;
+  }
+  if (!barHidden) fails.push('删除全部历史对话后批量操作条未隐藏');
+  const emptyText = await js("(document.querySelector('.ag-history-empty') || {}).textContent || ''");
+  if (emptyText !== '暂无历史对话') fails.push('历史对话列表未显示空态：' + emptyText);
+  const rest = await js('window.electronAPI.agentSessionsList()');
+  if (!Array.isArray(rest) || rest.length) fails.push('会话未清空：' + JSON.stringify(rest));
+
   finish({ pass: fails.length === 0, fails, types, finalText: done && done.text, sessionId: done && done.sessionId });
 }
 

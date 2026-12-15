@@ -193,6 +193,12 @@
     closeSessionMenu();
     el.historyList.innerHTML = '';
     el.historyCount.textContent = sessions.length ? '(' + sessions.length + ')' : '';
+    // 历史对话被全部删除后列表为空：自动退出多选并清空勾选，
+    // 否则批量操作条（全选 / 置顶 / 取消置顶 / 删除 / 完成）会残留在空列表下方。
+    if (!sessions.length) {
+      multiSelect = false;
+      selectedIds.clear();
+    }
     el.batchBar.classList.toggle('hidden', !multiSelect);
     if (!sessions.length) {
       el.historyList.appendChild(h('div', 'ag-history-empty', '暂无历史对话'));
@@ -251,6 +257,11 @@
     if (!api.agentSessionsList) return;
     try {
       sessions = (await api.agentSessionsList()) || [];
+      // 清理已不存在的会话 ID，避免批量置顶/删除作用到已被删掉的对话上
+      const alive = new Set(sessions.map((s) => s.id));
+      for (const id of Array.from(selectedIds)) {
+        if (!alive.has(id)) selectedIds.delete(id);
+      }
       renderSessions();
     } catch (_) {
       /* 会话列表读取失败不阻断对话 */
