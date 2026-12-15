@@ -649,6 +649,9 @@ async function executeTool(name, args, ctrl) {
         ctx.pageText = pdf.text || '';
         delete ctx.pageTextError;
         pdfInfo = { page: pdf.page, total: pdf.total, note: pdf.note || '' };
+        // 当前页确实没有可提取文字（封面/图片页）时如实说明，
+        // 免得模型把「空白」当成「内容为空」。
+        if (!ctx.pageText && pdf.emptyReason) ctx.pageTextError = pdf.emptyReason;
       } else {
         ctx.pageTextError = pdf.error;
       }
@@ -894,6 +897,7 @@ async function startChat(payload, win) {
       if (pdf.page) ctxOpts.pdfPage = pdf.page;
       if (pdf.total) ctxOpts.pdfPages = pdf.total;
       if (pdf.note) ctxOpts.pdfNote = pdf.note;
+      if (!pageText && pdf.emptyReason) ctxOpts.pageTextError = pdf.emptyReason;
     } else if (pdf.error) {
       ctxOpts.pageTextError = pdf.error;
     }

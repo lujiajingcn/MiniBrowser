@@ -9,13 +9,17 @@
  *
  * 【怎么做】
  * 1) 用内置的 pdf.js（vendor/pdfjs，Apache-2.0）直接解析 PDF 文件，按页取文字；
- * 2) 「当前是第几页」由 Chromium PDF 阅读器给出：阅读器跑在独立的
- *    WebContents（chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/）里，
- *    其 window.viewer.pageNo_ 就是工具栏上「379 / 1384」那个数字，
- *    window.viewer.originalUrl 则标明它对应的是哪个 PDF。
+ * 2) 「当前是第几页」按以下顺序取，第一个能用就用：
+ *    a. Chromium PDF 阅读器扩展帧里的 window.viewer.pageNo_（工具栏页码）；
+ *    b. 阅读器工具栏「页码」输入框的无障碍值（用户眼睛看到的那个数字）；
+ *    c. 标签地址里的 #page=N 片段；
+ *    d. 都没有 → 退回第 1 页，并在结果里如实说明，绝不冒充当前页。
  *
+ * 阅读器跑在独立的 WebContents（chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/）里。
  * 解析只在需要时发生（模型每次调 read_current_page 时取一次），
- * 文档对象按「路径 + 修改时间」缓存，避免反复解析 50MB 级别的文件。
+ * 文档对象按「路径 + 修改时间 + 大小」缓存，避免反复解析 50MB 级别的文件。
+ *
+ * 读不到页码等异常会写进 userData/pdf-read.log，便于事后定位。
  */
 
 const fs = require('node:fs');
@@ -27,6 +31,8 @@ const VENDOR_DIR = path.join(__dirname, 'vendor', 'pdfjs');
 const PDF_VIEWER_ORIGIN = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
 const PAGE_TEXT_TIMEOUT_MS = 15000;
 const VIEWER_STATE_TIMEOUT_MS = 3000;
+const AX_TIMEOUT_MS = 8000;
+const LOG_MAX_BYTES = 256 * 1024;
 
 let pdfjsPromise = null;
 // path -> { doc, mtimeMs, size }
@@ -64,6 +70,12 @@ function localPathOf(url) {
   }
 }
 
+/** 地址里的 #page=N 片段。 */
+function pageFromFragment(url) {
+  const m = /[#&]page=(\d+)/i.exec(String(url || ''));
+  return m ? Number(m[1]) || 0 : 0;
+}
+
 /** 归一化地址用于比较（忽略大小写、末尾斜杠、#片段）。 */
 function sameUrl(a, b) {
   const norm = (s) => {
@@ -80,6 +92,27 @@ function sameUrl(a, b) {
   const x = norm(a);
   const y = norm(b);
   return !!x && !!y && x === y;
+}
+
+/** 诊断日志：写进 userData/pdf-read.log，便于事后定位读不到页码的原因。 */
+function diagLog(obj) {
+  try {
+    const electron = require('electron');
+    const dir = electron.app.getPath('userData');
+    const file = path.join(dir, 'pdf-read.log');
+    let line;
+    try {
+      line = JSON.stringify(Object.assign({ at: new Date().toISOString() }, obj)) + '\n';
+    } catch (_) {
+      line = JSON.stringify({ at: new Date().toISOString(), note: 'unserializable' }) + '\n';
+    }
+    try {
+      if (fs.statSync(file).size > LOG_MAX_BYTES) fs.writeFileSync(file, '');
+    } catch (_) { /* 文件不存在时忽略 */ }
+    fs.appendFileSync(file, line);
+  } catch (_) {
+    /* 日志失败不影响主流程 */
+  }
 }
 
 async function openDoc(filePath) {
@@ -138,54 +171,122 @@ async function readPageText(filePath, pageNumber) {
   }
 }
 
-/**
- * 读取 Chromium PDF 阅读器当前停在第几页。
- *
- * 阅读器跑在独立 WebContents 里，这里在主进程里找到它并问它。
- * 找不到（阅读器还没就绪 / 地址对不上）时返回 0。
- */
-/** 读出所有 PDF 阅读器扩展帧的当前页信息。 */
-async function readViewerStates() {
-  let webContents = null;
+/** 取 electron.webContents（单元测试里没有 electron，返回 null）。 */
+function electronWebContents() {
   try {
-    // 延迟 require：单元测试里不需要 electron。
-    webContents = require('electron').webContents;
+    return require('electron').webContents;
   } catch (_) {
-    return [];
+    return null;
   }
-  let frames = [];
+}
+
+/**
+ * 找出候选的 PDF 阅读器帧。
+ *
+ * 不能只看地址：帧刚创建时 getURL() 可能还是空的，会被漏掉；
+ * 因此同时把类型为 remote（扩展页）的一并纳入候选。
+ */
+function findViewerFrames() {
+  const webContents = electronWebContents();
+  if (!webContents) return [];
+  let list = [];
   try {
-    frames = webContents.getAllWebContents();
+    list = webContents.getAllWebContents();
   } catch (_) {
     return [];
   }
   const out = [];
-  for (const wc of frames) {
+  for (const wc of list) {
     let url = '';
-    try { url = String(wc.getURL() || ''); } catch (_) { continue; }
-    if (url.indexOf(PDF_VIEWER_ORIGIN) !== 0) continue;
-    let raw = '';
-    try {
-      raw = await Promise.race([
-        wc.executeJavaScript(
-          '(function(){var v=window.viewer; if(!v) return "";' +
-          'return JSON.stringify({page: v.pageNo_, url: v.originalUrl || ""});})()'
-        ),
-        new Promise((resolve) => setTimeout(() => resolve(''), VIEWER_STATE_TIMEOUT_MS))
-      ]);
-    } catch (_) {
-      out.push({ page: 0, url: '' });
-      continue;
-    }
-    if (!raw) {
-      out.push({ page: 0, url: '' });
-      continue;
-    }
-    let st = null;
-    try { st = JSON.parse(raw); } catch (_) { st = null; }
-    out.push({ page: Number(st && st.page) || 0, url: String((st && st.url) || '') });
+    let type = '';
+    try { url = String(wc.getURL() || ''); } catch (_) { /* ignore */ }
+    try { type = String(wc.getType() || ''); } catch (_) { /* ignore */ }
+    if (url.indexOf(PDF_VIEWER_ORIGIN) === 0 || type === 'remote') out.push(wc);
   }
   return out;
+}
+
+const VIEWER_PROBE_JS =
+  '(function(){var v=window.viewer; if(!v) return "";' +
+  'return JSON.stringify({page: v.pageNo_, url: v.originalUrl || ""});})()';
+
+/** 问一个阅读器帧：当前页码 + 它对应的是哪个 PDF。 */
+async function probeViewerFrame(frame) {
+  try {
+    const raw = await Promise.race([
+      frame.executeJavaScript(VIEWER_PROBE_JS),
+      new Promise((resolve) => setTimeout(() => resolve(''), VIEWER_STATE_TIMEOUT_MS))
+    ]);
+    if (!raw) return { page: 0, url: '' };
+    let st = null;
+    try { st = JSON.parse(raw); } catch (_) { st = null; }
+    return { page: Number(st && st.page) || 0, url: String((st && st.url) || '') };
+  } catch (e) {
+    return { page: 0, url: '', error: String((e && e.message) || e) };
+  }
+}
+
+/**
+ * 用无障碍树读工具栏「页码」输入框的值。
+ *
+ * 工具栏上的页码就是用户眼睛看到的那个数字，
+ * 比 window.viewer.pageNo_ 更接近「当前可见页」。
+ */
+async function readAxPage(frame) {
+  let attached = false;
+  try {
+    frame.debugger.attach('1.3');
+    attached = true;
+  } catch (_) {
+    // 可能已被附加过；先断开再试一次
+    try { frame.debugger.detach(); } catch (_) { /* ignore */ }
+    try {
+      frame.debugger.attach('1.3');
+      attached = true;
+    } catch (e) {
+      return { page: 0, error: String((e && e.message) || e) };
+    }
+  }
+  try {
+    const tree = await Promise.race([
+      frame.debugger.sendCommand('Accessibility.getFullAXTree'),
+      new Promise((resolve) => setTimeout(() => resolve(null), AX_TIMEOUT_MS))
+    ]);
+    const nodes = (tree && tree.nodes) || [];
+    let hit = 0;
+    // 首选：名字里带「页码 / page」的输入框
+    for (const n of nodes) {
+      const role = String((n.role && (n.role.value || n.role)) || '');
+      if (role !== 'textbox') continue;
+      const name = String((n.name && n.name.value) || '');
+      const value = String((n.value && n.value.value) || '').trim();
+      if (!value || !/^\d+$/.test(value)) continue;
+      if (/页码|page/i.test(name)) { hit = Number(value); break; }
+    }
+    // 兜底：页码框后面紧跟着「/」分隔符
+    if (!hit) {
+      for (let i = 0; i < nodes.length && !hit; i++) {
+        const n = nodes[i];
+        const role = String((n.role && (n.role.value || n.role)) || '');
+        if (role !== 'textbox') continue;
+        const value = String((n.value && n.value.value) || '').trim();
+        if (!/^\d+$/.test(value)) continue;
+        for (let j = i + 1; j < Math.min(i + 4, nodes.length); j++) {
+          const m = nodes[j];
+          const mrole = String((m.role && (m.role.value || m.role)) || '');
+          const mname = String((m.name && m.name.value) || '');
+          if (mrole === 'StaticText' && mname.trim() === '/') { hit = Number(value); break; }
+        }
+      }
+    }
+    return { page: hit };
+  } catch (e) {
+    return { page: 0, error: String((e && e.message) || e) };
+  } finally {
+    if (attached) {
+      try { frame.debugger.detach(); } catch (_) { /* ignore */ }
+    }
+  }
 }
 
 /**
@@ -199,14 +300,57 @@ async function readViewerPage(pdfUrl) {
   return st.page;
 }
 
-/** 同 readViewerPage，但附带匹配来源与全部阅读器实例，便于诊断。 */
+/** 同 readViewerPage，但附带匹配来源与全部候选，便于诊断。 */
 async function readViewerState(pdfUrl) {
-  const states = await readViewerStates();
-  const matched = states.find((s) => s.url && sameUrl(s.url, pdfUrl) && s.page > 0);
-  if (matched) return { page: matched.page, source: 'url', states };
-  // 只开着一个 PDF 时，退而使用唯一实例，避免因地址形态差异读不到页码。
-  if (states.length === 1 && states[0].page > 0) {
-    return { page: states[0].page, source: 'single', states };
+  const frames = findViewerFrames();
+  const states = [];
+  for (const f of frames) {
+    const info = await probeViewerFrame(f);
+    let id = 0;
+    let type = '';
+    let frameUrl = '';
+    try { id = f.id; } catch (_) { /* ignore */ }
+    try { type = String(f.getType() || ''); } catch (_) { /* ignore */ }
+    try { frameUrl = String(f.getURL() || ''); } catch (_) { /* ignore */ }
+    states.push({
+      page: info.page,
+      url: info.url,
+      error: info.error || '',
+      id,
+      type,
+      frameUrl: frameUrl.slice(0, 160)
+    });
+  }
+  const byId = (id) => frames.find((f) => {
+    try { return f.id === id; } catch (_) { return false; }
+  });
+
+  // 选定目标阅读器：优先按地址匹配，其次是唯一可用的那个
+  let target = states.find((s) => s.url && sameUrl(s.url, pdfUrl));
+  let matchedByUrl = !!target;
+  if (!target) {
+    const live = states.filter((s) => s.page > 0);
+    if (live.length === 1) target = live[0];
+  }
+  // 工具栏上的页码就是用户眼睛看到的那个数字，比 pageNo_ 更权威
+  // （书签跳转、缩放、重排时 pageNo_ 可能来不及更新或读不到）。
+  if (target) {
+    const frame = byId(target.id);
+    if (frame) {
+      const ax = await readAxPage(frame);
+      if (ax.page > 0) return { page: ax.page, source: 'ax', states, ax };
+    }
+  }
+  // 工具栏读不到 → 退回 pageNo_
+  if (target && target.page > 0) {
+    return { page: target.page, source: matchedByUrl ? 'url' : 'single', states };
+  }
+  // 其余情况：逐个用工具栏再试一次
+  for (const s of states) {
+    const frame = byId(s.id);
+    if (!frame) continue;
+    const ax = await readAxPage(frame);
+    if (ax.page > 0) return { page: ax.page, source: 'ax', states, ax };
   }
   return { page: 0, source: 'none', states };
 }
@@ -223,20 +367,41 @@ async function readCurrentPageText(url) {
     return { ok: false, error: '暂不支持远程 PDF 的正文读取（当前仅支持本地 PDF 文件）' };
   }
   // 阅读器可能要几秒才就绪，轮询一下再放弃。
-  let state = { page: 0, source: 'none' };
+  let state = { page: 0, source: 'none', states: [] };
   for (let i = 0; i < 12; i++) {
     state = await readViewerState(url);
     if (state.page > 0) break;
     await new Promise((r) => setTimeout(r, 400));
   }
-  const r = await readPageText(filePath, state.page || 1);
-  if (!r.ok) return r;
+  const fragPage = pageFromFragment(url);
+  const page = state.page || fragPage;
+  const r = await readPageText(filePath, page || 1);
+  if (!r.ok) {
+    diagLog({ url, page, source: state.source, states: state.states, error: r.error });
+    return r;
+  }
   if (!state.page) {
-    // 读不到当前页码时退回第 1 页，并如实说明，避免模型误以为是当前页。
-    r.note = '未能读取阅读器当前页码，以下为第 1 页内容';
+    if (fragPage) {
+      r.note = '未能从阅读器读到当前页码，按地址片段定位到第 ' + fragPage + ' 页';
+    } else {
+      r.note = '未能读取 PDF 阅读器当前页码（阅读器可能仍在加载或刚跳转），以下为第 1 页内容';
+    }
   } else if (state.source === 'single') {
     r.note = '未按地址匹配到 PDF 阅读器实例，已按当前唯一的阅读器实例读取页码';
   }
+  if (!r.text) {
+    r.emptyReason = page
+      ? ('第 ' + page + ' 页没有可提取的文字（可能是图片页）')
+      : '该页没有可提取的文字';
+  }
+  diagLog({
+    url,
+    page: r.page,
+    total: r.total,
+    source: state.source,
+    textLen: (r.text || '').length,
+    states: state.states
+  });
   return r;
 }
 
@@ -244,6 +409,7 @@ module.exports = {
   isPdfUrl,
   localPathOf,
   sameUrl,
+  pageFromFragment,
   readPageText,
   readViewerPage,
   readViewerState,

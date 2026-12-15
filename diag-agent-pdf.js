@@ -234,8 +234,26 @@ async function main() {
     } catch (_) { /* ignore */ }
   }
 
+  // 附加验证：把 window.viewer.pageNo_ 伪造成读不到（返回 0），
+  // 这时应退回「工具栏页码框的无障碍值」这条路径。
+  let axFallback = null;
+  if (frame) {
+    try {
+      const patched = await frame.executeJavaScript(
+        '(function(){try{Object.defineProperty(window.viewer,"pageNo_",' +
+        '{configurable:true,get:function(){return 0;}});return "ok";}catch(e){return "ERR:"+e.message;}})()'
+      );
+      const st = await PDF.readViewerState(fileUrl);
+      axFallback = { patched: String(patched), page: st.page, source: st.source };
+    } catch (e) {
+      axFallback = { error: String((e && e.message) || e) };
+    }
+  }
+
   const fails = [];
   const exp = (c, m) => { if (!c) fails.push(m); };
+  exp(axFallback && axFallback.page === 2,
+    'viewer.pageNo_ 读不到时没有退回无障碍树页码：' + JSON.stringify(axFallback));
   exp(!!frame, '没有出现 PDF 阅读器扩展帧');
   exp(pageBeforeTurn === 1, '初始页码不对，应为 1，实际：' + pageBeforeTurn);
   exp(turn.ok, '翻页失败：' + (turn.error || ''));
@@ -257,6 +275,7 @@ async function main() {
     fails,
     pageBeforeTurn,
     pageAfterTurn,
+    axFallback,
     types: events.map((e) => e.type),
     firstUserContent: firstUserContent.slice(0, 400),
     toolResult: toolResult ? {
