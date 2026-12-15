@@ -1435,8 +1435,11 @@ document.addEventListener('mousedown', (e) => {
   }
 });
 
-// 外壳区域（工具栏 / 收藏夹 / 标签栏 / 面板）右键也弹出无框模式菜单；
+// 右侧浏览器区域（工具栏 / 收藏夹 / 标签栏 / 网页）右键弹出无框模式菜单；
 // 输入框、可编辑区域、右键菜单自身则保留系统默认行为。
+// 左侧智能体面板是应用自己的 UI，不弹浏览器菜单 —— 这个菜单里的
+// 刷新 / 前进后退 / 关闭标签页 / 开发者工具都是浏览器动作，
+// 盖在面板上既对不上上下文，也会挡住面板内容。
 document.addEventListener('contextmenu', (e) => {
   const t = e.target;
   if (!t) return;
@@ -1445,6 +1448,12 @@ document.addEventListener('contextmenu', (e) => {
     return;
   }
   if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return;
+  // 左侧面板：既不弹浏览器菜单，也不要弹出 Chromium 默认菜单（仍然 preventDefault）
+  if (t.closest && t.closest('#sidebar')) {
+    e.preventDefault();
+    hideContextMenu();
+    return;
+  }
   e.preventDefault();
   showPageContextMenu(e.clientX, e.clientY);
 });
