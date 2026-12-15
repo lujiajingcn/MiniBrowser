@@ -280,13 +280,13 @@ async function probeViewerFrame(frame) {
  * 阅读器跑在独立 WebContents 里，这里在主进程里找到它并问它。
  * 找不到（阅读器还没就绪 / 地址对不上）时返回 0。
  */
-async function readViewerPage(pdfUrl) {
-  const st = await readViewerState(pdfUrl);
+async function readViewerPage(pdfUrl, expectTotal) {
+  const st = await readViewerState(pdfUrl, expectTotal);
   return st.page;
 }
 
 /** 同 readViewerPage，但附带匹配来源与全部候选，便于诊断。 */
-async function readViewerState(pdfUrl) {
+async function readViewerState(pdfUrl, expectTotal) {
   const frames = findViewerFrames();
   const states = [];
   for (const f of frames) {
@@ -319,10 +319,15 @@ async function readViewerState(pdfUrl) {
   }
   if (!target) return { page: 0, source: 'none', states };
 
-  // 工具栏的总页数（pagelength）只有文档解析完才有值：
-  // 它是「阅读器已就绪」的可靠信号——跳转前它会是 0，而那时的页码是旧值。
-  if (target.hasTotal && target.total === 0) {
-    return { page: 0, source: 'loading', states };
+  // 工具栏的总页数（pagelength）是「阅读器已就绪」的可靠信号：
+  // 文档解析完之前它显示的是占位的 1，解析完才是真实总页数。
+  // 用 pdf.js 解析出的真实页数做比对，才知道阅读器是不是真的读完了。
+  if (target.hasTotal) {
+    if (expectTotal > 0) {
+      if (target.total < expectTotal) return { page: 0, source: 'loading', states };
+    } else if (target.total <= 1) {
+      return { page: 0, source: 'loading', states };
+    }
   }
   // 就绪后：工具栏页码（用户眼睛看到的数字）优先，其次 pageNo_
   const page = target.tbPage > 0 ? target.tbPage : target.page;
@@ -342,10 +347,13 @@ async function readCurrentPageText(url) {
   if (!filePath) {
     return { ok: false, error: '暂不支持远程 PDF 的正文读取（当前仅支持本地 PDF 文件）' };
   }
+  // 真实总页数（pdf.js 解析，50MB 级文件也就几百毫秒），
+  // 用来判断阅读器是不是已经把文档结构读完了。
+  const expectTotal = await readTotalPages(filePath);
   // 阅读器可能要十几秒才建好（55MB 的 PDF 尤其慢），耐心轮询一下。
   let state = { page: 0, source: 'none', states: [] };
   for (let i = 0; i < 20; i++) {
-    state = await readViewerState(url);
+    state = await readViewerState(url, expectTotal);
     if (state.page > 0) break;
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -354,7 +362,7 @@ async function readCurrentPageText(url) {
   if (state.page > 0) {
     for (let i = 0; i < 3; i++) {
       await new Promise((r) => setTimeout(r, 800));
-      const again = await readViewerState(url);
+      const again = await readViewerState(url, expectTotal);
       if (again.page > 0 && again.page !== state.page) {
         state = again;
         continue;
