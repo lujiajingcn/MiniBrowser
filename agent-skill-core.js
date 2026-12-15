@@ -95,6 +95,22 @@ function normalizeRole(role) {
   };
 }
 
+/**
+ * 需要加载的技能 id：全局启用项 ∪ 所有角色声明的技能。
+ * 角色专属技能必须一并加载——注入阶段只从已加载集合里挑，
+ * 不加载就等于该角色的技能永远不生效。
+ */
+function collectSkillIds(cfg) {
+  const c = cfg || {};
+  const ids = new Set(Array.isArray(c.enabledSkills) ? c.enabledSkills : []);
+  for (const r of (Array.isArray(c.roles) ? c.roles : [])) {
+    if (r && Array.isArray(r.skills)) {
+      for (const s of r.skills) ids.add(String(s));
+    }
+  }
+  return Array.from(ids);
+}
+
 module.exports = {
   MAX_SKILL_CHARS,
   SKILL_ID_RE,
@@ -102,5 +118,6 @@ module.exports = {
   validSkillId,
   normalizeSkill,
   buildSkillsPrompt,
-  normalizeRole
+  normalizeRole,
+  collectSkillIds
 };

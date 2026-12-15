@@ -115,6 +115,9 @@ async function main() {
 
   const fails = [];
   const js = (code) => win.webContents.executeJavaScript(code);
+  const readConfigFile = () => {
+    try { return JSON.parse(fs.readFileSync(path.join(UD, 'agent-config.json'), 'utf8')); } catch (_) { return {}; }
+  };
   const base = 'http://127.0.0.1:' + port + '/v1';
   const mockServer = path.join(__dirname, 'tools', 'mock-mcp-server.js');
 
@@ -122,7 +125,7 @@ async function main() {
   const saved = await js("window.electronAPI.agentConfigSet(" + JSON.stringify({
     baseUrl: base, model: 'mock-model', apiKey: 'sk-phase3-diag',
     includePage: false, autoTitle: false, allowDelegation: true,
-    roles: [{ id: 'reviewer', name: '审查员', systemPrompt: '你是审查员，只输出结论', skills: [] }],
+    roles: [{ id: 'reviewer', name: '审查员', systemPrompt: '你是审查员，只输出结论', skills: ['review-style'] }],
     activeRole: 'default',
     mcpServers: [{
       id: 'mock', command: process.execPath, args: [mockServer],
@@ -133,6 +136,25 @@ async function main() {
   if (!saved || !saved.config || !saved.config.allowDelegation ||
       (saved.config.roles || []).length !== 1) {
     fails.push('配置三期字段未正确回传：' + JSON.stringify(saved && saved.config));
+  }
+
+  // C1b. 面板回传（公开配置不含 env/cwd）不能把已保存的 env/cwd 抹掉
+  const cfgView = await js("window.electronAPI.agentConfigGet()").catch(() => null);
+  const viewServers = (cfgView && Array.isArray(cfgView.mcpServers)) ? cfgView.mcpServers : [];
+  if (!viewServers.length) fails.push('公开配置未返回 MCP server 列表');
+  const resaved = await js("window.electronAPI.agentConfigSet(" + JSON.stringify({
+    baseUrl: base, model: 'mock-model', apiKey: 'sk-phase3-diag',
+    includePage: false, autoTitle: false, allowDelegation: true,
+    roles: [{ id: 'reviewer', name: '审查员', systemPrompt: '你是审查员，只输出结论', skills: ['review-style'] }],
+    activeRole: 'default',
+    mcpServers: viewServers
+  }) + ")");
+  if (!resaved || !resaved.ok) fails.push('二次保存配置失败：' + JSON.stringify(resaved));
+  const diskCfg = readConfigFile();
+  const diskMock = (Array.isArray(diskCfg.mcpServers) ? diskCfg.mcpServers : []).find((s) => s.id === 'mock');
+  if (!diskMock) fails.push('落盘配置里没有 MCP server');
+  else if (!diskMock.env || diskMock.env.ELECTRON_RUN_AS_NODE !== '1') {
+    fails.push('保存设置后 MCP server 的 env 被抹掉：' + JSON.stringify(diskMock.env));
   }
 
   // 等 MCP 同步完成
@@ -223,7 +245,14 @@ async function main() {
   if (!seenSystems.some((s) => s.indexOf('你是审查员') !== -1)) {
     fails.push('子角色 system prompt 未出现在请求中：' + JSON.stringify(seenSystems.map((s) => s.slice(0, 60))));
   }
+  // 角色专属技能必须真的注入子智能体的 system prompt
+  if (!seenSystems.some((s) => s.indexOf('逐条列出问题') !== -1)) {
+    fails.push('角色专属技能未注入子智能体 system prompt：' + JSON.stringify(seenSystems.map((s) => s.slice(0, 80))));
+  }
   if (!bEvents.some((e) => e.type === 'done')) fails.push('delegate 路径未收到 done');
+
+  // E. 技能正文是运行时产物，不应被写进配置文件
+  if ('loadedSkills' in readConfigFile()) fails.push('技能正文被写进了配置文件');
 
   finish({
     pass: fails.length === 0, fails,

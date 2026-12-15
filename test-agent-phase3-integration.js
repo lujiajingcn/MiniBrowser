@@ -99,6 +99,24 @@ async function main() {
     assert.ok(M.parseMcpToolName(full));
   });
 
+  await test('MCP：同 id 改了启动配置必须重启进程（否则改动不生效）', async () => {
+    const c2 = new McpClient(() => {});
+    const server = path.join(__dirname, 'tools', 'mock-mcp-server.js');
+    const r1 = await c2.start({ id: 'x', command: process.execPath, args: [server] });
+    assert.equal(r1.ok, true, r1.error);
+    const pid1 = c2.servers.get('x').proc.pid;
+    // 配置没变：复用原进程，不重复拉起
+    await c2.start({ id: 'x', command: process.execPath, args: [server] });
+    assert.equal(c2.servers.get('x').proc.pid, pid1);
+    // 配置变了：必须换成新进程
+    const r2 = await c2.start({ id: 'x', command: process.execPath, args: [server, '--CHANGED'] });
+    assert.equal(r2.ok, true, r2.error);
+    const pid2 = c2.servers.get('x').proc.pid;
+    assert.notEqual(pid2, pid1);
+    assert.deepEqual(c2.servers.get('x').cfg.args, [server, '--CHANGED']);
+    c2.shutdown();
+  });
+
   client.shutdown();
 
   fs.rmSync(UD, { recursive: true, force: true });

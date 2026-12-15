@@ -162,7 +162,7 @@
     delegateRow.append(delegateChk,
       h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
 
-    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存」自动重连）');
+    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存」自动重连，已配置的 env/cwd 会保留）');
     const mcpInput = h('textarea', 'ag-input ag-code');
     mcpInput.rows = 3;
     mcpInput.spellcheck = false;
@@ -751,6 +751,10 @@
 
   // ---------- 三期：角色 / 技能 / MCP ----------
 
+  // 技能列表是否已成功渲染：没渲染出来时保存不能覆盖 enabledSkills，
+  // 否则一次普通保存就会把用户勾选的技能静默清空。
+  let skillsListed = false;
+
   function fillRoles(roles, activeId) {
     el.roleSel.innerHTML = '';
     el.roleSel.appendChild(new Option('默认助手', 'default'));
@@ -760,12 +764,15 @@
 
   function refreshSkills(enabledIds) {
     el.skillList.innerHTML = '';
+    // 先标记为「未渲染」：加载中或失败时都不能拿它去覆盖 enabledSkills。
+    skillsListed = false;
     if (!api.agentSkillsList) {
       el.skillList.appendChild(h('div', 'ag-note muted', '技能列表不可用'));
       return;
     }
     api.agentSkillsList().then((list) => {
       el.skillList.innerHTML = '';
+      skillsListed = true;
       if (!list || !list.length) {
         el.skillList.appendChild(h('div', 'ag-note muted',
           '未发现技能。把 SKILL.md 放到 %APPDATA%\\MiniBrowser\\AgentSkills\\<名称>\\ 下即可。'));
@@ -804,9 +811,12 @@
     const roles = (cfg && cfg.roles) || [];
     patch.activeRole = roleId;
     patch.allowDelegation = el.delegateChk.checked;
-    patch.enabledSkills = Array.from(el.skillList.querySelectorAll('input[data-skill-id]'))
-      .filter((chk) => chk.checked)
-      .map((chk) => chk.dataset.skillId);
+    // 只有技能列表确实渲染出来了才回写勾选结果；否则保留配置文件里的原值。
+    if (skillsListed) {
+      patch.enabledSkills = Array.from(el.skillList.querySelectorAll('input[data-skill-id]'))
+        .filter((chk) => chk.checked)
+        .map((chk) => chk.dataset.skillId);
+    }
     try {
       const servers = JSON.parse(el.mcpInput.value.trim() || '[]');
       if (!Array.isArray(servers)) throw new Error('不是数组');

@@ -146,6 +146,36 @@ function normalizeServerConfig(raw) {
   };
 }
 
+/**
+ * 合并渲染层回传的 MCP server 数组与已保存的配置。
+ *
+ * 渲染层拿到的公开配置不含 env/cwd（避免在界面上暴露 server 的环境变量），
+ * 若直接整体覆盖，用户保存任何一项设置都会把已存的 env/cwd 抹掉。
+ * 这里按「面板没给就沿用已存的」合并；面板里显式写了 env/cwd 则以面板为准
+ *（写 env:{} 或 cwd:"" 即可清空）。
+ */
+function mergeMcpServers(incoming, stored) {
+  const prev = new Map();
+  for (const s of Array.isArray(stored) ? stored : []) {
+    if (s && s.id != null) prev.set(String(s.id), s);
+  }
+  const out = [];
+  for (const raw of Array.isArray(incoming) ? incoming : []) {
+    if (!raw || typeof raw !== 'object') { out.push(raw); continue; }
+    const old = prev.get(String(raw.id || ''));
+    if (!old) { out.push(raw); continue; }
+    const merged = Object.assign({}, raw);
+    if (!Object.prototype.hasOwnProperty.call(merged, 'env')) {
+      merged.env = Object.assign({}, old.env || {});
+    }
+    if (!Object.prototype.hasOwnProperty.call(merged, 'cwd')) {
+      merged.cwd = old.cwd || '';
+    }
+    out.push(merged);
+  }
+  return out;
+}
+
 module.exports = {
   MCP_TOOL_PREFIX,
   MAX_LINE_CHARS,
@@ -159,5 +189,6 @@ module.exports = {
   parseMcpToolName,
   toToolDefinitions,
   contentToText,
-  normalizeServerConfig
+  normalizeServerConfig,
+  mergeMcpServers
 };

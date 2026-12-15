@@ -173,4 +173,33 @@ test('normalizeServerConfig：命令/env 白名单', () => {
   assert.equal(MCP.normalizeServerConfig({ id: 'fs', command: '' }).ok, false);
 });
 
+test('mergeMcpServers：面板回传不丢 env/cwd，显式写了才覆盖', () => {
+  const stored = [{
+    id: 'fs', command: 'node', args: ['server.js'],
+    env: { MCP_TOKEN: 'secret' }, cwd: 'C:\\work', enabled: true
+  }];
+  // 渲染层拿到的公开配置不含 env/cwd
+  const publicView = stored.map((s) => ({ id: s.id, command: s.command, args: s.args, enabled: s.enabled }));
+  const merged = MCP.mergeMcpServers(publicView, stored);
+  assert.equal(merged[0].env.MCP_TOKEN, 'secret');
+  assert.equal(merged[0].cwd, 'C:\\work');
+  // 面板里显式写了就以面板为准（可用来清空）
+  const cleared = MCP.mergeMcpServers(
+    [{ id: 'fs', command: 'node', args: ['server.js'], env: {}, cwd: '' }], stored);
+  assert.deepEqual(cleared[0].env, {});
+  assert.equal(cleared[0].cwd, '');
+  // 没有对应旧配置的 server 原样保留
+  const fresh = MCP.mergeMcpServers([{ id: 'new', command: 'node', args: [] }], stored);
+  assert.equal(fresh[0].id, 'new');
+});
+
+test('collectSkillIds：全局启用项 ∪ 角色声明的技能', () => {
+  const ids = SKILL.collectSkillIds({
+    enabledSkills: ['global-a'],
+    roles: [{ id: 'r', skills: ['role-a'] }, { id: 'r2', skills: ['role-a', 'global-a'] }]
+  });
+  assert.deepEqual(ids.sort(), ['global-a', 'role-a']);
+  assert.deepEqual(SKILL.collectSkillIds({}).length, 0);
+});
+
 console.log('[agent-phase3] 全部通过：' + passed + ' 项');

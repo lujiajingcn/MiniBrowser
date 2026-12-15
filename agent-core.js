@@ -81,6 +81,8 @@ function loadConfig() {
   }
   configCache = Object.assign({}, P.DEFAULT_CONFIG, raw, { apiKey: key });
   if (!configCache.workspaceRoot) configCache.workspaceRoot = defaultWorkspace();
+  // 技能正文是运行时产物，绝不从配置文件里读（旧版本曾误写进去）。
+  delete configCache.loadedSkills;
   return configCache;
 }
 
@@ -88,6 +90,7 @@ function saveConfig(next) {
   const toWrite = Object.assign({}, next);
   delete toWrite.apiKey;
   delete toWrite.apiKeyEnc;
+  delete toWrite.loadedSkills; // 技能正文是运行时产物，不进配置文件
   if (next.apiKey && safeStorage.isEncryptionAvailable()) {
     toWrite.apiKeyEnc = safeStorage.encryptString(next.apiKey).toString('base64');
   } else if (next.apiKey) {
@@ -388,10 +391,13 @@ function mcpStatus() {
   return getMcpClient().listServers();
 }
 
-/** 加载当前角色/全局启用的技能正文，注入 system prompt。 */
+/**
+ * 加载要注入 system prompt 的技能正文。
+ * 取「全局启用项」与「所有角色声明的技能」的并集：角色专属技能必须先被加载出来，
+ * 否则角色 skills 里独有的技能在注入阶段会被过滤掉，等于永远不生效。
+ */
 function loadedSkills(cfg) {
-  return TOOLS.loadSkills(app.getPath('userData'),
-    Array.isArray(cfg.enabledSkills) ? cfg.enabledSkills : []);
+  return TOOLS.loadSkills(app.getPath('userData'), SKILL.collectSkillIds(cfg));
 }
 
 function workspaceRoot(cfg) {
@@ -966,21 +972,41 @@ async function runDelegate(cfg, roleId, task, ctrl, requestId) {
   if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
   const onAbort = () => abortController(subCtrl);
   ctrl.abortHooks.add(onAbort);
+  // 子调用自带超时上限：超时就中断这次子请求并如实报错，不让整轮对话挂死。
+  let timeoutTimer = null;
+  const timeout = new Promise((resolve) => {
+    timeoutTimer = setTimeout(() => {
+      abortController(subCtrl);
+      resolve({
+        ok: false,
+        error: '子智能体调用超时（' + Math.round(DELEGATE_TIMEOUT_MS / 1000) + ' 秒）'
+      });
+    }, DELEGATE_TIMEOUT_MS);
+  });
   try {
-    const r = await callModel(cfg, [{ role: 'user', content: String(task).slice(0, 20000) }],
-      subCtrl, () => {}, { tools: [], systemPrompt: system });
+    const r = await Promise.race([
+      callModel(cfg, [{ role: 'user', content: String(task).slice(0, 20000) }],
+        subCtrl, () => {}, { tools: [], systemPrompt: system }),
+      timeout
+    ]);
+    if (!r || r.ok === false) {
+      return { ok: false, error: (r && r.error) || '子智能体调用失败' };
+    }
     return { ok: true, role: String(role.name || role.id), text: r.content || '' };
   } catch (e) {
     return { ok: false, error: '子智能体调用失败：' + ((e && e.message) || String(e)) };
   } finally {
     ctrl.abortHooks.delete(onAbort);
     clearTimeout(subCtrl.timer);
+    clearTimeout(timeoutTimer);
   }
 }
 
 async function runAgentLoop(cfg, session, ctrl, requestId) {
-  cfg.loadedSkills = loadedSkills(cfg);
-  const systemPrompt = P.buildSystemPrompt(cfg);
+  // 技能正文挂在这份副本上，不要写回 cfg —— cfg 就是 loadConfig() 的缓存对象，
+  // 写回去会被 saveConfig 一起落盘（配置文件会越滚越大）。
+  const promptCfg = Object.assign({}, cfg, { loadedSkills: loadedSkills(cfg) });
+  const systemPrompt = P.buildSystemPrompt(promptCfg);
   const llmMessages = [{ role: 'system', content: systemPrompt }]
     .concat(session.messages.map(toLlmMessage));
   const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
@@ -1262,7 +1288,15 @@ function setupAgent() {
 
   ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
   ipcMain.handle('mb-agent-config-set', async (_e, patch) => {
-    const checked = P.validateConfigPatch(patch, loadConfig());
+    // 渲染层回传的 MCP server 数组不含 env/cwd（公开配置刻意不暴露它们），
+    // 直接整体覆盖会在用户保存任何设置时抹掉已存的环境变量与工作目录，
+    // 这里先按 id 把旧值合并回来，再交给校验层。
+    const raw = (patch && typeof patch === 'object') ? patch : {};
+    const merged = Object.assign({}, raw);
+    if (Array.isArray(raw.mcpServers)) {
+      merged.mcpServers = M.mergeMcpServers(raw.mcpServers, loadConfig().mcpServers);
+    }
+    const checked = P.validateConfigPatch(merged, loadConfig());
     if (!checked.ok) return { ok: false, error: checked.error };
     try {
       // 工作区根目录创建好；MCP 配置变更时同步进程（启停）。

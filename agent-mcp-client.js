@@ -16,17 +16,43 @@ const M = require('./agent-mcp.js');
 const START_TIMEOUT_MS = 15000;
 const REQUEST_TIMEOUT_MS = 30000;
 
+/** env 的键序可能不同，按键排序后再比较，避免「值没变」被误判成「配置变了」。 */
+function stableEnv(env) {
+  const out = {};
+  for (const k of Object.keys(env || {}).sort()) out[k] = String(env[k]);
+  return JSON.stringify(out);
+}
+
+/**
+ * 配置是否变了：命令、参数、环境变量、工作目录任一不同就得重启进程。
+ * 只看「有没有这个 server」是不够的——改了启动命令却不重启，配置永远不生效。
+ */
+function configChanged(oldCfg, newCfg) {
+  const a = oldCfg || {};
+  const b = newCfg || {};
+  if (String(a.command || '') !== String(b.command || '')) return true;
+  if (JSON.stringify(a.args || []) !== JSON.stringify(b.args || [])) return true;
+  if (stableEnv(a.env) !== stableEnv(b.env)) return true;
+  if (String(a.cwd || '') !== String(b.cwd || '')) return true;
+  return false;
+}
+
 class McpClient {
   constructor(onEvent) {
     this.servers = new Map(); // id -> { proc, cfg, nextId, pending, tools, buffer, stderr, ready }
     this.onEvent = typeof onEvent === 'function' ? onEvent : () => {};
   }
 
-  /** 启动一个 server；幂等：已 ready 的直接返回已有工具。 */
+  /**
+   * 启动一个 server；幂等：已 ready 且配置没变时直接返回已有工具。
+   * 配置变了（命令/参数/env/cwd）先停掉旧进程再按新配置重启，否则改动不生效。
+   */
   async start(config) {
     const id = String(config.id || '');
     const existing = this.servers.get(id);
-    if (existing && existing.ready) return { ok: true, tools: existing.tools.slice() };
+    if (existing && existing.ready && !configChanged(existing.cfg, config)) {
+      return { ok: true, tools: existing.tools.slice() };
+    }
     if (existing) this.stop(id);
 
     let proc;
@@ -172,4 +198,4 @@ class McpClient {
   }
 }
 
-module.exports = { McpClient, START_TIMEOUT_MS, REQUEST_TIMEOUT_MS };
+module.exports = { McpClient, START_TIMEOUT_MS, REQUEST_TIMEOUT_MS, configChanged };
