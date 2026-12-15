@@ -22,6 +22,18 @@
   let preparing = false; // 正在预读选中链接正文，尚未发出 agentChat 请求
   let answerEl = null;
 
+  // 历史对话交互状态：多选模式、选中集合、重命名中的项、弹出的操作菜单
+  let multiSelect = false;
+  const selectedIds = new Set();
+  let renamingId = '';
+  let openMenu = null;
+
+  // 输入框上方的快捷提问下拉项；选择后把文案写入输入框，由用户确认后再发送。
+  const QUICK_PROMPTS = [
+    '总结当前页面中的内容',
+    '当前页面中的重点有哪些'
+  ];
+
   const el = {};
 
   function h(tag, cls, text) {
@@ -54,6 +66,20 @@
     const historyList = h('div', 'ag-history-list');
     history.append(historyHead, historyList);
     root.appendChild(history);
+
+    // 多选模式下的批量操作条（默认隐藏，紧跟在历史列表之后）
+    const batchBar = h('div', 'ag-batch-bar hidden');
+    [
+      ['all', '全选'], ['pin', '置顶'], ['unpin', '取消置顶'],
+      ['delete', '删除'], ['done', '完成']
+    ].forEach(([act, label]) => {
+      const b = h('button', 'ag-batch-btn' + (act === 'delete' ? ' danger' : ''), label);
+      b.type = 'button';
+      b.dataset.act = act;
+      batchBar.appendChild(b);
+    });
+    el.batchBar = batchBar;
+    root.appendChild(batchBar);
 
     const config = h('div', 'ag-config hidden');
     const presetRow = h('label', 'ag-row');
@@ -102,6 +128,18 @@
     root.appendChild(messages);
 
     const composer = h('div', 'ag-composer');
+    // 快捷提问下拉框：放在输入框正上方，默认只显示占位项。
+    const promptSelect = h('select', 'ag-input ag-prompt-select');
+    promptSelect.title = '快捷提问';
+    promptSelect.setAttribute('aria-label', '快捷提问');
+    const promptPlaceholder = h('option', '', '常用提问…');
+    promptPlaceholder.value = '';
+    promptSelect.appendChild(promptPlaceholder);
+    QUICK_PROMPTS.forEach((text) => {
+      const option = h('option', '', text);
+      option.value = text;
+      promptSelect.appendChild(option);
+    });
     const input = h('textarea', 'ag-input');
     input.rows = 3;
     input.placeholder = '提问…（Enter 发送，Shift+Enter 换行）';
@@ -110,14 +148,14 @@
     const sendBtn = h('button', 'ag-btn primary', '发送');
     const stopBtn = h('button', 'ag-btn hidden', '停止');
     cActions.append(sendBtn, stopBtn);
-    composer.append(input, cActions);
+    composer.append(promptSelect, input, cActions);
     root.appendChild(composer);
 
     Object.assign(el, {
       toolbar, newBtn, delBtn, setBtn, history, historyCount, historyList,
       config, presetSel, baseInput, modelInput, keyInput, pageChk, status, saveBtn, testBtn,
       context, contextText, contextClear,
-      messages, input, sendBtn, stopBtn
+      messages, promptSelect, input, sendBtn, stopBtn
     });
   }
 
@@ -146,23 +184,66 @@
     return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
   }
 
+  function closeSessionMenu() {
+    if (openMenu && openMenu.parentNode) openMenu.parentNode.removeChild(openMenu);
+    openMenu = null;
+  }
+
   function renderSessions() {
+    closeSessionMenu();
     el.historyList.innerHTML = '';
     el.historyCount.textContent = sessions.length ? '(' + sessions.length + ')' : '';
+    el.batchBar.classList.toggle('hidden', !multiSelect);
     if (!sessions.length) {
       el.historyList.appendChild(h('div', 'ag-history-empty', '暂无历史对话'));
       return;
     }
     for (const s of sessions) {
-      const item = h('button', 'ag-history-item' + (s.id === currentId ? ' active' : ''));
-      item.type = 'button';
+      const item = h('div', 'ag-history-item' +
+        (s.id === currentId ? ' active' : '') + (s.pinned ? ' pinned' : '') +
+        (multiSelect && selectedIds.has(s.id) ? ' selected' : ''));
       item.dataset.id = s.id;
-      item.title = (s.title || '新对话') + (s.preview ? ' — ' + s.preview : '');
-      const title = h('span', 'ag-history-item-title', s.title || '新对话');
-      const meta = h('span', 'ag-history-item-meta',
-        relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : ''));
-      item.append(title, meta);
+
+      // 多选模式下左侧显示勾选框
+      if (multiSelect) {
+        const chk = h('input', 'ag-history-check');
+        chk.type = 'checkbox';
+        chk.checked = selectedIds.has(s.id);
+        chk.dataset.id = s.id;
+        item.appendChild(chk);
+      }
+
+      // 主点击区（标题 + 时间/摘要），重命名时换成输入框
+      const main = h('div', 'ag-history-main');
+      main.dataset.id = s.id;
+      main.title = (s.title || '新对话') + (s.preview ? ' — ' + s.preview : '');
+      if (renamingId === s.id) {
+        const input = h('input', 'ag-history-rename-input');
+        input.type = 'text';
+        input.value = s.title || '新对话';
+        input.dataset.id = s.id;
+        main.appendChild(input);
+      } else {
+        const title = h('span', 'ag-history-item-title', (s.pinned ? '📌 ' : '') + (s.title || '新对话'));
+        const meta = h('span', 'ag-history-item-meta',
+          relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : ''));
+        main.append(title, meta);
+      }
+      item.appendChild(main);
+
+      // 最右侧「···」按钮
+      const more = h('button', 'ag-history-more', '···');
+      more.type = 'button';
+      more.title = '更多操作';
+      more.dataset.id = s.id;
+      item.appendChild(more);
+
       el.historyList.appendChild(item);
+    }
+    // 若有正在重命名的项，聚焦输入框
+    if (renamingId) {
+      const input = el.historyList.querySelector('.ag-history-rename-input');
+      if (input) { input.focus(); input.select(); }
     }
   }
 
@@ -174,6 +255,108 @@
     } catch (_) {
       /* 会话列表读取失败不阻断对话 */
     }
+  }
+
+  function findSession(id) {
+    return sessions.find((s) => s.id === id) || null;
+  }
+
+  // 弹出单条会话的操作菜单（重命名 / 置顶 / 分享 / 多选 / 删除）
+  function openSessionMenu(anchor, id) {
+    closeSessionMenu();
+    const s = findSession(id);
+    if (!s) return;
+    const menu = h('div', 'ag-session-menu');
+    const defs = [
+      ['重命名', 'rename'],
+      [s.pinned ? '取消置顶' : '置顶', 'pin'],
+      ['分享（导出 Markdown）', 'export'],
+      ['多选', 'multiselect'],
+      ['删除', 'delete']
+    ];
+    for (const [label, act] of defs) {
+      const b = h('button', 'ag-session-menu-item' + (act === 'delete' ? ' danger' : ''), label);
+      b.type = 'button';
+      b.dataset.act = act;
+      b.dataset.id = id;
+      menu.appendChild(b);
+    }
+    document.body.appendChild(menu);
+    // 定位在按钮附近，避免超出视口
+    const r = anchor.getBoundingClientRect();
+    const mw = 168;
+    const mh = menu.offsetHeight || 150;
+    let left = r.left - 4;
+    let top = r.bottom + 4;
+    if (left + mw > window.innerWidth) left = window.innerWidth - mw - 8;
+    if (top + mh > window.innerHeight) top = r.top - mh - 4;
+    menu.style.left = Math.max(8, left) + 'px';
+    menu.style.top = Math.max(8, top) + 'px';
+    openMenu = menu;
+  }
+
+  async function doRename(id) {
+    renamingId = id;
+    renderSessions();
+  }
+
+  async function commitRename(id, value) {
+    renamingId = '';
+    const title = String(value || '').trim();
+    if (!title || !api.agentSessionRename) { renderSessions(); return; }
+    try {
+      const r = await api.agentSessionRename(id, title);
+      if (r && r.ok) await refreshSessions();
+      else note('重命名失败：' + ((r && r.error) || '未知错误'), 'error');
+    } catch (e) {
+      note('重命名失败：' + ((e && e.message) || e), 'error');
+      renderSessions();
+    }
+  }
+
+  async function doPin(id, pinned) {
+    if (!api.agentSessionPin) return;
+    try {
+      const r = await api.agentSessionPin(id, pinned);
+      if (r && r.ok) await refreshSessions();
+      else note('置顶操作失败：' + ((r && r.error) || '未知错误'), 'error');
+    } catch (e) {
+      note('置顶操作失败：' + ((e && e.message) || e), 'error');
+    }
+  }
+
+  async function doExport(id) {
+    if (!api.agentSessionExport) return;
+    try {
+      const r = await api.agentSessionExport(id);
+      if (r && r.ok) note('已导出 Markdown：' + r.path, 'muted');
+      else if (!r || !r.canceled) note('导出失败：' + ((r && r.error) || '未知错误'), 'error');
+    } catch (e) {
+      note('导出失败：' + ((e && e.message) || e), 'error');
+    }
+  }
+
+  async function doDeleteOne(id) {
+    if (!api.agentSessionDelete) return;
+    if (!window.confirm('删除该对话？会话文件会移入回收站。')) return;
+    try {
+      const r = await api.agentSessionDelete(id);
+      if (r && r.ok) {
+        if (id === currentId) { currentId = ''; renderWelcome(); }
+        selectedIds.delete(id);
+        await refreshSessions();
+      } else {
+        note('删除失败：' + ((r && r.error) || '未知错误'), 'error');
+      }
+    } catch (e) {
+      note('删除失败：' + ((e && e.message) || e), 'error');
+    }
+  }
+
+  function toggleMultiSelect(on) {
+    multiSelect = !!on;
+    if (!multiSelect) selectedIds.clear();
+    renderSessions();
   }
 
   async function htmlOf(text) {
@@ -427,21 +610,115 @@
       renderSessions();
       renderWelcome();
     });
-    el.delBtn.addEventListener('click', async () => {
-      if (!currentId || !api.agentSessionDelete) return;
-      if (!window.confirm('删除当前对话？会话文件会移入回收站。')) return;
-      const r = await api.agentSessionDelete(currentId);
-      if (r && r.ok) {
-        currentId = '';
-        await refreshSessions();
-        renderWelcome();
-      } else {
-        note('删除失败：' + ((r && r.error) || '未知错误'), 'error');
-      }
+    el.delBtn.addEventListener('click', () => {
+      if (currentId) doDeleteOne(currentId);
     });
     el.historyList.addEventListener('click', (e) => {
-      const btn = e.target.closest('.ag-history-item');
-      if (btn && btn.dataset.id && btn.dataset.id !== currentId) loadChat(btn.dataset.id);
+      // 多选勾选框：不触发打开会话
+      const chk = e.target.closest('.ag-history-check');
+      if (chk) {
+        const id = chk.dataset.id;
+        if (chk.checked) selectedIds.add(id);
+        else selectedIds.delete(id);
+        const row = chk.closest('.ag-history-item');
+        if (row) row.classList.toggle('selected', chk.checked);
+        return;
+      }
+      // 重命名输入框：点击不冒泡打开会话
+      if (e.target.closest('.ag-history-rename-input')) return;
+      // 「···」按钮：打开操作菜单
+      const more = e.target.closest('.ag-history-more');
+      if (more) {
+        e.stopPropagation();
+        openSessionMenu(more, more.dataset.id);
+        return;
+      }
+      const item = e.target.closest('.ag-history-item');
+      if (!item || !item.dataset.id) return;
+      if (multiSelect) {
+        // 多选模式下点击整行 = 切换勾选
+        const id = item.dataset.id;
+        const on = !selectedIds.has(id);
+        if (on) selectedIds.add(id); else selectedIds.delete(id);
+        item.classList.toggle('selected', on);
+        const chk = item.querySelector('.ag-history-check');
+        if (chk) chk.checked = on;
+        return;
+      }
+      if (item.dataset.id !== currentId) loadChat(item.dataset.id);
+    });
+    // 重命名输入框：回车提交，失焦提交，Esc 取消
+    el.historyList.addEventListener('keydown', (e) => {
+      const input = e.target.closest('.ag-history-rename-input');
+      if (!input) return;
+      if (e.key === 'Enter') { e.preventDefault(); commitRename(input.dataset.id, input.value); }
+      else if (e.key === 'Escape') { e.preventDefault(); renamingId = ''; renderSessions(); }
+    });
+    el.historyList.addEventListener('focusout', (e) => {
+      const input = e.target.closest('.ag-history-rename-input');
+      if (input && renamingId === input.dataset.id) commitRename(input.dataset.id, input.value);
+    });
+
+    // 操作菜单点击：分发到对应操作
+    document.addEventListener('click', (e) => {
+      const mi = e.target.closest('.ag-session-menu-item');
+      if (mi) {
+        const id = mi.dataset.id;
+        const act = mi.dataset.act;
+        closeSessionMenu();
+        if (act === 'rename') doRename(id);
+        else if (act === 'pin') {
+          const s = findSession(id);
+          if (s) doPin(id, !s.pinned);
+        }
+        else if (act === 'export') doExport(id);
+        else if (act === 'multiselect') { toggleMultiSelect(true); if (id) selectedIds.add(id); renderSessions(); }
+        else if (act === 'delete') doDeleteOne(id);
+        return;
+      }
+      // 点击空白处关闭菜单
+      if (openMenu && !e.target.closest('.ag-history-more')) closeSessionMenu();
+    });
+    window.addEventListener('resize', closeSessionMenu);
+
+    // 批量操作条
+    el.batchBar.addEventListener('click', async (e) => {
+      const b = e.target.closest('.ag-batch-btn');
+      if (!b) return;
+      const act = b.dataset.act;
+      if (act === 'done') { toggleMultiSelect(false); return; }
+      if (act === 'all') {
+        const all = sessions.every((s) => selectedIds.has(s.id));
+        selectedIds.clear();
+        if (!all) sessions.forEach((s) => selectedIds.add(s.id));
+        renderSessions();
+        return;
+      }
+      const ids = Array.from(selectedIds);
+      if (!ids.length) { note('请先勾选要操作的对话', 'muted'); return; }
+      if (act === 'pin' || act === 'unpin') {
+        if (!api.agentSessionPinBatch) return;
+        try {
+          const r = await api.agentSessionPinBatch(ids, act === 'pin');
+          if (r && r.ok) { note('已' + (act === 'pin' ? '置顶' : '取消置顶') + ' ' + (r.changed || 0) + ' 个对话', 'muted'); await refreshSessions(); }
+          else note('批量操作失败：' + ((r && r.error) || '未知错误'), 'error');
+        } catch (err) {
+          note('批量操作失败：' + ((err && err.message) || err), 'error');
+        }
+      } else if (act === 'delete') {
+        if (!api.agentSessionDeleteBatch) return;
+        if (!window.confirm('删除选中的 ' + ids.length + ' 个对话？会话文件会移入回收站。')) return;
+        try {
+          const r = await api.agentSessionDeleteBatch(ids);
+          if (r && r.ok) {
+            if (selectedIds.has(currentId)) { currentId = ''; renderWelcome(); }
+            note('已删除 ' + (r.changed || 0) + ' 个对话', 'muted');
+            await refreshSessions();
+          } else note('批量删除失败：' + ((r && r.error) || '未知错误'), 'error');
+        } catch (err) {
+          note('批量删除失败：' + ((err && err.message) || err), 'error');
+        }
+      }
     });
     el.setBtn.addEventListener('click', () => el.config.classList.toggle('hidden'));
     el.presetSel.addEventListener('change', () => {
@@ -488,12 +765,27 @@
       }
     });
     el.contextClear.addEventListener('click', () => updateContextChip(''));
+    el.promptSelect.addEventListener('change', () => {
+      const text = el.promptSelect.value;
+      if (!text) return;
+      el.input.value = text;
+      // 复位占位项，便于连续选择同一模板时仍能触发 change。
+      el.promptSelect.value = '';
+      el.input.focus();
+      if (typeof el.input.setSelectionRange === 'function') {
+        el.input.setSelectionRange(text.length, text.length);
+      }
+    });
     el.sendBtn.addEventListener('click', send);
     el.stopBtn.addEventListener('click', () => {
       if (!streamingId || !api.agentStop) return;
       api.agentStop(streamingId);
     });
     el.input.addEventListener('keydown', (e) => {
+      // 中文/日文等输入法组合期间：Enter 是用来选字的，绝不能当「发送」，
+      // 否则拼音选字时一按 Enter 就把消息发出、输入框清空，表现为「没法正常输入中文」。
+      // keyCode 229 是部分输入法在 composition 期间的兼容信号。
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         send();

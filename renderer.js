@@ -1773,6 +1773,12 @@ function setSidebarWidth(width, persist = true) {
     document.body.classList.remove('sidebar-resizing');
   };
   window.addEventListener('mouseup', endDrag);
+  // 兜底：拖拽中鼠标松开事件可能因指针已离开窗口 / 窗口失焦而丢失，
+  // 一旦漏掉，全屏透明遮罩会一直盖住页面（含侧边栏输入框），导致点不进、输不了。
+  window.addEventListener('mouseleave', endDrag);
+  window.addEventListener('blur', endDrag);
+  const shieldEl = document.getElementById('sidebar-drag-shield');
+  if (shieldEl) shieldEl.addEventListener('mouseup', endDrag);
 })();
 
 // ---------- 工具栏事件（作用于当前活动标签） ----------

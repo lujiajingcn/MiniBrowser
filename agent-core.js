@@ -16,7 +16,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, ipcMain, net, shell, safeStorage, BrowserWindow } = require('electron');
+const { app, ipcMain, net, shell, safeStorage, BrowserWindow, dialog } = require('electron');
 const P = require('./agent-protocol.js');
 const { saveTextClip } = require('./text-clips.js');
 
@@ -156,10 +156,15 @@ function listSessions() {
       id: s.id,
       title: s.title || '新对话',
       updatedAt: s.updatedAt || 0,
+      pinned: !!s.pinned,
       preview: P.truncateText((lastUser && (lastUser.displayText || lastUser.content)) || '', 40)
     });
   }
-  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  // 置顶优先，组内按更新时间倒序。
+  out.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+  });
   return out;
 }
 
@@ -172,6 +177,93 @@ async function deleteSession(id) {
     return { ok: true, id };
   } catch (e) {
     if (!fs.existsSync(file)) return { ok: true, id };
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+}
+
+/** 重命名会话标题；标题做长度与空白清理。 */
+function renameSession(id, title) {
+  if (!isValidSessionId(id)) return { ok: false, error: '无效会话 ID' };
+  const s = loadSession(id);
+  if (!s) return { ok: false, error: '会话不存在' };
+  const t = String(title == null ? '' : title).trim().slice(0, 80) || '新对话';
+  s.title = t;
+  const r = saveSession(s);
+  return r.ok ? { ok: true, id, title: t } : r;
+}
+
+/**
+ * 置顶 / 取消置顶。置顶标记存在会话 JSON 的 pinned 字段；
+ * listSessions 会据此把置顶项排到最前（组内仍按更新时间倒序）。
+ */
+function pinSession(id, pinned) {
+  if (!isValidSessionId(id)) return { ok: false, error: '无效会话 ID' };
+  const s = loadSession(id);
+  if (!s) return { ok: false, error: '会话不存在' };
+  s.pinned = !!pinned;
+  const r = saveSession(s);
+  return r.ok ? { ok: true, id, pinned: !!pinned } : r;
+}
+
+/** 批量置顶 / 取消置顶；返回成功数量，单项失败不影响其余。 */
+function pinSessions(ids, pinned) {
+  const list = Array.isArray(ids) ? ids : [];
+  let ok = 0;
+  for (const id of list) {
+    const r = pinSession(id, pinned);
+    if (r.ok) ok++;
+  }
+  return { ok: true, changed: ok };
+}
+
+/** 批量删除；逐项移入回收站，返回成功数量。 */
+async function deleteSessions(ids) {
+  const list = Array.isArray(ids) ? ids : [];
+  let ok = 0;
+  for (const id of list) {
+    const r = await deleteSession(id);
+    if (r.ok) ok++;
+  }
+  return { ok: true, changed: ok };
+}
+
+/** 把一个会话导出为 Markdown 文件（分享 = 导出文件）。 */
+function sessionToMarkdown(s) {
+  const lines = ['# ' + (s.title || '新对话'), ''];
+  lines.push('> 导出时间：' + new Date().toLocaleString('zh-CN'));
+  lines.push('');
+  for (const m of (s.messages || [])) {
+    if (m.role === 'user') {
+      lines.push('## 用户', '');
+      lines.push(String(m.displayText || m.content || ''));
+      lines.push('');
+    } else if (m.role === 'assistant') {
+      lines.push('## 助手', '');
+      lines.push(String(m.content || ''));
+      lines.push('');
+    } else if (m.role === 'tool') {
+      lines.push('> 工具调用：' + String(m.name || '') + ' ' + String(m.content || '').slice(0, 120));
+      lines.push('');
+    }
+  }
+  return lines.join('\n');
+}
+
+async function exportSession(id, win) {
+  if (!isValidSessionId(id)) return { ok: false, error: '无效会话 ID' };
+  const s = loadSession(id);
+  if (!s) return { ok: false, error: '会话不存在' };
+  const safeName = (s.title || '新对话').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+  const { canceled, filePath } = await dialog.showSaveDialog(win, {
+    title: '导出对话为 Markdown',
+    defaultPath: safeName + '.md',
+    filters: [{ name: 'Markdown 文件', extensions: ['md'] }, { name: '文本文件', extensions: ['txt'] }]
+  });
+  if (canceled || !filePath) return { ok: false, canceled: true };
+  try {
+    fs.writeFileSync(filePath, sessionToMarkdown(s), 'utf8');
+    return { ok: true, path: filePath };
+  } catch (e) {
     return { ok: false, error: (e && e.message) || String(e) };
   }
 }
@@ -615,6 +707,14 @@ function setupAgent() {
   ipcMain.handle('mb-agent-sessions-list', () => listSessions());
   ipcMain.handle('mb-agent-session-load', (_e, id) => loadSession(id));
   ipcMain.handle('mb-agent-session-delete', (_e, id) => deleteSession(id));
+  ipcMain.handle('mb-agent-session-rename', (_e, id, title) => renameSession(id, title));
+  ipcMain.handle('mb-agent-session-pin', (_e, id, pinned) => pinSession(id, pinned));
+  ipcMain.handle('mb-agent-session-pin-batch', (_e, ids, pinned) => pinSessions(ids, pinned));
+  ipcMain.handle('mb-agent-session-delete-batch', (_e, ids) => deleteSessions(ids));
+  ipcMain.handle('mb-agent-session-export', (event, id) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    return exportSession(id, win);
+  });
 
   ipcMain.handle('mb-agent-chat', (event, payload) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -648,6 +748,12 @@ module.exports = {
   loadSession,
   saveSession,
   deleteSession,
+  renameSession,
+  pinSession,
+  pinSessions,
+  deleteSessions,
+  exportSession,
+  sessionToMarkdown,
   createSession,
   isValidSessionId,
   startChat,

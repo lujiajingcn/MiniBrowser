@@ -137,6 +137,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
   agentSessionLoad: (id) => ipcRenderer.invoke('mb-agent-session-load', id),
   agentSessionDelete: (id) => ipcRenderer.invoke('mb-agent-session-delete', id),
+  agentSessionRename: (id, title) => ipcRenderer.invoke('mb-agent-session-rename', id, title),
+  agentSessionPin: (id, pinned) => ipcRenderer.invoke('mb-agent-session-pin', id, pinned),
+  agentSessionPinBatch: (ids, pinned) => ipcRenderer.invoke('mb-agent-session-pin-batch', ids, pinned),
+  agentSessionDeleteBatch: (ids) => ipcRenderer.invoke('mb-agent-session-delete-batch', ids),
+  agentSessionExport: (id) => ipcRenderer.invoke('mb-agent-session-export', id),
   // 主进程需要当前网页正文时向渲染层发请求（webview 在 guest 进程）
   onAgentContextRequest: (cb) => {
     const listener = (_e, payload) => cb(payload);

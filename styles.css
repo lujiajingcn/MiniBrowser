@@ -43,6 +43,8 @@
 
   /* 浮层通用面板：历史 / 查找 / 下载 / 设置 / 右键菜单 */
   --surface-bg: #fff;
+  /* 侧边栏背景：独立于浮层面板，浅色主题用浅灰 */
+  --sidebar-bg: #F7F7F7;
   --surface-border: #d2dce6;
   --surface-head-border: #e4e7eb;
   --surface-shadow: rgba(0, 0, 0, 0.2);
@@ -112,6 +114,8 @@ html[data-theme='dark'] {
   --tab-active-fg: #e4e7eb;
 
   --surface-bg: #22272e;
+  /* 侧边栏背景：深色主题沿用深色面板色，避免浅灰底配浅色文字看不清 */
+  --sidebar-bg: #22272e;
   --surface-border: #39414b;
   --surface-head-border: #39414b;
   --surface-shadow: rgba(0, 0, 0, 0.55);
@@ -764,7 +768,7 @@ body.full-transparent .toolbar .icon {
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
-  background: var(--surface-bg);
+  background: var(--sidebar-bg);
   border-right: 1px solid var(--surface-border);
   transition: flex-basis 0.18s ease, width 0.18s ease;
 }
@@ -875,12 +879,12 @@ body.sidebar-resizing .sidebar-resizer-grip {
 }
 
 
-/* 空白页：占满侧边栏剩余高度，背景与面板一致，暂不放置任何内容 */
+/* 侧边栏主体：占满剩余高度，背景与侧边栏外壳一致 */
 .sidebar-body {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
-  background: var(--surface-bg);
+  background: var(--sidebar-bg);
 }
 
 /* ---------- 智能体侧边栏 ----------
@@ -938,8 +942,9 @@ body.sidebar-resizing .sidebar-resizer-grip {
 }
 .ag-history-item {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
   width: 100%;
   box-sizing: border-box;
   padding: 5px 8px;
@@ -956,6 +961,15 @@ body.sidebar-resizing .sidebar-resizer-grip {
   border-left-color: var(--accent);
   background: var(--btn-ghost-bg);
 }
+.ag-history-item.selected { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.ag-history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
 .ag-history-item-title,
 .ag-history-item-meta {
   display: block;
@@ -966,6 +980,92 @@ body.sidebar-resizing .sidebar-resizer-grip {
 }
 .ag-history-item-title { font-size: 12px; font-weight: 500; }
 .ag-history-item-meta { font-size: 10px; color: var(--fg-secondary); }
+.ag-history-check { flex: 0 0 auto; margin: 0 2px 0 0; cursor: pointer; }
+.ag-history-more {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 15px;
+  line-height: 1;
+  letter-spacing: 1px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-history-more:hover { background: var(--btn-ghost-hover-bg); color: var(--fg-app); }
+.ag-history-item .ag-history-more { visibility: hidden; }
+.ag-history-item:hover .ag-history-more,
+.ag-history-item.active .ag-history-more { visibility: visible; }
+.ag-history-rename-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 12px;
+  padding: 2px 4px;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--input-bg, var(--surface-bg));
+  color: var(--fg-app);
+  -webkit-app-region: no-drag;
+}
+
+/* 批量操作条 */
+.ag-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 6px;
+  border-top: 1px solid var(--surface-head-border);
+  background: var(--btn-ghost-bg);
+}
+.ag-batch-btn {
+  flex: 1 1 auto;
+  min-width: 44px;
+  padding: 3px 5px;
+  border: 1px solid var(--input-border);
+  border-radius: 5px;
+  background: var(--btn-ghost-bg);
+  color: var(--fg-app);
+  font-size: 11px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-batch-btn:hover { background: var(--btn-ghost-hover-bg); }
+.ag-batch-btn.danger { color: #e5484d; border-color: rgba(229, 72, 77, 0.4); }
+
+/* 单条会话操作菜单（浮层，挂在 body 上） */
+.ag-session-menu {
+  position: fixed;
+  z-index: 10000;
+  min-width: 150px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  background: var(--surface-bg, #fff);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.22);
+  -webkit-app-region: no-drag;
+}
+.ag-session-menu-item {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-app);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+.ag-session-menu-item:hover { background: var(--btn-ghost-hover-bg); }
+.ag-session-menu-item.danger { color: #e5484d; }
 .ag-btn {
   flex: 0 0 auto;
   height: 26px;
@@ -1075,6 +1175,7 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
   padding-top: 6px;
   border-top: 1px solid var(--surface-head-border);
 }
+.ag-prompt-select { flex: 0 0 auto; cursor: pointer; }
 .ag-composer-actions { display: flex; justify-content: flex-end; gap: 6px; }
 
 /* 工具栏里的侧边栏切换按钮与相邻导航按钮之间的分隔线 */
