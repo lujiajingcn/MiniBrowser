@@ -8,17 +8,20 @@
  * 所以智能体读本地 PDF 时只会得到「正文为空（DOM 205 字符……）」。
  *
  * 【怎么做】
- * 1) 用内置的 pdf.js（vendor/pdfjs，Apache-2.0）直接解析 PDF 文件，按页取文字；
- * 2) 「当前是第几页」按以下顺序取，第一个能用就用：
+ * 1) 「当前是第几页」只由 Chromium 阅读器提供，主进程问它（不碰 pdf.js）：
  *    a. 阅读器工具栏的页码框 <input id="pageSelector">（用户眼睛看到的那个数字，
  *       它在 shadow DOM 里，用 executeJavaScript 直接读，不碰调试器协议）；
  *    b. window.viewer.pageNo_；
  *    c. 标签地址里的 #page=N 片段；
  *    d. 都没有 → 不猜，如实说明「阅读器尚未就绪」，绝不冒充第 1 页。
+ * 2) 正文（当前页 + 相邻几页）交给独立的 utility process（pdf-parser.js），
+ *    那边用内置的 pdf.js（vendor/pdfjs，Apache-2.0）按页取文字。
+ *    【必须隔离】实测在主进程里解析 55MB 的 PDF 会让 PDF 阅读器帧当场消失，
+ *    用户正在看的那页会变成空白——所以解析绝不能留在主进程。
  *
  * 阅读器跑在独立的 WebContents（chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/）里。
  * 解析只在需要时发生（模型每次调 read_current_page 时取一次），
- * 文档对象按「路径 + 修改时间 + 大小」缓存，避免反复解析 50MB 级别的文件。
+ * 已解析的文档由子进程按「路径 + 修改时间 + 大小」缓存，避免反复解析 50MB 级别的文件。
  *
  * 读不到页码等异常会写进 userData/pdf-read.log，便于事后定位。
  */
@@ -27,28 +30,128 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 
-const VENDOR_DIR = path.join(__dirname, 'vendor', 'pdfjs');
 // Chromium PDF 阅读器扩展的 origin（内置，不可改）。
 const PDF_VIEWER_ORIGIN = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
-const PAGE_TEXT_TIMEOUT_MS = 15000;
+const PAGE_TEXT_TIMEOUT_MS = 45000;
 const VIEWER_STATE_TIMEOUT_MS = 3000;
 const LOG_MAX_BYTES = 256 * 1024;
 
-let pdfjsPromise = null;
-// path -> { doc, mtimeMs, size }
-const docCache = new Map();
+// ---------- PDF 解析子进程 ----------
+//
+// 【为什么不能放在主进程里解析】
+// 实测：在 Electron 主进程里用 pdf.js 解析 55MB 的 PDF，会让 Chromium 的
+// PDF 阅读器帧立刻消失——用户正在看的那页直接变成空白（2 页的小 PDF 则毫无影响）。
+// 原因不明，但现象稳定，属于「不能接受」的回归。
+//
+// 所以解析全部放进独立进程（utility process）：
+//   主进程：只负责问阅读器「当前第几页」（executeJavaScript，不碰 pdf.js）
+//   子进程：pdf.js 解析文件、按页取文字（pdf-parser.js）
+// 主进程不再 require pdf.js，两边互不干扰。
 
-function loadPdfjs() {
-  if (!pdfjsPromise) {
-    pdfjsPromise = Promise.resolve().then(() => {
-      // 绝对路径 require：打包后位于 app.asar 内，Electron 的 CJS 加载器支持 asar。
-      return require(path.join(VENDOR_DIR, 'pdf.js'));
-    }).catch((e) => {
-      pdfjsPromise = null;
-      throw e;
-    });
+let parserProc = null;
+let parserSeq = 0;
+// id -> { resolve, reject, timer }
+const parserPending = new Map();
+
+/**
+ * 解析子进程脚本的位置。
+ *
+ * 打包后文件在 app.asar 里，但 utility process 未必能加载 asar 内的文件；
+ * 所以优先用 build.asarUnpack 放出来的磁盘副本（app.asar.unpacked），
+ * 开发模式下没有解包副本，就用工作目录里的文件。
+ */
+function parserScriptPath() {
+  const inApp = path.join(__dirname, 'pdf-parser.js');
+  try {
+    const res = process.resourcesPath;
+    if (res) {
+      const unpacked = path.join(res, 'app.asar.unpacked', 'pdf-parser.js');
+      if (fs.existsSync(unpacked)) return unpacked;
+    }
+  } catch (_) { /* ignore */ }
+  return inApp;
+}
+
+/** 拿到 Electron 的 utilityProcess（单元测试里没有 electron，返回 null）。 */
+function electronUtilityProcess() {
+  try {
+    const electron = require('electron');
+    return (electron && electron.utilityProcess) || null;
+  } catch (_) {
+    return null;
   }
-  return pdfjsPromise;
+}
+
+/** 结束子进程并让所有等待中的请求失败（避免调用方永久挂起）。 */
+function dropParser(reason) {
+  const proc = parserProc;
+  parserProc = null;
+  if (proc) {
+    try { proc.kill(); } catch (_) { /* ignore */ }
+  }
+  for (const [id, p] of parserPending) {
+    parserPending.delete(id);
+    try { clearTimeout(p.timer); } catch (_) { /* ignore */ }
+    try { p.reject(new Error(reason)); } catch (_) { /* ignore */ }
+  }
+}
+
+/** 惰性启动解析子进程；已启动则复用（子进程内部缓存已解析的文档）。 */
+function ensureParser() {
+  if (parserProc) return parserProc;
+  const up = electronUtilityProcess();
+  if (!up || typeof up.fork !== 'function') {
+    throw new Error('当前运行环境不支持 utilityProcess，无法解析 PDF 正文');
+  }
+  const script = parserScriptPath();
+  const proc = up.fork(script, [], {
+    serviceName: 'minibrowser-pdf-parser',
+    stdio: 'pipe'
+  });
+  parserProc = proc;
+  proc.on('message', (msg) => {
+    const m = msg || {};
+    const p = parserPending.get(m.id);
+    if (!p) return;
+    parserPending.delete(m.id);
+    try { clearTimeout(p.timer); } catch (_) { /* ignore */ }
+    p.resolve(m);
+  });
+  proc.on('exit', (code) => {
+    if (parserProc === proc) dropParser('PDF 解析进程已退出（code=' + code + '）');
+  });
+  // 子进程的输出只进诊断日志，不刷屏。
+  try {
+    if (proc.stdout) proc.stdout.on('data', (b) => diagLog({ parserOut: String(b).slice(0, 800) }));
+    if (proc.stderr) proc.stderr.on('data', (b) => diagLog({ parserErr: String(b).slice(0, 800) }));
+  } catch (_) { /* ignore */ }
+  return proc;
+}
+
+/** 向子进程发一个请求并等它回话。 */
+function callParser(payload, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let proc = null;
+    try {
+      proc = ensureParser();
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const id = ++parserSeq;
+    const timer = setTimeout(() => {
+      parserPending.delete(id);
+      reject(new Error('PDF 解析超时（' + Math.round((timeoutMs || PAGE_TEXT_TIMEOUT_MS) / 1000) + ' 秒）'));
+    }, timeoutMs || PAGE_TEXT_TIMEOUT_MS);
+    parserPending.set(id, { resolve, reject, timer });
+    try {
+      proc.postMessage(Object.assign({ id }, payload));
+    } catch (e) {
+      parserPending.delete(id);
+      try { clearTimeout(timer); } catch (_) { /* ignore */ }
+      reject(e);
+    }
+  });
 }
 
 /** URL 是否看起来是 PDF（本地文件或远程 .pdf）。 */
@@ -115,37 +218,19 @@ function diagLog(obj) {
   }
 }
 
-async function openDoc(filePath) {
-  let st = null;
-  try {
-    st = fs.statSync(filePath);
-  } catch (_) {
-    throw new Error('无法访问 PDF 文件：' + filePath);
-  }
-  const hit = docCache.get(filePath);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.doc;
-  if (hit) {
-    try { hit.doc.destroy(); } catch (_) { /* ignore */ }
-    docCache.delete(filePath);
-  }
-  const pdfjs = await loadPdfjs();
-  const data = new Uint8Array(fs.readFileSync(filePath));
-  const doc = await pdfjs.getDocument({
-    data,
-    // 只取文字，不需要字体与渲染相关资源
-    disableFontFace: true,
-    useSystemFonts: false,
-    isEvalSupported: false
-  }).promise;
-  docCache.set(filePath, { doc, mtimeMs: st.mtimeMs, size: st.size });
-  return doc;
+/** 把子进程的错误翻译成人话。 */
+function parserError(msg) {
+  const s = String(msg || '未知错误');
+  // 加密 PDF：pdf.js 会要求口令
+  if (/password/i.test(s)) return 'PDF 已加密，需要口令才能读取文字';
+  return 'PDF 解析失败：' + s;
 }
 
 /** 只取总页数（不取正文），用于「阅读器还没就绪」时也能说明文档规模。 */
 async function readTotalPages(filePath) {
   try {
-    const doc = await openDoc(filePath);
-    return doc.numPages || 0;
+    const res = await callParser({ filePath, page: 0 });
+    return Number(res && res.total) || 0;
   } catch (_) {
     return 0;
   }
@@ -156,29 +241,44 @@ async function readTotalPages(filePath) {
  * @returns {Promise<{ok:boolean, text?:string, page?:number, total?:number, error?:string}>}
  */
 async function readPageText(filePath, pageNumber) {
+  let res = null;
   try {
-    const doc = await openDoc(filePath);
-    const total = doc.numPages;
-    let page = Number(pageNumber) || 1;
-    if (page < 1) page = 1;
-    if (page > total) page = total;
-    const pdfPage = await doc.getPage(page);
-    const tc = await pdfPage.getTextContent();
-    let text = '';
-    for (const item of tc.items || []) {
-      if (!item || typeof item.str !== 'string') continue;
-      text += item.str;
-      if (item.hasEOL) text += '\n';
-    }
-    return { ok: true, text: text.trim(), page, total };
+    res = await callParser({ filePath, page: Math.max(1, Number(pageNumber) || 1) });
   } catch (e) {
-    const msg = (e && e.message) || String(e);
-    // 加密 PDF：pdf.js 会要求口令
-    if (/password/i.test(msg)) {
-      return { ok: false, error: 'PDF 已加密，需要口令才能读取文字' };
-    }
-    return { ok: false, error: 'PDF 解析失败：' + msg };
+    return { ok: false, error: parserError((e && e.message) || e) };
   }
+  if (!res || res.ok === false) {
+    return { ok: false, error: parserError((res && res.error) || '未知错误') };
+  }
+  return {
+    ok: true,
+    text: String(res.text || ''),
+    page: Number(res.page) || 0,
+    total: Number(res.total) || 0
+  };
+}
+
+/**
+ * 一次取多页正文（相邻页用，避免多次进程往返）。
+ * @returns {Promise<{ok:boolean, total?:number, items?:Array<{page:number,text:string}>, error?:string}>}
+ */
+async function readPagesText(filePath, pages) {
+  const list = (pages || []).map((n) => Number(n) || 0).filter((n) => n > 0);
+  if (!list.length) return { ok: true, total: 0, items: [] };
+  let res = null;
+  try {
+    res = await callParser({ filePath, pages: list });
+  } catch (e) {
+    return { ok: false, error: parserError((e && e.message) || e) };
+  }
+  if (!res || res.ok === false) {
+    return { ok: false, error: parserError((res && res.error) || '未知错误') };
+  }
+  return {
+    ok: true,
+    total: Number(res.total) || 0,
+    items: Array.isArray(res.items) ? res.items : []
+  };
 }
 
 /** 取 electron.webContents（单元测试里没有 electron，返回 null）。 */
@@ -319,15 +419,16 @@ async function readViewerState(pdfUrl, expectTotal) {
   }
   if (!target) return { page: 0, source: 'none', states };
 
-  // 工具栏的总页数（pagelength）是「阅读器已就绪」的可靠信号：
-  // 文档解析完之前它显示的是占位的 1，解析完才是真实总页数。
-  // 用 pdf.js 解析出的真实页数做比对，才知道阅读器是不是真的读完了。
-  if (target.hasTotal) {
-    if (expectTotal > 0) {
-      if (target.total < expectTotal) return { page: 0, source: 'loading', states };
-    } else if (target.total <= 1) {
-      return { page: 0, source: 'loading', states };
-    }
+  // 就绪判据：
+  //  a) viewer.pageNo_ 有值 —— 阅读器已经初始化，页码可信；
+  //  b) 工具栏总页数 > 1（文档没解析完时是占位的 1）且页码框显示的不是占位的第 1 页，
+  //     覆盖「pageNo_ 读不到、但用户眼睛看到的页码是对的」这种情况；
+  // 已知真实总页数时，还要求工具栏总页数不能小于它（排除上一个文档留下的旧值）。
+  const totalLooksReal = !(expectTotal > 0) || !target.hasTotal || target.total >= expectTotal;
+  const parsed = target.page > 0 ||
+    (target.hasTotal && target.total > 1 && target.tbPage > 1 && totalLooksReal);
+  if (!parsed) {
+    return { page: 0, source: 'loading', states };
   }
   // 就绪后：工具栏页码（用户眼睛看到的数字）优先，其次 pageNo_
   const page = target.tbPage > 0 ? target.tbPage : target.page;
@@ -342,27 +443,43 @@ async function readViewerState(pdfUrl, expectTotal) {
  * @param {string} url 当前标签页地址（应当是 PDF）
  * @returns {Promise<{ok:boolean, text?:string, page?:number, total?:number, error?:string, note?:string}>}
  */
-async function readCurrentPageText(url) {
+async function readCurrentPageText(url, opts) {
+  const o = opts || {};
+  // 相邻页数量：默认当前页前后各 1 页，最多 3 页。
+  const wantNeighbors = Math.max(0, Math.min(3, parseInt(o.neighbors, 10) || 1));
   const filePath = localPathOf(url);
   if (!filePath) {
     return { ok: false, error: '暂不支持远程 PDF 的正文读取（当前仅支持本地 PDF 文件）' };
   }
-  // 真实总页数（pdf.js 解析，50MB 级文件也就几百毫秒），
-  // 用来判断阅读器是不是已经把文档结构读完了。
-  const expectTotal = await readTotalPages(filePath);
-  // 阅读器可能要十几秒才建好（55MB 的 PDF 尤其慢），耐心轮询一下。
+
+  // 第一步：只问阅读器当前停在第几页。
+  // 这一步完全不碰 pdf.js（只 executeJavaScript），所以既快又不会影响阅读器。
   let state = { page: 0, source: 'none', states: [] };
-  for (let i = 0; i < 20; i++) {
-    state = await readViewerState(url, expectTotal);
+  for (let i = 0; i < 12; i++) {
+    state = await readViewerState(url, 0);
     if (state.page > 0) break;
     await new Promise((r) => setTimeout(r, 500));
   }
+
+  // 第二步：还没就绪，就用真实总页数再判一次（真实总页数由子进程解析，不影响阅读器）。
+  let total = 0;
+  if (!state.page) {
+    total = await readTotalPages(filePath);
+    if (total > 0) {
+      for (let i = 0; i < 6; i++) {
+        state = await readViewerState(url, total);
+        if (state.page > 0) break;
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  }
+
   // 跳转（书签/地址片段）落定需要一点时间：再确认几轮，取稳定后的页码，
   // 避免读到「跳转前」的旧页码。
   if (state.page > 0) {
     for (let i = 0; i < 3; i++) {
       await new Promise((r) => setTimeout(r, 800));
-      const again = await readViewerState(url, expectTotal);
+      const again = await readViewerState(url, total);
       if (again.page > 0 && again.page !== state.page) {
         state = again;
         continue;
@@ -376,7 +493,7 @@ async function readCurrentPageText(url) {
   const fragPage = pageFromFragment(url);
   // 页码未知时不要假装是第 1 页：那是封面，读了也是白读，还会误导模型。
   if (!state.page && !fragPage) {
-    const total = await readTotalPages(filePath);
+    if (!total) total = await readTotalPages(filePath);
     diagLog({ url, page: 0, total, source: state.source, states: state.states, note: 'reader-not-ready' });
     return {
       ok: true,
@@ -389,6 +506,7 @@ async function readCurrentPageText(url) {
     };
   }
   const page = state.page || fragPage;
+  // 第三步：取正文（子进程里的 pdf.js，主进程不受影响）。
   const r = await readPageText(filePath, page);
   if (!r.ok) {
     diagLog({ url, page, source: state.source, states: state.states, error: r.error });
@@ -401,6 +519,27 @@ async function readCurrentPageText(url) {
   }
   if (!r.text) {
     r.emptyReason = '第 ' + page + ' 页没有可提取的文字（可能是图片页）';
+  }
+  // 相邻页正文：用户常问「这一段前后是怎么说的」，一起给模型，省得再翻页。
+  r.context = [];
+  if (wantNeighbors > 0 && r.total) {
+    const want = [];
+    for (let d = -wantNeighbors; d <= wantNeighbors; d++) {
+      if (d === 0) continue;
+      const n = page + d;
+      if (n < 1 || n > r.total) continue;
+      want.push(n);
+    }
+    if (want.length) {
+      const nb = await readPagesText(filePath, want);
+      if (nb.ok) {
+        for (const it of nb.items) {
+          if (!it || !it.text) continue;
+          r.context.push({ page: Number(it.page) || 0, text: String(it.text).slice(0, 4000) });
+        }
+        r.context.sort((a, b) => a.page - b.page);
+      }
+    }
   }
   diagLog({
     url,
@@ -419,6 +558,7 @@ module.exports = {
   sameUrl,
   pageFromFragment,
   readPageText,
+  readPagesText,
   readTotalPages,
   readViewerPage,
   readViewerState,

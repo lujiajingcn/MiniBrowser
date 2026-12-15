@@ -644,11 +644,18 @@ async function executeTool(name, args, ctrl) {
     // PDF（Chromium 内置阅读器）：正文画在插件画布里，DOM 里读不到，
     // 这里交给主进程用 pdf.js 按「阅读器当前页」取文字。
     if ((ctx.isPdf || PDF.isPdfUrl(ctx.url)) && !ctx.pageText) {
-      const pdf = await PDF.readCurrentPageText(ctx.url);
+      // 模型可以要更多相邻页（0~3），默认前后各 1 页。
+      const neighbors = Math.max(0, Math.min(3, parseInt(args && args.neighbors, 10) || 1));
+      const pdf = await PDF.readCurrentPageText(ctx.url, { neighbors });
       if (pdf.ok) {
         ctx.pageText = pdf.text || '';
         delete ctx.pageTextError;
-        pdfInfo = { page: pdf.page, total: pdf.total, note: pdf.note || '' };
+        pdfInfo = {
+          page: pdf.page,
+          total: pdf.total,
+          note: pdf.note || '',
+          context: pdf.context || []
+        };
         if (pdf.pageUnknown) {
           // 阅读器还没就绪（PDF 仍在加载）：只说明情况，不谎报页码，
           // 也不能拿第 1 页（封面）的空白冒充当前页。
@@ -675,6 +682,8 @@ async function executeTool(name, args, ctrl) {
       if (pdfInfo.page > 0) out.pdfPage = pdfInfo.page;
       if (pdfInfo.total > 0) out.pdfPages = pdfInfo.total;
       if (pdfInfo.note) out.note = pdfInfo.note;
+      // 相邻页正文：一并给模型，省得它自己翻页。
+      if (pdfInfo.context && pdfInfo.context.length) out.pdfContext = pdfInfo.context;
     }
     return out;
   }
@@ -896,13 +905,14 @@ async function startChat(payload, win) {
   let pageText = cfg.includePage ? String(ctx.pageText || '') : '';
   const ctxOpts = { pageText };
   if (cfg.includePage && !pageText && (ctx.isPdf || PDF.isPdfUrl(ctx.url))) {
-    const pdf = await PDF.readCurrentPageText(ctx.url);
+    const pdf = await PDF.readCurrentPageText(ctx.url, { neighbors: 1 });
     if (pdf.ok) {
       pageText = String(pdf.text || '');
       ctxOpts.pageText = pageText;
       if (pdf.page) ctxOpts.pdfPage = pdf.page;
       if (pdf.total) ctxOpts.pdfPages = pdf.total;
       if (pdf.note) ctxOpts.pdfNote = pdf.note;
+      if (pdf.context && pdf.context.length) ctxOpts.pdfContext = pdf.context;
       if (pdf.pageUnknown) {
         ctxOpts.pageTextError = pdf.pageError;
       } else if (!pageText && pdf.emptyReason) {

@@ -281,6 +281,8 @@ async function main() {
     '自动附带的上下文里没有当前页正文，实际：' + firstUserContent.slice(0, 200));
   exp(/PDF 文档当前第 2 页/.test(firstUserContent),
     '自动附带的上下文里没有 PDF 页码，实际：' + firstUserContent.slice(0, 200));
+  exp(/相邻第 1 页正文/.test(firstUserContent) && /PAGE ONE CONTENT/.test(firstUserContent),
+    '自动附带的上下文里没有相邻页正文，实际：' + firstUserContent.slice(0, 300));
   exp(!!toolResult, '没有拿到 read_current_page 的工具结果');
   if (toolResult) {
     exp(!!toolResult.pageText, '工具结果里没有正文');
@@ -288,6 +290,9 @@ async function main() {
       '未读到第 2 页正文，实际：' + String(toolResult.pageText || '').slice(0, 120));
     exp(!toolResult.pageTextError, '仍带「正文为空」类错误：' + String(toolResult.pageTextError || ''));
     exp(Number(toolResult.pdfPage) === 2, '页码不对，pdfPage=' + toolResult.pdfPage + ' pdfPages=' + toolResult.pdfPages);
+    exp(Array.isArray(toolResult.pdfContext) && toolResult.pdfContext.length === 1 &&
+      Number(toolResult.pdfContext[0].page) === 1 && /PAGE ONE CONTENT/.test(String(toolResult.pdfContext[0].text || '')),
+      '工具结果里没有相邻页正文：' + JSON.stringify(toolResult.pdfContext));
   }
   finish({
     pass: fails.length === 0,
@@ -303,6 +308,7 @@ async function main() {
       pageText: String(toolResult.pageText || '').slice(0, 160),
       pdfPage: toolResult.pdfPage,
       pdfPages: toolResult.pdfPages,
+      pdfContext: toolResult.pdfContext || null,
       pageTextError: toolResult.pageTextError || null,
       note: toolResult.note || null
     } : null

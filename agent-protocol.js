@@ -43,7 +43,8 @@ const SYSTEM_PROMPT = [
   'open_tab（打开指定网址）、save_text_clip（把一段文字存入浏览器的文字收藏）。',
   '需要引用当前网页内容时，先调用 read_current_page；不要凭空编造网页里没有的内容。',
   '当前页面是本地 PDF 时，read_current_page 与上下文里给出的是阅读器正在显示的那一页文字（会标明页码），',
-  '回答时以该页内容为准，不要臆造其它页的内容。',
+  '并附带相邻几页的正文（标着页码）；用户问“这一段前后怎么说”时优先看相邻页。',
+  '回答时以当前页内容为准，不要臆造其它页的内容。',
   '若结果提示「PDF 阅读器尚未就绪」，说明文件还在加载，请直接告诉用户等加载完成后再问，',
   '不要据此回答内容，也不要改用自己的知识冒充书中原文。',
   '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
@@ -56,8 +57,17 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_current_page',
-      description: '读取当前活动标签页的可见正文与页面信息。用户问“这个页面讲了什么/总结/翻译本页”时使用。若当前是本地 PDF，返回阅读器正在显示的那一页的文字，并带上页码。',
-      parameters: { type: 'object', properties: {}, additionalProperties: false }
+      description: '读取当前活动标签页的可见正文与页面信息。用户问“这个页面讲了什么/总结/翻译本页”时使用。若当前是本地 PDF，返回阅读器正在显示的那一页的文字（带页码），并附带相邻几页的正文。',
+      parameters: {
+        type: 'object',
+        properties: {
+          neighbors: {
+            type: 'integer',
+            description: 'PDF 场景下额外返回相邻几页的正文（当前页前后各几页，取 0~3，默认 1）。'
+          }
+        },
+        additionalProperties: false
+      }
     }
   },
   {
@@ -241,7 +251,13 @@ function parseToolArguments(name, raw) {
   } catch (_) {
     return { ok: false, error: '工具参数不是合法 JSON' };
   }
-  if (name === 'read_current_page') return { ok: true, args: {} };
+  if (name === 'read_current_page') {
+    // 相邻页数量（0~3）：模型想多看几页时可以指定。
+    let neighbors = parseInt(args.neighbors, 10);
+    if (!Number.isFinite(neighbors)) neighbors = 1;
+    neighbors = Math.max(0, Math.min(3, neighbors));
+    return { ok: true, args: { neighbors } };
+  }
   if (name === 'open_tab' || name === 'search_web') {
     if (name === 'open_tab') {
       const url = safeHttpUrl(args.url);
@@ -324,6 +340,12 @@ function formatContextBlock(ctx, opts) {
   if (o.pdfNote) lines.push('（' + String(o.pdfNote).slice(0, 200) + '）');
   if (o.pageTextError) lines.push('（当前页面正文读取失败：' + String(o.pageTextError).slice(0, 200) + '）');
   if (o.pageText) lines.push('当前页面正文：\n' + truncateText(o.pageText, MAX_PAGE_CHARS));
+  if (Array.isArray(o.pdfContext)) {
+    for (const c of o.pdfContext) {
+      if (!c || !c.text) continue;
+      lines.push('相邻第 ' + c.page + ' 页正文：\n' + truncateText(c.text, 4000));
+    }
+  }
   if (lines.length === 1) return '';
   return lines.join('\n') + '\n\n';
 }
