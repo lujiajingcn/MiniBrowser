@@ -749,6 +749,7 @@ function buildWebToolPrompt(toolDefs) {
   lines.push('');
   lines.push('你可以调用本机工具获取信息。必须遵守：');
   lines.push('- 本机工具是唯一的途径：网页自带的搜索/阅读功能在这里不可用，也不要使用它们。');
+  lines.push('- 网页自带的文件生成、办公（Excel / PPT / 文档）、下载卡片等功能同样不可用；要保存文件只能调用 write_file。');
   lines.push('- 需要当前标签页的正文、搜索结果、打开网址或保存文字时，调用下面的工具，不要用文字描述你打算怎么做。');
   lines.push('- 调用工具时，只输出下面这个代码块（一次只调一个工具）然后停下等结果，不要附带任何解释：');
   lines.push('```' + WEB_TOOL_BLOCK_LANG);

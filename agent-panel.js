@@ -1110,6 +1110,12 @@
     + '也不要使用它们。需要当前标签页内容时，只输出一个 minibrowser_tool 代码块（name 填 read_current_page），'
     + '然后停下等待工具结果。）';
   const WEB_TOOL_CORRECT_LIMIT = 2;
+  // 模型说「已保存」但一个写入工具都没跑时的纠正语：多半是用了网页自带的文件生成 / 办公技能，
+  // 文件只存在于网页那边，工作区里什么都没有。
+  const WEB_FILE_CORRECTION = '（上一条回复没有调用本机工具，文件并没有保存到工作区。'
+    + '网页自带的文件生成 / 办公 / 下载卡片功能在这里不可用。'
+    + '要保存文件，只输出一个 minibrowser_tool 代码块（name 填 write_file，arguments 里给 path 和 content），'
+    + '然后停下等待工具结果。）';
 
   /**
    * 判断回复是不是「网页自带动作」的标签，而不是最终回答或工具调用。
@@ -1156,6 +1162,10 @@
         if (pr && pr.ok) prompt = String(pr.prompt || '');
       } catch (_) { prompt = ''; }
     }
+
+    // 用户这次是不是要「保存成文件」；用来识别「模型说已完成、其实一个写入工具都没跑」。
+    const wantsFile = /保存|存为|存成|写入|导出/.test(text) && /文件|json|文档|表格/i.test(text);
+    let wroteFile = false;
 
     for (let round = 0; round < WEB_MAX_ROUNDS; round++) {
       let full = '';
@@ -1213,11 +1223,26 @@
           note('网页端模型改用了网页自带的功能，已让它改用本机工具', 'muted');
           continue;
         }
+        // 用户要的是「保存成文件」，模型却说「已完成」，而本轮一个写入工具都没跑过：
+        // 先纠正一次；纠正完还是这样，就必须明说文件没保存，不能让用户以为存好了。
+        const claimsSaved = /已完成|已保存|已生成|保存成功|已写入/.test(reply) &&
+          /文件|json|文档|表格/i.test(reply);
+        if (wantsFile && !wroteFile && claimsSaved && round < WEB_TOOL_CORRECT_LIMIT) {
+          question = text + '\n\n' + WEB_FILE_CORRECTION;
+          note('模型没有调用写入工具，文件并未保存，已让它改用 write_file', 'muted');
+          continue;
+        }
+        if (wantsFile && !wroteFile) {
+          note('注意：本轮没有执行任何写入工具，文件并未保存到工作区。', 'error');
+        }
         finishWebAnswer(reply);
         return;
       }
       // 有工具调用：主进程已通过事件发出工具记录与确认卡片；
       // 这里把工具结果回填给网页端，进入下一轮。
+      for (const r of (turn.results || [])) {
+        if (r && r.ok && (r.name === 'write_file' || r.name === 'save_text_clip')) wroteFile = true;
+      }
       if (answerEl) answerEl.textContent = '';
       question = String(turn.text || '');
       note('已回传工具结果，等待网页端继续回答…', 'muted');

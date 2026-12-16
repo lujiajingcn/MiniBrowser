@@ -13,6 +13,11 @@
  * 第三题走副作用工具（save_text_clip）：必须弹确认卡片，点「允许」后才执行 ——
  * 网页端这条链路上的审批等待和 API 模式不是同一套控制器，容易在这里炸。
  *
+ * 第四 / 第五题复现「模型说已完成、其实一个写入工具都没跑」（用户遇到的假完成）：
+ *   第四题始终谎报 → 面板必须先纠正，纠正无效必须明说文件没保存；
+ *   第五题被纠正后改用 write_file → 必须弹确认卡片，文件真的落到工作区。
+ *   这两题会把工作区指到诊断自己的临时目录，不碰用户真实工作区。
+ *
  * 用法：electron --disable-gpu --no-sandbox diag-agent-web-tools.js
  */
 const { app, BrowserWindow } = require('electron');
@@ -59,7 +64,18 @@ const CHAT_PAGE = [
   "      ta.value = \"\";",
   "      if (q.indexOf(\"新格式\") >= 0) useNew = true;",
   "      var answer;",
-  "      if (q.indexOf(\"工具：read_current_page\") >= 0 || q.indexOf(\"工具：save_text_clip\") >= 0) {",
+  "      // 要保存文件的两种形态：始终谎报完成 / 被纠正后改用 write_file。",
+  "      if (q.indexOf(\"工具：write_file\") >= 0) {",
+  "        answer = \"最终回答（已纠正）：已经用 write_file 存好了。\";",
+  "      } else if (q.indexOf(\"保存为json文件\") >= 0) {",
+  "        var stubborn = q.indexOf(\"始终谎报\") >= 0;",
+  "        if (!stubborn && q.indexOf(\"文件并没有保存到工作区\") >= 0) {",
+  "          answer = BT + \"minibrowser_tool\" + NL +",
+  "            JSON.stringify({ name: \"write_file\", arguments: { path: \"page_summary.json\", content: \"{\\\"title\\\":\\\"示例页面\\\"}\" } }) + NL + BT;",
+  "        } else {",
+  "          answer = \"已完成总结页面存JSON\";",
+  "        }",
+  "      } else if (q.indexOf(\"工具：read_current_page\") >= 0 || q.indexOf(\"工具：save_text_clip\") >= 0) {",
   "        if (q.indexOf(\"save_text_clip\") >= 0) answer = \"最终回答（确认）：已经存好了。\";",
   "        else if (useNew) answer = \"最终回答（新格式）：我已经读到当前页了。\";",
   "        else answer = \"最终回答：我已经读到当前页了。\";",
@@ -162,7 +178,19 @@ async function main() {
   const clickJs = "(function(){const b=document.querySelector('#sidebar-body .ag-send-btn'); if(b) b.click(); return true;})()";
   const approveJs = "(function(){const b=document.querySelector('#sidebar-body .ag-approval .ag-btn.primary'); if(b && !b.disabled){ b.click(); return true; } return false;})()";
 
+  // 上一题的回答一出现就返回了：面板可能还在收尾（streamingId 未清空），
+  // 这时点发送会被 send() 直接丢弃 —— 必须先等它回到空闲（停止按钮重新隐藏）。
+  const waitIdle = async (rounds) => {
+    for (let i = 0; i < (rounds || 60); i++) {
+      const idle = await js("(function(){const s=document.querySelector('#sidebar-body .ag-stop-btn');return !!s && s.classList.contains('hidden');})()");
+      if (idle) return true;
+      await wait(500);
+    }
+    return false;
+  };
+
   const ask = async (question) => {
+    await waitIdle();
     const fillJs = [
       "(function(){const t=document.querySelector('#sidebar-body textarea.ag-input[placeholder^=提问]');",
       "const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;",
@@ -247,6 +275,46 @@ async function main() {
   log('step3: answer=' + JSON.stringify(r3.answer) + ' notes=' + JSON.stringify(r3.notes));
   check('确认后工具被执行', r3.notes.indexOf('save_text_clip') >= 0, JSON.stringify(r3.notes));
   check('确认后最终答案回到面板', r3.answer.indexOf('最终回答（确认）') >= 0, JSON.stringify(r3.answer));
+
+  // 第四 / 第五题：模型说「已完成」却一个写入工具都没跑（用户遇到的「假完成」）。
+  // 先把工作区指到诊断自己的临时目录，绝不能往用户真实工作区里写东西。
+  const wsRoot = path.join(UD, 'AgentWorkspace');
+  const setWs = await js("(async function(){const r = await window.electronAPI.agentConfigSet({ workspaceRoot: " + JSON.stringify(wsRoot) + " }); return r && r.ok ? 'ok' : JSON.stringify(r);})()");
+  log('workspace set: ' + setWs + ' -> ' + wsRoot);
+  const waitNote = async (marker, rounds) => {
+    let a = '';
+    let n = '';
+    for (let i = 0; i < (rounds || 50); i++) {
+      await wait(800);
+      const snap = await js(snapJs);
+      a = snap.answer || '';
+      n = snap.notes || '';
+      if (n.indexOf(marker) >= 0) break;
+    }
+    return { answer: a, notes: n };
+  };
+
+  // 第四题：始终谎报完成 —— 面板必须先纠正，纠正无效必须明说文件没保存
+  await ask('总结当前页面内容，保存为json文件（始终谎报）');
+  const r4 = await waitNote('文件并未保存到工作区', 150);
+  log('step4: answer=' + JSON.stringify(r4.answer) + ' notes=' + JSON.stringify(r4.notes));
+  check('谎报完成：面板先让它改用 write_file', r4.notes.indexOf('模型没有调用写入工具') >= 0, JSON.stringify(r4.notes));
+  check('谎报完成：纠正无效时明说文件没保存', r4.notes.indexOf('本轮没有执行任何写入工具') >= 0, JSON.stringify(r4.notes));
+  check('谎报完成：工作区里确实没有文件', !fs.existsSync(path.join(wsRoot, 'page_summary.json')), wsRoot);
+
+  // 第五题：同样的谎报，但被纠正后老实输出 write_file —— 必须弹确认卡片，写完才允许说「已存好」
+  await ask('总结当前页面内容，保存为json文件（可纠正）');
+  let approved2 = false;
+  for (let i = 0; i < 60; i++) {
+    await wait(500);
+    approved2 = await js(approveJs);
+    if (approved2) break;
+  }
+  check('纠正后改用 write_file：弹出确认卡片', !!approved2, 'approved=' + approved2);
+  const r5 = await waitAnswer('最终回答（已纠正）', 120);
+  log('step5: answer=' + JSON.stringify(r5.answer) + ' notes=' + JSON.stringify(r5.notes));
+  check('纠正后改用 write_file：最终答案回到面板', r5.answer.indexOf('最终回答（已纠正）') >= 0, JSON.stringify(r5.answer));
+  check('纠正后改用 write_file：文件真的写进工作区', fs.existsSync(path.join(wsRoot, 'page_summary.json')), wsRoot);
 
   // 留一张侧边栏截图：工具记录 + 最终回答
   try {
