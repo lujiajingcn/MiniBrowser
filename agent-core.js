@@ -238,7 +238,10 @@ function saveRawSession(payload) {
       role: m && m.role === 'assistant' ? 'assistant' : 'user',
       content: String((m && m.content) || '').slice(0, 40000),
       displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
-      ts: now
+      ts: now,
+      // 网页端模式的收尾原因：排查「工具块没执行」时用来区分
+      // 「模型压根没输出工具块」和「我们提前收尾了」。
+      ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {})
     }))
   };
   const r = saveSession(session);

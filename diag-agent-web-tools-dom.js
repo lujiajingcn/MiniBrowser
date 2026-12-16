@@ -37,7 +37,7 @@ function finish(o) {
   setTimeout(() => app.exit(0), 300);
 }
 log("script loaded " + new Date().toISOString());
-setTimeout(() => finish({ timeout: true, fails: ["watchdog"] }), 240000);
+setTimeout(() => finish({ timeout: true, fails: ["watchdog"] }), 600000);
 
 function startServer() {
   return new Promise((resolve) => {
@@ -91,7 +91,7 @@ async function main() {
     s.value="web"; s.dispatchEvent(new Event("change")); return true;})()`);
   await wait(700);
 
-  const questions = ["请读一下当前页面", "请读一下当前页面（无标签）"];
+  const questions = ["请读一下当前页面", "请读一下当前页面（无标签）", "请读一下当前页面（延迟工具块）"];
   const results = [];
   for (const q of questions) {
     const qJson = JSON.stringify(q);
@@ -115,23 +115,38 @@ async function main() {
       notes = snap.notes || "";
       if (answer.indexOf("最终回答") >= 0) break;
     }
+    // 等面板真正空闲：捕获收尾（DOM 通道要等够长的静默期）之后才会落盘，
+    // 面板还在思考时发下一个问题会被忽略掉。
+    await wait(15000);
     log("step: q=" + q + " answer=" + JSON.stringify(answer) + " notes=" + JSON.stringify(notes));
     results.push({ q: q, answer: answer, notes: notes });
   }
 
   const a = results[0];
   check("带语言标签的渲染代码块：工具仍被执行，最终回答回到面板",
-    a.answer.indexOf("最终回答") >= 0 && a.notes.indexOf("read_current_page") >= 0,
+    a.answer.indexOf("最终回答：第2次发送") >= 0 && a.notes.indexOf("read_current_page") >= 0,
     JSON.stringify(a));
   check("带语言标签的渲染代码块：正文里没有网页按钮噪音",
     a.answer.indexOf("复制") < 0 && a.answer.indexOf("下载") < 0, JSON.stringify(a.answer));
 
   const b = results[1];
   check("无语言标签的渲染代码块：工具仍被执行，最终回答回到面板",
-    b.answer.indexOf("最终回答") >= 0 && b.notes.indexOf("read_current_page") >= 0,
+    b.answer.indexOf("最终回答：第4次发送") >= 0,
     JSON.stringify(b));
 
-  await wait(3000);
+  const c = results[2];
+  check("模型先说一句、隔几秒才吐工具块：工具仍被执行（不能提前收尾）",
+    c.answer.indexOf("最终回答：第6次发送") >= 0,
+    JSON.stringify(c));
+
+  // DOM 通道要等够长的静默期才收尾（8 秒多），落盘发生在收尾之后，这里轮询等它。
+  let sessFiles = [];
+  for (let i = 0; i < 30; i++) {
+    await wait(1000);
+    const d2 = path.join(UD, "AgentSessions");
+    sessFiles = fs.existsSync(d2) ? fs.readdirSync(d2).filter((f) => f.endsWith(".json")) : [];
+    if (sessFiles.length) break;
+  }
   try {
     const rect = await js(`(function(){const s=document.querySelector("#sidebar-body").getBoundingClientRect();
       return {x:Math.max(0,Math.floor(s.left)-4), y:Math.max(0,Math.floor(s.top)-4),
@@ -141,7 +156,6 @@ async function main() {
   } catch (e) { log("截图失败: " + ((e && e.message) || e)); }
 
   const sessDir = path.join(UD, "AgentSessions");
-  const sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith(".json")) : [];
   let sessBody = "";
   for (const f of sessFiles) {
     try {

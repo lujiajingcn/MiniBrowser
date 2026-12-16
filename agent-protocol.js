@@ -745,14 +745,17 @@ function extractWebToolCalls(text) {
 function buildWebToolPrompt(toolDefs) {
   const list = (toolDefs && toolDefs.length) ? toolDefs : TOOL_DEFINITIONS;
   const lines = [];
-  lines.push('你是 MiniBrowser 浏览器侧边栏里的网页助手，使用简体中文回答，力求简洁、准确、结构化。');
+  lines.push('你是 MiniBrowser 浏览器侧边栏里的网页助手。使用简体中文，回答简洁。');
   lines.push('');
-  lines.push('你可以调用本机工具来获取信息。需要工具时，只输出一个工具调用代码块并停下等待；不要凭空编造工具结果。');
-  lines.push('');
-  lines.push('工具调用代码块格式（必须独立成块，一次只调用一个工具）：');
+  lines.push('你可以调用本机工具获取信息。必须遵守：');
+  lines.push('- 需要当前页内容、搜索网页、打开网页或保存文字时，调用工具，不要用文字描述你打算怎么做。');
+  lines.push('- 调用工具时，只输出下面这个代码块（一次只调一个工具）然后停下等结果，不要附带任何解释：');
   lines.push('```' + WEB_TOOL_BLOCK_LANG);
+  // 示例里的工具名必须是占位符，不能写真工具名：模型有时会把提示词复述回来，
+  // 真名字会被白名单认成真调用，导致凭空多跑一次工具。
   lines.push('{"name": "工具名", "arguments": {}}');
   lines.push('```');
+  lines.push('- 不要编造工具结果；工具结果会以「[工具结果]」开头回传给你。');
   lines.push('');
   lines.push('可用工具：');
   for (const t of list) {
@@ -760,14 +763,15 @@ function buildWebToolPrompt(toolDefs) {
     if (!f.name) continue;
     const props = (f.parameters && f.parameters.properties) ? Object.keys(f.parameters.properties) : [];
     const argText = props.length ? ('（参数：' + props.join('、') + '）') : '';
-    lines.push('- ' + f.name + '：' + String(f.description || '') + argText);
+    // 只留第一句：网页端模型对长描述的服从度明显下降，提示词越短越听话。
+    const desc = String(f.description || '').split('。')[0];
+    lines.push('- ' + f.name + '：' + desc + argText);
   }
   lines.push('');
-  lines.push('规则：');
-  lines.push('- 需要当前网页正文、搜索网页、打开网页或保存文字时，先调用对应工具，再依据回传结果回答。');
-  lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就不要重试或换工具绕过。');
-  lines.push('- 工具结果会以「[工具结果]」开头的消息回传给你；拿到结果后继续回答，或再调用下一个工具。');
-  lines.push('- 工具最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮；不需要工具时直接给最终回答。');
+  lines.push('其他规则：');
+  lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就停下，不要重试或换工具绕过。');
+  lines.push('- 拿到工具结果后给出最终回答，或再调用下一个工具；最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮。');
+  lines.push('- 不需要工具时直接给最终回答。');
   return lines.join('\n');
 }
 

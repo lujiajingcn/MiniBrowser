@@ -151,9 +151,14 @@ async function main() {
 
 
   // C2. 回答收尾后会落盘到「历史对话」：等 onDone 跑完再检查
-  await wait(5000);
+  // （DOM 通道要等够长的静默期才收尾，落盘发生在收尾之后，这里轮询等它）
   const sessDir = path.join(UD, 'AgentSessions');
-  const sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith('.json')) : [];
+  let sessFiles = [];
+  for (let i = 0; i < 40; i++) {
+    await wait(1000);
+    sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith('.json')) : [];
+    if (sessFiles.length) break;
+  }
   let sessBody = '';
   for (const f of sessFiles) {
     try {

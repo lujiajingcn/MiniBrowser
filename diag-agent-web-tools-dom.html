@@ -8,26 +8,13 @@
     <button aria-label="发送" onclick="send()">发送</button>
   </div>
   <script>
-    // 假网页端聊天：把模型输出的 markdown 代码块渲染成「语言标签 + 复制/下载按钮 + <pre><code>」
-    // 组件 —— DOM 里已经没有原始围栏，只能靠 DOM 兜底通道拿回复。
-    // 这里故意不发任何 chat 类请求，复现真实站点「网络 hook 没抓到」的情况。
-    function send() {
-      var ta = document.querySelector("textarea");
-      var q = ta.value;
-      ta.value = "";
-      var log = document.getElementById("log");
-      var box = document.createElement("div");
-      box.className = "ds-markdown";
-      if (q.indexOf("工具：read_current_page") >= 0) {
-        box.textContent = "最终回答：我已经读到当前页了。";
-        log.appendChild(box);
-        return;
-      }
+    var sendCount = 0;
+    function buildToolBlock(withLabel) {
       var blk = document.createElement("div");
       blk.className = "code-block";
       var head = document.createElement("div");
       head.className = "code-head";
-      if (q.indexOf("无标签") < 0) {
+      if (withLabel) {
         var lang = document.createElement("span");
         lang.className = "code-lang";
         lang.textContent = "minibrowser_tool";
@@ -41,7 +28,30 @@
       code.textContent = '{"name": "read_current_page", "arguments": {}}';
       pre.appendChild(code);
       blk.appendChild(pre);
-      box.appendChild(blk);
+      return blk;
+    }
+    function send() {
+      var ta = document.querySelector("textarea");
+      var q = ta.value;
+      ta.value = "";
+      sendCount = sendCount + 1;
+      var log = document.getElementById("log");
+      var box = document.createElement("div");
+      box.className = "ds-markdown";
+      if (q.indexOf("工具：read_current_page") >= 0) {
+        box.textContent = "最终回答：第" + sendCount + "次发送";
+        log.appendChild(box);
+        return;
+      }
+      if (q.indexOf("延迟") >= 0) {
+        box.appendChild(document.createTextNode("我需要先读取当前页面的内容，才能获取其中的微博内容并保存为 JSON。"));
+        log.appendChild(box);
+        setTimeout(function () {
+          box.appendChild(buildToolBlock(q.indexOf("无标签") < 0));
+        }, 5000);
+        return;
+      }
+      box.appendChild(buildToolBlock(q.indexOf("无标签") < 0));
       log.appendChild(box);
     }
   </script>

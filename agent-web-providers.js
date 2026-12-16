@@ -556,10 +556,17 @@ function webHook(pick, parse) {
   }
 
   function isChatUrl(url, method) {
-    const u = String(url || '');
+    let u = String(url || '');
+    if (!u) return false;
+    // 页面多半用相对路径发请求（/api/v0/chat/completions）：
+    // 直接按原串判断会整条漏掉，hook 抓不到原始回复，只能退回 DOM 兜底 ——
+    // 而 DOM 里的代码块已被网页渲染器吃掉围栏，工具块就认不出来了。
+    if (u.charAt(0) === '/') {
+      try { u = new URL(u, location.href).href; } catch (e) { /* 忽略 */ }
+    }
     if (!/^https?:/i.test(u)) return false;
     if (method && String(method).toUpperCase() !== 'POST') return false;
-    if (!/chat|completion|conversation|message|reply|generate/i.test(u)) return false;
+    if (!/chat|completion|conversation|message|reply|generate|response/i.test(u)) return false;
     if (/share|history|title|avatar|upload|config|setting|model\/list/i.test(u)) return false;
     return true;
   }

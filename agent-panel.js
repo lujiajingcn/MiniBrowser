@@ -33,6 +33,10 @@
   // 好在结束后落到「历史对话」里（否则网页端聊完就没了）。
   let webMessages = [];
 
+  // 网页端这一轮的收尾原因（hook / dom-idle / dom / timeout）：写进会话文件，
+  // 下次出问题时能直接看出是「模型压根没输出工具块」还是「我们提前收尾了」。
+  let webEndReason = '';
+
   // 历史对话列表的收起/展开状态：记住在 localStorage，下次启动保持上次的形态。
   const HISTORY_COLLAPSE_KEY = 'mb_agent_history_collapsed';
   let historyCollapsed = false;
@@ -1008,7 +1012,7 @@
   /** 网页端回答收尾：渲染 Markdown、结束流式状态、落盘到历史对话。 */
   function finishWebAnswer(text, timedOut) {
     const body = String(text || '');
-    webMessages.push({ role: 'assistant', content: body });
+    webMessages.push({ role: 'assistant', content: body, webEnd: webEndReason || '' });
     htmlOf(body).then((html) => {
       if (answerEl) {
         if (html) answerEl.innerHTML = html;
@@ -1096,7 +1100,8 @@
           onAborted: () => {
             if (answerEl) answerEl.textContent = '已取消。';
             finishStream();
-          }
+          },
+          onEnd: (reason) => { webEndReason = reason || ''; }
         });
       } catch (e) {
         if (answerEl) answerEl.textContent = '网页端对话失败：' + ((e && e.message) || String(e));

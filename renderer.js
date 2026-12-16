@@ -5631,7 +5631,8 @@ function samePageUrl(a, b) {
 // 在里面发问题、轮询回答，因此不需要 API key，也不碰官方接口鉴权。
 const WEB_CHAT_POLL_MS = 900;
 const WEB_CHAT_TIMEOUT_MS = 240000;   // 网页端思考可能很久，给 4 分钟
-const WEB_CHAT_STABLE_ROUNDS = 3;     // 连续 3 轮文本不变视为生成结束
+const WEB_CHAT_STABLE_ROUNDS = 3;       // 连续 3 轮文本不变视为生成结束
+const WEB_CHAT_STABLE_LONG_ROUNDS = 9;  // 只有 DOM 通道时的收尾门槛：连续 9 轮（8 秒多）文本不变
 const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
 
@@ -5898,12 +5899,13 @@ async function webChatSend(providerId, question, handlers) {
     }
     // 优先用 hook 抓到的原始回复：比 DOM 可靠（没有渲染噪音，也没有「深度思考」块）。
     let text = '';
-    let finished = false;
+    let streamFinished = false; // hook 明确收到流结束（强信号）
+    let domIdle = false;        // DOM 说没有「停止生成」按钮（弱信号）
     try {
       const cap = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.last) || null)', 5000);
       if (cap && !cap.__timeout && cap.text) {
         text = String(cap.text || '');
-        finished = !!cap.finished;
+        streamFinished = !!cap.finished;
       }
     } catch (e) { /* 忽略 */ }
     if (!text) {
@@ -5916,7 +5918,7 @@ async function webChatSend(providerId, question, handlers) {
         r = null;
       }
       text = String((r && r.text) || '');
-      finished = !!(r && !r.generating);
+      domIdle = !!(r && !r.generating);
     }
     if (text && text !== last) {
       // 文本变了：可能是新回答开始出现，也可能只是页面重新渲染了一遍。
@@ -5930,15 +5932,21 @@ async function webChatSend(providerId, question, handlers) {
       // 连续多轮文本不变 → 生成结束。
       stable++;
     }
-    // hook 明确说流结束了就收尾；它没说但文本很久没变，也按结束处理（流没关）。
+    // 结束判定分两档：
+    //  - hook 明确收到流结束 → 立刻收尾（最理想，拿到的是原始 markdown，围栏完整）
+    //  - 只有 DOM 通道时，「页面没有停止生成按钮」只是弱信号：网页端思考可能长时间停顿，
+    //    文本一不变就收尾会把还没出来的工具块丢掉（模型先说一句「我需要先读取当前页」
+    //    再调工具，就是这么丢的）。所以 DOM 通道必须等够长的静默期才收尾。
     const quiet = stable >= WEB_CHAT_STABLE_ROUNDS;
-    const longQuiet = stable >= WEB_CHAT_STABLE_ROUNDS * 3;
-    if (hasNewAnswer && text && quiet && (finished || longQuiet)) {
+    const longQuiet = stable >= WEB_CHAT_STABLE_LONG_ROUNDS;
+    if (hasNewAnswer && text && quiet && (streamFinished || longQuiet)) {
       if (handlers.onDone) handlers.onDone(text);
+      if (handlers.onEnd) handlers.onEnd(streamFinished ? 'hook' : (domIdle ? 'dom-idle' : 'dom'));
       return text;
     }
   }
   if (handlers.onTimeout) handlers.onTimeout(last);
+  if (handlers.onEnd) handlers.onEnd('timeout');
   return last;
 }
 window.mbAgentHost = {

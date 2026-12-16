@@ -224,6 +224,13 @@ test('网页端：未知工具名的块不算调用（模型复述提示词时�
   assert.equal(P.extractWebToolCalls(real).length, 1);
 });
 
+test('网页端：提示词本身不能被解析成工具调用（模型复述提示词时不误触发）', () => {
+  // 提示词里的示例块如果写真工具名，模型复述提示词时会被白名单认成真调用，
+  // 凭空多跑一次工具。示例必须用占位符。
+  const p = P.buildWebToolPrompt(P.TOOL_DEFINITIONS);
+  assert.equal(P.extractWebToolCalls(p).length, 0);
+});
+
 test('网页端：buildWebToolPrompt 带上工具清单与协议', () => {
   const p = P.buildWebToolPrompt(P.TOOL_DEFINITIONS);
   assert.ok(p.includes('minibrowser_tool'));
