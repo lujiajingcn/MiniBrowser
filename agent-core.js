@@ -851,10 +851,26 @@ async function backfillSessionTitles() {
  * 这里解析出来当工具调用处理，复用 API 模式同一套：工具白名单 / 参数校验 /
  * 风险分级 / 用户确认 / 工具执行。执行结果再回填给网页端，形成 Agent 循环。
  */
+/** 把网页端这一轮的原始响应负载追加到日志文件，便于排查模型到底发了什么。 */
+function logWebRaw(raw) {
+  const s = String(raw || '');
+  if (!s) return;
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'web-chat.log');
+    // 文件太大就截断，别无限增长
+    try { if (fs.statSync(file).size > 2 * 1024 * 1024) fs.writeFileSync(file, '', 'utf8'); } catch (_) { /* ignore */ }
+    fs.appendFileSync(file, '---- ' + new Date().toISOString() + ' ----\n' + s.slice(-8000) + '\n', 'utf8');
+  } catch (_) { /* ignore */ }
+}
+
 async function handleWebTurn(win, payload) {
   const p = (payload && typeof payload === 'object') ? payload : {};
   const reply = String(p.text || '');
   const requestId = String(p.requestId || '');
+  // 原始负载落盘：网页端模型自带动作时，只有原始负载能看出它到底发了什么。
+  logWebRaw(p.raw);
   const calls = P.extractWebToolCalls(reply);
   // 没有工具调用 → 这就是最终回答。
   if (!calls.length) return { ok: true, final: true, text: reply };

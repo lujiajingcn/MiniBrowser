@@ -36,6 +36,8 @@
   // 网页端这一轮的收尾原因（hook / dom-idle / dom / timeout）：写进会话文件，
   // 下次出问题时能直接看出是「模型压根没输出工具块」还是「我们提前收尾了」。
   let webEndReason = '';
+  // 网页端这一轮的原始响应负载（hook 抓到的 SSE 原文），交给主进程落盘排查。
+  let webRaw = '';
 
   // 历史对话列表的收起/展开状态：记住在 localStorage，下次启动保持上次的形态。
   const HISTORY_COLLAPSE_KEY = 'mb_agent_history_collapsed';
@@ -1063,6 +1065,22 @@
     }
   }
 
+  // 网页端模型误用了网页自带功能时的纠正语。
+  const WEB_TOOL_CORRECTION = '（上一条回复没有按协议调用本机工具。网页自带的搜索/阅读功能在这里不可用，'
+    + '也不要使用它们。需要当前标签页内容时，只输出一个 minibrowser_tool 代码块（name 填 read_current_page），'
+    + '然后停下等待工具结果。）';
+  const WEB_TOOL_CORRECT_LIMIT = 2;
+
+  /**
+   * 判断回复是不是「网页自带动作」的标签，而不是最终回答或工具调用。
+   * DeepSeek 网页端会先回一句「读取当前网页内容」再继续，那句不是答案。
+   */
+  function looksLikeWebAction(text) {
+    const P = window.MBWebProviders;
+    if (P && typeof P.looksLikeWebAction === 'function') return P.looksLikeWebAction(text);
+    return false;
+  }
+
   /** 网页端登录模式：直接在网页版会话里提问；模型要调工具时走主进程那套工具执行。 */
   async function sendViaWeb(text) {
     const host = window.mbAgentHost;
@@ -1118,7 +1136,8 @@
             if (answerEl) answerEl.textContent = '已取消。';
             finishStream();
           },
-          onEnd: (reason) => { webEndReason = reason || ''; }
+          onEnd: (reason) => { webEndReason = reason || ''; },
+          onRaw: (raw) => { webRaw = String(raw || ''); }
         });
       } catch (e) {
         if (answerEl) answerEl.textContent = '网页端对话失败：' + ((e && e.message) || String(e));
@@ -1131,7 +1150,7 @@
       // 与 API Key 模式共用同一套工具实现，所以网页端也能读当前页 / 搜索 / 开标签 / 存收藏。
       let turn = null;
       try {
-        turn = await api.agentWebTurn({ requestId, text: reply });
+        turn = await api.agentWebTurn({ requestId, text: reply, raw: webRaw });
       } catch (e) {
         turn = { ok: false, error: (e && e.message) || String(e) };
       }
@@ -1141,6 +1160,13 @@
         return;
       }
       if (turn.final) {
+        // 模型可能用了网页自带的功能（DeepSeek 网页端会先回一句「读取当前网页内容」），
+        // 那既不是最终答案也没调用我们的工具 —— 纠正一次，让它按协议输出工具块。
+        if (round < WEB_TOOL_CORRECT_LIMIT && looksLikeWebAction(reply)) {
+          question = text + '\n\n' + WEB_TOOL_CORRECTION;
+          note('网页端模型改用了网页自带的功能，已让它改用本机工具', 'muted');
+          continue;
+        }
         finishWebAnswer(reply);
         return;
       }

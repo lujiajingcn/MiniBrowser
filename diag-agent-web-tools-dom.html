@@ -9,6 +9,7 @@
   </div>
   <script>
     var sendCount = 0;
+    var NL = String.fromCharCode(10);
     function buildToolBlock(withLabel) {
       var blk = document.createElement("div");
       blk.className = "code-block";
@@ -30,6 +31,10 @@
       blk.appendChild(pre);
       return blk;
     }
+    function postSse(text) {
+      var sse = "data: " + JSON.stringify({ choices: [{ delta: { content: text } }] }) + NL + NL + "data: [DONE]" + NL + NL;
+      try { fetch("/api/v0/chat/completion", { method: "POST", body: sse }).catch(function () {}); } catch (e) {}
+    }
     function send() {
       var ta = document.querySelector("textarea");
       var q = ta.value;
@@ -43,7 +48,24 @@
         log.appendChild(box);
         return;
       }
+      if (q.indexOf("动作标签") >= 0) {
+        // 网页端模型先回一句自己的动作标签（走网络流），再发真正的回复。
+        // 这里必须走 fetch：才能验证「流结束不等于本轮结束」的宽限期。
+        var label = "读取当前网页内容";
+        box.appendChild(document.createTextNode(label));
+        log.appendChild(box);
+        postSse(label);
+        setTimeout(function () {
+          var blk = buildToolBlock(q.indexOf("无标签") < 0);
+          box.appendChild(blk);
+          var raw = blk.querySelector("code").textContent;
+          postSse("```minibrowser_tool" + NL + raw + NL + "```");
+        }, 5000);
+        return;
+      }
       if (q.indexOf("延迟") >= 0) {
+        // 模型先说一句，思考几秒后才吐出工具块。
+        // 收尾太早（文本一不变就收）就会把还没出来的工具块丢掉。
         box.appendChild(document.createTextNode("我需要先读取当前页面的内容，才能获取其中的微博内容并保存为 JSON。"));
         log.appendChild(box);
         setTimeout(function () {

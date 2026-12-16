@@ -457,4 +457,12 @@ test('读回答：网页已渲染的代码块会还原成围栏形式（工具�
   assert.equal(r.text.indexOf('复制'), -1, '按钮文字混进正文：' + r.text);
   assert.equal(r.text.indexOf('下载'), -1, '按钮文字混进正文：' + r.text);
 });
+test('动作标签判定：只认网页自带动作那种短句，不认正常回答和工具块', () => {
+  assert.equal(W.looksLikeWebAction('读取当前网页内容'), true);
+  assert.equal(W.looksLikeWebAction('正在搜索：微博'), true);
+  assert.equal(W.looksLikeWebAction('好的，我把这条微博保存成 json 了。'), false);
+  assert.equal(W.looksLikeWebAction(''), false);
+  assert.equal(W.looksLikeWebAction('```minibrowser_tool' + '\n' + '{"name": "read_current_page"}' + '\n```'), false);
+});
+
 console.log('[agent-web-providers] 通过 ' + passed + ' 项');

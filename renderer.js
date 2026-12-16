@@ -5633,6 +5633,9 @@ const WEB_CHAT_POLL_MS = 900;
 const WEB_CHAT_TIMEOUT_MS = 240000;   // 网页端思考可能很久，给 4 分钟
 const WEB_CHAT_STABLE_ROUNDS = 3;       // 连续 3 轮文本不变视为生成结束
 const WEB_CHAT_STABLE_LONG_ROUNDS = 9;  // 只有 DOM 通道时的收尾门槛：连续 9 轮（8 秒多）文本不变
+const WEB_CHAT_FINISHED_GRACE_MS = 3000; // 流结束后再宽限一会儿：网页端可能还会再发一轮请求
+const WEB_CHAT_ACTION_GRACE_MS = 20000;  // 回复像「读取当前网页内容」这种动作标签时等更久
+const WEB_ACTION_LABEL_RE = /^(读取|搜索|浏览|联网|查询|打开|访问|正在)[^\n]{0,24}$/;
 const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
 
@@ -5889,6 +5892,7 @@ async function webChatSend(providerId, question, handlers) {
   if (!sent.ok) throw new Error((sent && sent.error) || '网页端发送失败');
   let last = '';
   let stable = 0;
+  let finishedAt = 0;      // 最近一次「流已结束」的时刻
   let hasNewAnswer = false; // 本轮是否已经出现过与基线不同的新回答
   const started = Date.now();
   while (Date.now() - started < WEB_CHAT_TIMEOUT_MS) {
@@ -5924,6 +5928,7 @@ async function webChatSend(providerId, question, handlers) {
       // 文本变了：可能是新回答开始出现，也可能只是页面重新渲染了一遍。
       // 判定「是不是本轮的新回答」要用发送前的基线，而不是上一轮的文本。
       stable = 0;
+      finishedAt = 0; // 新一轮回复来了，结束信号重新计时
       const d = P.diffText(last, text);
       if (text !== baseline) hasNewAnswer = true;
       if (d.delta && handlers.onDelta) handlers.onDelta(d.delta, text);
@@ -5939,9 +5944,23 @@ async function webChatSend(providerId, question, handlers) {
     //    再调工具，就是这么丢的）。所以 DOM 通道必须等够长的静默期才收尾。
     const quiet = stable >= WEB_CHAT_STABLE_ROUNDS;
     const longQuiet = stable >= WEB_CHAT_STABLE_LONG_ROUNDS;
-    if (hasNewAnswer && text && quiet && (streamFinished || longQuiet)) {
+    if (streamFinished && !finishedAt) finishedAt = Date.now();
+    // 流结束不等于这一轮结束：网页端模型可能还会再发一轮请求。
+    // DeepSeek 网页端会先回一句动作标签（例如「读取当前网页内容」），
+    // 那是它自己的内置动作，既不是最终答案也没调用我们的工具 ——
+    // 立刻收尾就会把后面真正的工具块丢掉。
+    const actionLike = WEB_ACTION_LABEL_RE.test(String(text || '').trim());
+    const graceMs = actionLike ? WEB_CHAT_ACTION_GRACE_MS : WEB_CHAT_FINISHED_GRACE_MS;
+    const graceDone = streamFinished && !!finishedAt && (Date.now() - finishedAt) >= graceMs;
+    if (hasNewAnswer && text && quiet && (graceDone || longQuiet)) {
       if (handlers.onDone) handlers.onDone(text);
       if (handlers.onEnd) handlers.onEnd(streamFinished ? 'hook' : (domIdle ? 'dom-idle' : 'dom'));
+      if (handlers.onRaw) {
+        try {
+          const raw = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.raw) || "")', 5000);
+          handlers.onRaw(raw && !raw.__timeout ? String(raw) : '');
+        } catch (e) { /* 忽略 */ }
+      }
       return text;
     }
   }

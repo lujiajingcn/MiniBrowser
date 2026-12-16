@@ -541,10 +541,11 @@ function parseReplyBody(body, pick) {
  */
 function webHook(pick, parse) {
   if (window.__mbWebChat) return;
-  const state = { last: { text: '', finished: false, at: 0 }, bufs: {} };
+  const state = { last: { text: '', finished: false, at: 0 }, bufs: {}, raw: '' };
   state.reset = function () {
     state.last = { text: '', finished: false, at: Date.now() };
     state.bufs = {};
+    state.raw = '';
   };
   window.__mbWebChat = state;
 
@@ -574,6 +575,9 @@ function webHook(pick, parse) {
   function consume(url, chunkText) {
     const next = (state.bufs[url] || '') + chunkText;
     state.bufs[url] = next;
+    // 留一份原始负载：网页端模型自带动作时（DeepSeek 会先回「读取当前网页内容」），
+    // 只有原始负载能看出它到底发了什么，落盘给排查用。
+    state.raw = next.length > 8000 ? next.slice(next.length - 8000) : next;
     const r = parse(next, pick);
     if (r && r.text) publish(r.text, false);
   }
@@ -628,7 +632,9 @@ function webHook(pick, parse) {
           state.bufs[url] = '';
           this.addEventListener('load', () => {
             try {
-              const r = parse(String(this.responseText || ''), pick);
+              const body = String(this.responseText || '');
+              state.raw = body.length > 8000 ? body.slice(body.length - 8000) : body;
+              const r = parse(body, pick);
               if (r && r.text) publish(r.text, true);
             } catch (_) { /* 忽略 */ }
           });
@@ -677,6 +683,18 @@ function buildHookSource() {
     return buildScript(providerId, 'inputValue', '');
   }
 
+  /**
+   * 判断网页端回复是不是「网页自带动作」的标签，而不是最终回答或工具调用。
+   * DeepSeek 网页端会先回一句「读取当前网页内容」再继续 —— 那句不是答案。
+   */
+  function looksLikeWebAction(text) {
+    const t = String(text == null ? '' : text).trim();
+    if (!t || t.length > 40) return false;
+    if (t.indexOf('minibrowser_tool') >= 0) return false;
+    if (t.indexOf('```') >= 0) return false;
+    return /^(读取|搜索|浏览|联网|查询|打开|访问|正在)[^\n]{0,24}$/.test(t);
+  }
+
   /** 增量差分：网页端回答是整段刷新的，这里算出「新增的那一段」。 */
   function diffText(prev, next) {
     const a = String(prev == null ? '' : prev);
@@ -707,6 +725,7 @@ function buildHookSource() {
     pickPayloadText,
     parseReplyBody,
     extractReplyFromBody,
-    diffText
+    diffText,
+    looksLikeWebAction
   };
 });

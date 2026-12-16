@@ -155,8 +155,25 @@ async function main() {
   check('网页端模型发起工具调用后，最终答案回到面板', answer.indexOf('最终回答') >= 0, JSON.stringify(answer));
   check('面板出现工具执行记录', notes.indexOf('read_current_page') >= 0, JSON.stringify(notes));
 
-  // 回答渲染完才落盘，等一下再看会话目录
-  await wait(3000);
+  // 回答渲染完才落盘；DOM 通道要等够长的静默期才收尾，落盘发生在收尾之后，
+  // 这里轮询等会话文件出现（而不是固定等几秒）。
+  const sessDir = path.join(UD, 'AgentSessions');
+  let sessFiles = [];
+  let sessBody = '';
+  for (let i = 0; i < 60; i++) {
+    sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith('.json')) : [];
+    sessBody = '';
+    for (const f of sessFiles) {
+      try {
+        const b = fs.readFileSync(path.join(sessDir, f), 'utf8');
+        if (b.indexOf('最终回答') >= 0) { sessBody = b; break; }
+        if (!sessBody) sessBody = b;
+      } catch (e) { /* 忽略 */ }
+    }
+    if (sessFiles.length && sessBody.indexOf('最终回答') >= 0) break;
+    await wait(1000);
+  }
+  log('step: 落盘等待结束 files=' + JSON.stringify(sessFiles));
   // 留一张侧边栏截图：工具记录 + 最终回答
   try {
     const rect = await js("(function(){const s=document.querySelector('#sidebar-body').getBoundingClientRect();" +
@@ -166,16 +183,6 @@ async function main() {
     fs.writeFileSync(path.join(os.tmpdir(), 'mb-shot-web-tools.png'), shot.toPNG());
   } catch (e) { log('截图失败: ' + ((e && e.message) || e)); }
 
-  const sessDir = path.join(UD, 'AgentSessions');
-  const sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith('.json')) : [];
-  let sessBody = '';
-  for (const f of sessFiles) {
-    try {
-      const b = fs.readFileSync(path.join(sessDir, f), 'utf8');
-      if (b.indexOf('最终回答') >= 0) { sessBody = b; break; }
-      if (!sessBody) sessBody = b;
-    } catch (e) { /* 忽略 */ }
-  }
   check('网页端对话落盘到历史对话', sessFiles.length > 0, JSON.stringify(sessFiles));
   check('落盘内容含最终回答', sessBody.indexOf('最终回答') >= 0, sessBody.slice(0, 200));
 

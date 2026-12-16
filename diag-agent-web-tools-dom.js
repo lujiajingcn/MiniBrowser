@@ -42,6 +42,17 @@ setTimeout(() => finish({ timeout: true, fails: ["watchdog"] }), 600000);
 function startServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
+      if (req.method === "POST") {
+        // POST 原样回显：假网页把 SSE 文本塞在请求体里发过来，
+        // 网络 hook 抓到的是响应体，回显才能让它看到 SSE。
+        let raw = "";
+        req.on("data", (c) => { raw += c.toString("utf8"); });
+        req.on("end", () => {
+          res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+          res.end(raw);
+        });
+        return;
+      }
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end(HTML);
     });
@@ -91,7 +102,7 @@ async function main() {
     s.value="web"; s.dispatchEvent(new Event("change")); return true;})()`);
   await wait(700);
 
-  const questions = ["请读一下当前页面", "请读一下当前页面（无标签）", "请读一下当前页面（延迟工具块）"];
+  const questions = ["请读一下当前页面", "请读一下当前页面（无标签）", "请读一下当前页面（延迟工具块）", "请读一下当前页面（动作标签）"];
   const results = [];
   for (const q of questions) {
     const qJson = JSON.stringify(q);
@@ -138,6 +149,11 @@ async function main() {
   check("模型先说一句、隔几秒才吐工具块：工具仍被执行（不能提前收尾）",
     c.answer.indexOf("最终回答：第6次发送") >= 0,
     JSON.stringify(c));
+
+  const d = results[3];
+  check("网页端先回一句自带动作标签：不能当成最终回答，要等到真正的工具块",
+    d.answer.indexOf("最终回答：第8次发送") >= 0,
+    JSON.stringify(d));
 
   // DOM 通道要等够长的静默期才收尾（8 秒多），落盘发生在收尾之后，这里轮询等它。
   let sessFiles = [];
