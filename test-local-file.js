@@ -22,7 +22,11 @@ const tabCases = [
   ['main.ts', 'ts'], ['main.py', 'py'], ['run.sh', 'sh'], ['a.c', 'c'], ['a.cpp', 'cpp'],
   ['A.java', 'java'], ['main.go', 'go'], ['main.rs', 'rs'], ['Main.kt', 'kt'],
   ['index.php', 'php'], ['main.rb', 'rb'], ['init.lua', 'lua'], ['table.tsv', 'tsv'],
-  ['anim.apng', 'apng'], ['pic.jfif', 'jfif'], ['pic.pjpeg', 'pjpeg'], ['pic.pjp', 'pjp']
+  ['anim.apng', 'apng'], ['pic.jfif', 'jfif'], ['pic.pjpeg', 'pjpeg'], ['pic.pjp', 'pjp'],
+  // 2026-12-16 新增：常见文档走内容转换通道
+  ['book.epub', 'epub'], ['novel.mobi', 'mobi'], ['novel.azw3', 'azw3'],
+  ['合同.docx', 'docx'], ['表格.xlsx', 'xlsx'], ['幻灯片.pptx', 'pptx'],
+  ['a.rtf', 'rtf'], ['数据.csv', 'csv']
 ];
 for (const [name, ext] of tabCases) {
   const r = classifyFile(name);
@@ -31,16 +35,16 @@ for (const [name, ext] of tabCases) {
 }
 
 const rejectedCases = [
-  ['合同.docx', 'office'], ['表格.xlsx', 'office'], ['幻灯片.ppt', 'office'],
-  ['book.epub', 'ebook'], ['novel.mobi', 'ebook'],
+  ['幻灯片.ppt', 'office'], ['旧版.doc', 'office'], ['表格.xls', 'office'],
+  ['模板.odt', 'office'], ['数据表.ods', 'office'],
   ['压缩包.zip', 'archive'], ['安装包.7z', 'archive'],
-  ['数据.csv', 'data'], ['音轨.aac', 'other'], ['unknown.xyz', 'other'], ['无扩展名', 'other']
+  ['音轨.aac', 'other'], ['unknown.xyz', 'other'], ['无扩展名', 'other']
 ];
 for (const [name, kind] of rejectedCases) {
   const r = classifyFile(name);
   assert.strictEqual(r.mode, 'rejected', name + ' 应被拒绝');
   assert.strictEqual(r.kind, kind, name + ' 类型应为 ' + kind);
-  assert.match(rejectionMessage(r), /无法在浏览器标签内打开/, name + ' 应有拒绝提示');
+  assert.match(rejectionMessage(r), /暂不支持/, name + ' 应有拒绝提示');
 }
 
 assert.strictEqual(extensionOf('a.b.c.pdf'), 'pdf');
@@ -56,11 +60,12 @@ for (const g of OPEN_FILTERS) {
     filterExts.add(ext);
   }
 }
-assert.ok(!filterExts.has('csv'), 'csv 不应出现在过滤器里');
+assert.ok(filterExts.has('csv'), 'csv 已支持，应出现在过滤器里');
+assert.ok(filterExts.has('docx') && filterExts.has('epub'), '常见文档应出现在过滤器里');
 assert.ok(!filterExts.has('aac'), 'aac 实测触发下载，不应出现在过滤器里');
 assert.ok(filterExts.has('tsv'), 'tsv 实测可内联，应出现在过滤器里');
-assert.ok(!OPEN_FILTERS.some((f) => /Office|电子书|压缩包/.test(f.name)), '不允许非内嵌类型分组');
-assert.ok(OPEN_FILTERS.some((f) => f.name.includes('PDF')), '应有 PDF 分组');
+assert.ok(!OPEN_FILTERS.some((f) => /压缩包/.test(f.name)), '不允许不支持类型分组');
+assert.ok(OPEN_FILTERS.some((f) => f.name.includes('文档与电子书')), '应有文档与电子书分组');
 
 console.log('[local-file] ✅ ' + (tabCases.length + rejectedCases.length) +
   ' 条分类断言 + ' + filterExts.size + ' 个过滤器扩展名全部通过');

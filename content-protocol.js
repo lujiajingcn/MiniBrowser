@@ -3,8 +3,12 @@
  * mb-view:// 协议处理器（Electron 主进程侧）。
  *
  * 把 content-convert.js 的纯逻辑接到文件系统：
- *   mb-view://markdown/<编码路径>  → 读 md 文件 → 转换 → 完整 HTML
+ *   mb-view://<kind>/<编码路径>  → 读文件 → 转换 → 完整 HTML
  *   mb-view://markdown/<编码相对图片路径> → 读兄弟资源 → 原始字节 + MIME
+ *
+ * kind 目前有：markdown，以及 epub/mobi/azw/azw3/docx/xlsx/pptx/rtf/csv。
+ * 后者的源文件是二进制容器或非 UTF-8 文本，按 isBinaryKind() 读原始 Buffer。
+ * 文档内部图片由转换器内嵌成 data URI，不走这个协议处理器的资源分支。
  *
  * 相对资源的关键：scheme 注册为 standard，因此 md 文档里的 <img src="a.png">
  * 会解析为 mb-view://markdown/<a.png 的绝对路径>，与本处理器同源。
@@ -61,7 +65,11 @@ function registerHandler(protocol) {
       if (!stat.isFile()) throw new Error('not a file');
 
       if (isDocument) {
-        const source = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+        // Markdown 等文本格式按 UTF-8 读取；EPUB/DOCX/XLSX/PPTX/MOBI 是二进制
+        // 容器（RTF/CSV 还可能含 GBK），必须把原始字节交给转换器自行解码。
+        const source = contentConvert.isBinaryKind(parsed.kind)
+          ? fs.readFileSync(filePath)
+          : fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
         const html = contentConvert.renderDocument(parsed.kind, source, {
           filename: path.basename(filePath),
           filePath

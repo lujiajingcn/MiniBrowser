@@ -2,18 +2,22 @@
 /**
  * 本地文件筛选（纯逻辑，不依赖 Electron API，便于单测）。
  *
- * 文件框只允许选择 Chromium 能内联渲染的类型；Office / 电子书 / 压缩包 /
- * CSV 等需要系统默认应用的文件**不允许选择**——既不在过滤器里出现，
- * 即使被手动输入路径也会被主进程拒绝。
+ * 文件框只允许选择 MiniBrowser 能打开的类型，分两类：
+ *  1. Chromium 内联渲染：网页 / 文本 / 图片 / 音视频 / PDF；
+ *  2. 内容转换通道（mb-view://）：Markdown，以及常见文档格式
+ *     EPUB / MOBI / AZW / DOCX / XLSX / PPTX / RTF / CSV
+ *     ——由 doc-convert.js 解析容器后渲染成 HTML，不再交给系统默认应用。
+ * 压缩包、老式 Office 二进制格式（doc/xls/ppt 等）仍不允许选择，
+ * 既不在过滤器里出现，即使被手动输入路径也会被主进程拒绝。
  *
  * 设计要点：OPEN_FILTERS 从 TAB_EXTENSIONS 派生，并有开发期自检，
  * 避免两处清单漂移导致「过滤器里能选、实际打不开」或反过来。
  *
- * 清单依据 2026-12-14 的批量实测：96 个真实内容样本逐个 file:// 加载，
- * 以「内联渲染」而非「触发下载」为唯一准入标准。
- * - aac 已移除：ADTS/MP4 容器两种内容实测都触发下载。
- * - tsv 已加入：实测为 text/plain 内联；csv 仍下载，留在拒绝清单。
- * - heic/heif/jxl/tif/tiff 暂不加入：无真实编码器样本，验证未完成。
+ * 清单依据：
+ * - 2026-12-14 的 96 个真实内容样本 file:// 批量实测（内联渲染准入）。
+ * - 2026-12-16 新增文档格式：解析范围参考 AudioBook/BookTextExtractor 与
+ *   FileWrapper/PluginBook、PluginWord；用两侧工程的真实样本逐个验证。
+ * - aac 已移除（实测触发下载）；heic/heif/jxl/tif/tiff 暂不加入。
  */
 
 /** 可内嵌扩展名 —— 唯一事实来源。 */
@@ -32,22 +36,25 @@ const TAB_EXTENSIONS = new Set([
   // 视频（Electron 官方构建带 H.264/AAC，mp4/webm 可播；mkv/avi 容器不支持）
   'mp4', 'webm', 'ogv', 'm4v',
   // PDF（Chromium 内置 viewer）
-  'pdf'
+  'pdf',
+  // 电子书（doc-convert 解析 PDB/ZIP 容器）
+  'epub', 'mobi', 'azw', 'azw3',
+  // Office Open XML（doc-convert 解析 OPC/ZIP + XML）
+  'docx', 'xlsx', 'pptx',
+  // 文本型表格 / 富文本（doc-convert 直接转 HTML）
+  'rtf', 'csv'
 ]);
 
 /** 被拒绝的类型，仅用于生成准确的错误提示，不再触发任何系统打开行为。 */
 const REJECTED_KINDS = {
-  office: ['doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp', 'rtf'],
-  ebook: ['epub', 'mobi', 'azw', 'azw3'],
-  archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'],
-  data: ['csv']
+  // 老式 Office 二进制格式与 ODF：没有对应的本地解析器，提示用户另存为新格式。
+  office: ['doc', 'xls', 'ppt', 'odt', 'ods', 'odp'],
+  archive: ['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz']
 };
 
 const REJECTED_LABELS = {
-  office: 'Office 文档',
-  ebook: '电子书',
+  office: '旧版 Office / ODF 文档（请使用 docx / xlsx / pptx）',
   archive: '压缩包',
-  data: '表格数据文件',
   other: '该文件'
 };
 
@@ -58,7 +65,7 @@ for (const [kind, exts] of Object.entries(REJECTED_KINDS)) {
 
 /** 文件框分组。所有扩展名必须同时存在于 TAB_EXTENSIONS，否则视为配置错误。 */
 const FILTER_GROUPS = [
-  { name: 'PDF 文档', extensions: ['pdf'] },
+  { name: '文档与电子书', extensions: ['pdf', 'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'] },
   { name: '网页与文本', extensions: ['html', 'htm', 'mhtml', 'txt', 'text', 'md', 'markdown', 'json', 'xml', 'log',
     'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties', 'sql', 'rst', 'tex',
     'jsonl', 'ndjson', 'srt', 'vtt', 'css', 'js', 'ts', 'py', 'sh', 'c', 'cpp', 'java',
@@ -109,7 +116,7 @@ function classifyFile(filePath) {
 function rejectionMessage(result) {
   const label = REJECTED_LABELS[result.kind] || '该文件';
   const ext = result.ext ? '（.' + result.ext + '）' : '';
-  return label + ext + '无法在浏览器标签内打开，请选择 PDF / 网页 / 文本 / 图片 / 音视频文件';
+  return label + ext + '暂不支持，请选择 PDF / EPUB / MOBI / Word(docx) / Excel(xlsx) / PPT(pptx) / RTF / CSV / 网页 / 文本 / 图片 / 音视频文件';
 }
 
 module.exports = {

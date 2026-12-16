@@ -15,10 +15,26 @@
 const { marked } = require('./vendor/marked.js');
 
 /** 需要走转换通道的扩展名（这些扩展名本身仍在 TAB_EXTENSIONS 白名单里）。 */
-const CONVERT_EXTENSIONS = new Set(['md', 'markdown']);
+const CONVERT_EXTENSIONS = new Set([
+  'md', 'markdown',
+  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'
+]);
 
 /** 扩展名 → 转换种类。新增格式在这里加一行即可。 */
-const EXT_TO_KIND = { md: 'markdown', markdown: 'markdown' };
+const EXT_TO_KIND = {
+  md: 'markdown', markdown: 'markdown',
+  epub: 'epub', mobi: 'mobi', azw: 'azw', azw3: 'azw3',
+  docx: 'docx', xlsx: 'xlsx', pptx: 'pptx', rtf: 'rtf', csv: 'csv'
+};
+
+/** 需要按二进制读取的 kind（ZIP/PDB 容器或含非 UTF-8 编码的文本格式）。 */
+const BINARY_KINDS = new Set([
+  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'
+]);
+
+function isBinaryKind(kind) {
+  return BINARY_KINDS.has(String(kind || '').toLowerCase());
+}
 
 /** 转换器注册表：kind → (source, ctx) => { bodyHtml, title? } */
 const converters = new Map();
@@ -105,6 +121,11 @@ registerConverter('markdown', (source, ctx) => {
   return { bodyHtml: body, title: guessTitle(source, ctx && ctx.filename) };
 });
 
+// 常见文档格式：EPUB / MOBI / DOCX / XLSX / PPTX / RTF / CSV。
+// 转换器是纯逻辑，source 为 Buffer（二进制容器或待探测编码的文本）。
+const DOC_CONVERTERS = require('./doc-convert.js').CONVERTERS;
+for (const [kind, fn] of Object.entries(DOC_CONVERTERS)) registerConverter(kind, fn);
+
 /**
  * 把转换后的 HTML 里的相对资源 URL 改写成完整的 mb-view URL。
  *
@@ -187,8 +208,8 @@ const DOC_STYLE = [
 ].join('');
 
 module.exports = {
-  CONVERT_EXTENSIONS, EXT_TO_KIND, ASSET_EXTENSIONS,
-  registerConverter, kindOf, isConvertible,
+  CONVERT_EXTENSIONS, EXT_TO_KIND, ASSET_EXTENSIONS, BINARY_KINDS,
+  registerConverter, kindOf, isConvertible, isBinaryKind,
   buildViewUrl, parseViewUrl, mimeOf, isAssetAllowed,
   guessTitle, renderDocument, DOC_STYLE
 };

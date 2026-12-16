@@ -64,8 +64,8 @@ assert.ok(srcs[2].startsWith('data:image/png'), 'data URL 不应改写');
 // marked 会保留原始 <script>，但 CSP 禁用执行；这里只校验文档里没有我们的注释残留
 assert.ok(!html.includes('undefined'), '不应出现 undefined');
 
-// 未注册的 kind 抛错
-assert.throws(() => c.renderDocument('epub', 'x', {}), /未注册的转换种类/);
+// 未注册的 kind 抛错（epub 已在 doc-convert 中注册，改用一个确实不存在的 kind）
+assert.throws(() => c.renderDocument('not-a-real-kind', 'x', {}), /未注册的转换种类/);
 
 // 可扩展注册表：新增一个 kind 后立即可用
 c.registerConverter('demo', (src) => ({ bodyHtml: '<p>' + src + '</p>', title: 'demo' }));
