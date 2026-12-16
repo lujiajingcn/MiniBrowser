@@ -29,6 +29,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
+const OCR = require('./ocr.js');
 
 // Chromium PDF 阅读器扩展的 origin（内置，不可改）。
 const PDF_VIEWER_ORIGIN = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
@@ -259,6 +260,49 @@ async function readPageText(filePath, pageNumber) {
 }
 
 /**
+ * 对「文本为空」的页做 OCR 兜底：
+ *   让解析子进程把该页渲染成 PNG（复用已缓存的文档对象），
+ *   主进程把 PNG 交给 Windows 系统 OCR，识别出的文字回填。
+ *
+ * @returns {Promise<{text:string, ocr:boolean, error?:string, note?:string}>}
+ *   ocr=false 表示没做 OCR（无渲染能力 / OCR 不可用 / 识别失败），
+ *   调用方据此保留原有的 emptyReason。
+ */
+async function ocrPageText(filePath, pageNumber) {
+  if (!OCR.isAvailable()) {
+    return { text: '', ocr: false, error: 'Windows OCR 不可用' };
+  }
+  let res = null;
+  try {
+    res = await callParser({ filePath, ocrPage: Math.max(1, Number(pageNumber) || 1) });
+  } catch (e) {
+    return { text: '', ocr: false, error: 'OCR 渲染请求失败：' + ((e && e.message) || e) };
+  }
+  if (!res || res.ok === false) {
+    return { text: '', ocr: false, error: 'OCR 渲染失败：' + ((res && res.error) || '未知错误') };
+  }
+  if (!res.renderedPng) {
+    // 页本身有文字（并发下文本已变化）或渲染不可用。
+    return { text: '', ocr: false, error: res.renderError || '未生成页面图片' };
+  }
+  let png;
+  try {
+    png = Buffer.from(res.renderedPng, 'base64');
+  } catch (e) {
+    return { text: '', ocr: false, error: '页面图片解码失败' };
+  }
+  const ocr = await OCR.recognize(png);
+  if (!ocr.ok) return { text: '', ocr: false, error: ocr.error };
+  const text = String(ocr.text || '').trim();
+  return {
+    text,
+    ocr: true,
+    cached: !!ocr.cached,
+    ...(text ? {} : { note: '该页 OCR 未识别出文字' })
+  };
+}
+
+/**
  * 一次取多页正文（相邻页用，避免多次进程往返）。
  * @returns {Promise<{ok:boolean, total?:number, items?:Array<{page:number,text:string}>, error?:string}>}
  */
@@ -447,6 +491,8 @@ async function readCurrentPageText(url, opts) {
   const o = opts || {};
   // 相邻页数量：默认当前页前后各 1 页，最多 3 页。
   const wantNeighbors = Math.max(0, Math.min(3, parseInt(o.neighbors, 10) || 1));
+  // OCR 兜底默认开启；调用方可以显式关闭（如纯文本场景省开销）。
+  const ocrEnabled = o.ocr !== false;
   const filePath = localPathOf(url);
   if (!filePath) {
     return { ok: false, error: '暂不支持远程 PDF 的正文读取（当前仅支持本地 PDF 文件）' };
@@ -517,6 +563,21 @@ async function readCurrentPageText(url, opts) {
   } else if (state.source === 'single') {
     r.note = '未按地址匹配到 PDF 阅读器实例，已按当前唯一的阅读器实例读取页码';
   }
+  if (!r.text && ocrEnabled) {
+    // 扫描版 / 图片页 / 轮廓字：pdf.js 取不到文字，渲染成图后走系统 OCR。
+    const ocr = await ocrPageText(filePath, page);
+    if (ocr.ocr && ocr.text) {
+      r.text = ocr.text;
+      r.ocr = true;
+      if (ocr.cached) r.ocrCached = true;
+      if (ocr.note) r.ocrNote = ocr.note;
+      diagLog({ url, page, ocr: true, textLen: ocr.text.length, cached: !!ocr.cached });
+    } else {
+      // OCR 没做或失败：保留原有 emptyReason，并附加原因便于诊断。
+      r.ocrError = ocr.error || ocr.note || '';
+      diagLog({ url, page, ocr: false, ocrError: r.ocrError });
+    }
+  }
   if (!r.text) {
     r.emptyReason = '第 ' + page + ' 页没有可提取的文字（可能是图片页）';
   }
@@ -534,8 +595,21 @@ async function readCurrentPageText(url, opts) {
       const nb = await readPagesText(filePath, want);
       if (nb.ok) {
         for (const it of nb.items) {
-          if (!it || !it.text) continue;
-          r.context.push({ page: Number(it.page) || 0, text: String(it.text).slice(0, 4000) });
+          if (!it) continue;
+          let text = String(it.text || '');
+          let ocrFlag = false;
+          // 相邻页同样做 OCR 兜底：只处理空文本页，避免给每页都增加识别开销。
+          if (!text && ocrEnabled) {
+            const ocr = await ocrPageText(filePath, it.page);
+            if (ocr.ocr && ocr.text) {
+              text = ocr.text;
+              ocrFlag = true;
+            }
+          }
+          if (!text) continue;
+          const entry = { page: Number(it.page) || 0, text: text.slice(0, 4000) };
+          if (ocrFlag) entry.ocr = true;
+          r.context.push(entry);
         }
         r.context.sort((a, b) => a.page - b.page);
       }

@@ -975,6 +975,11 @@ async function executeTool(name, args, ctrl) {
           note: pdf.note || '',
           context: pdf.context || []
         };
+        // 扫描版 / 图片页：正文来自系统 OCR，提醒模型可能有识别误差。
+        if (pdf.ocr) {
+          pdfInfo.note = (pdfInfo.note ? pdfInfo.note + '；' : '') +
+            '本页无文字层，正文由 OCR 识别得到，个别字词可能不准';
+        }
         if (pdf.pageUnknown) {
           // 阅读器还没就绪（PDF 仍在加载）：只说明情况，不谎报页码，
           // 也不能拿第 1 页（封面）的空白冒充当前页。

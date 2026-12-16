@@ -15,11 +15,15 @@
  *   父进程 postMessage { id, filePath, page: N }         → 子进程回 { id, ok, text, page, total }
  *   父进程 postMessage { id, filePath, pages: [a,b,c] }   → 子进程回 { id, ok, items:[{page,text}], total }
  *   父进程 postMessage { id, filePath, page: 0 }          → 子进程回 { id, ok, total }（只要总页数）
+ *   父进程 postMessage { id, filePath, ocrPage: N }       → 子进程回 { id, ok, text, page, total,
+ *                                                            renderedPng?:base64 }（空文本页顺带渲染成 PNG 供 OCR）
  *   出错时子进程回 { id, ok: false, error }。
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
+
+const pdfRender = require('./pdf-render.js');
 
 const VENDOR_DIR = path.join(__dirname, 'vendor', 'pdfjs');
 
@@ -35,6 +39,11 @@ const VENDOR_DIR = path.join(__dirname, 'vendor', 'pdfjs');
 // 解法：先把 worker 代码挂到 globalThis.pdfjsWorker 上，pdf.js 会走
 // 「同线程假 worker」这条路——不需要 workerSrc，也不需要 window/document。
 globalThis.pdfjsWorker = require(path.join(VENDOR_DIR, 'pdf.worker.js'));
+
+// 渲染图片页供 OCR 用：必须在 require pdf.js 之前把 DOM 类注入 globalThis，
+// 否则 pdf.js 在 Node 下会去 require('canvas')（原生模块，打包麻烦）。
+// pdf-render 不可用时 patch 是空操作，文本提取照常工作。
+pdfRender.patchPdfjsGlobals();
 
 const pdfjs = require(path.join(VENDOR_DIR, 'pdf.js'));
 
@@ -58,13 +67,13 @@ async function openDoc(filePath) {
     docCache.delete(filePath);
   }
   const data = new Uint8Array(fs.readFileSync(filePath));
-  const doc = await pdfjs.getDocument({
+  const doc = await pdfjs.getDocument(Object.assign({
     data,
     // 只取文字，不需要字体与渲染相关资源
     disableFontFace: true,
     useSystemFonts: false,
     isEvalSupported: false
-  }).promise;
+  }, pdfRender.documentOptions())).promise;
   docCache.set(filePath, { doc, mtimeMs: st.mtimeMs, size: st.size });
   return doc;
 }
@@ -106,7 +115,28 @@ async function extract(msg) {
     }
     return { ok: true, total, items };
   }
-  if (!msg.page) return { ok: true, total };
+  if (!msg.page && !msg.ocrPage) return { ok: true, total };
+
+  // OCR 兜底请求：只有文本为空（扫描版 / 图片页 / 轮廓字）时才渲染成 PNG。
+  // 渲染留在子进程，主进程只拿到 PNG 字节去调系统 OCR。
+  if (msg.ocrPage) {
+    const one = await textOfPage(doc, msg.ocrPage);
+    const out = { ok: true, text: one.text, page: one.page, total };
+    if (!one.text && pdfRender.available()) {
+      try {
+        const r = await pdfRender.renderPagePng(pdfjs, doc, one.page, { scale: msg.ocrScale });
+        out.renderedPng = r.png.toString('base64');
+        out.renderSize = { width: r.width, height: r.height };
+      } catch (renderErr) {
+        out.renderError = String((renderErr && renderErr.message) || renderErr);
+      }
+    }
+    if (!one.text && !pdfRender.available()) {
+      out.renderError = 'PDF 渲染不可用：' + pdfRender.unavailableReason();
+    }
+    return out;
+  }
+
   const one = await textOfPage(doc, msg.page);
   return { ok: true, text: one.text, page: one.page, total };
 }
