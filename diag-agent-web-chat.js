@@ -5,7 +5,33 @@
  * 用本地 HTTP 服务伪造一个「像 DeepSeek 的聊天页」，再把 provider 地址指过去。
  * 结果写入 %TEMP%\mb-diag-agent-web-chat.json
  */
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, ipcMain, webContents, clipboard } = require('electron');
+
+// 诊断只加载 agent-core，不加载 main.js，这里按 main.js 的实现补上两个「真实输入」通道，
+// 否则渲染层拿不到 webviewPaste / webviewKey，千问形态的用例就走不到真实按键兜底。
+ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text) => {
+  const wc = webContents.fromId(Number(webContentsId) || 0);
+  if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
+  try {
+    clipboard.writeText(String(text == null ? '' : text));
+    wc.focus();
+    wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control' });
+    wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
+    wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
+    wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control' });
+    return { ok: true };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
+ipcMain.handle('mb-webview-key', async (_e, webContentsId, keyCode) => {
+  const wc = webContents.fromId(Number(webContentsId) || 0);
+  if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
+  try {
+    wc.focus();
+    wc.sendInputEvent({ type: 'keyDown', keyCode: String(keyCode || 'Return') });
+    wc.sendInputEvent({ type: 'keyUp', keyCode: String(keyCode || 'Return') });
+    return { ok: true };
+  } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
+});
 const APP = 'E:\\study_lujiajing\\WorkSpace_MiniBrowser\\MiniBrowser';
 const { setupAgent } = require(APP + '\\agent-core');
 setupAgent();
@@ -55,6 +81,42 @@ const LOGIN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock
 // 隐藏会话页不会自己刷新，只有探测时主动重新加载才能看到新状态。
 // 未登录形态照抄真实千问：输入框是 contenteditable，占位文案「向千问提问」，
 // 页面上还有一个文案正好是「登录」的按钮。
+// 千问新版输入区的形态：contenteditable 富文本输入框 + 一个没有可读文案、
+// 只能靠图标辨认的发送按钮（探测脚本找不到它），并且只认真实回车。
+const QWEN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" contenteditable="true" role="textbox" data-placeholder="向千问提问" style="width:600px;height:40px"></div>
+    <button id="send" class="icon-btn" disabled><svg width="16" height="16"></svg></button>
+  </div>
+  <div id="log"></div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    var model = '';
+    function send() {
+      if (!model.trim()) return;
+      var box = document.createElement('div');
+      box.className = 'ds-markdown';
+      box.textContent = '收到：' + model;
+      document.getElementById('log').appendChild(box);
+      model = '';
+      ed.textContent = '';
+      btn.disabled = true;
+    }
+    ed.addEventListener('input', function () {
+      model = ed.textContent || '';
+      btn.disabled = !model.trim();
+    });
+    ed.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      if (!e.isTrusted) return; // 只认真实按键，合成 KeyboardEvent 一律忽略
+      send();
+    });
+    btn.addEventListener('click', function () { send(); });
+  <\/script>
+</body></html>`;
+
 let statefulLoggedIn = false;
 const STATEFUL_LOGGED_OUT = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问（未登录）</title></head>
 <body>
@@ -70,6 +132,7 @@ function startServer() {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
       else if (req.url.indexOf('stateful') >= 0) res.end(statefulLoggedIn ? CHAT_PAGE : STATEFUL_LOGGED_OUT);
+      else if (req.url.indexOf('qwen') >= 0) res.end(QWEN_PAGE);
       else res.end(CHAT_PAGE);
     });
     server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
@@ -226,6 +289,14 @@ async function main() {
   const probe4 = await js("window.mbAgentHost.webChat.probe('deepseek')");
   log('step: 登录后探测 ' + JSON.stringify(probe4));
   check('登录后再次检测应重新加载并识别为已登录', probe4 && probe4.ok && probe4.loggedIn === true, JSON.stringify(probe4));
+
+  // F. 千问形态：找不到发送按钮时，合成回车不生效，必须补一个真实回车才发得出去。
+  await point(base + '/qwen.html');
+  const sent2 = await js("window.mbAgentHost.webChat.send('deepseek','千问形态测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))");
+  log('step: 千问形态发送 ' + JSON.stringify(sent2));
+  check('千问形态：补真实回车后能发出并拿到回答',
+    sent2 && sent2.ok && sent2.text.indexOf('千问形态测试') >= 0, JSON.stringify(sent2).slice(0, 240));
 
   try { server.close(); } catch (_) { /* ignore */ }
   finish(out);

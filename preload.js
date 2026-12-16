@@ -150,6 +150,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentWebPrompt: () => ipcRenderer.invoke('mb-agent-web-prompt'),
   // 往网页端输入框「真实粘贴」一段文字（合成事件可能被网页忽略）
   webviewPaste: (webContentsId, text) => ipcRenderer.invoke('mb-webview-paste', webContentsId, text),
+  // 往网页端发一个真实按键（合成 KeyboardEvent 很多富文本编辑器不认）
+  webviewKey: (webContentsId, keyCode) => ipcRenderer.invoke('mb-webview-key', webContentsId, keyCode),
   // 清除某个站点的登录态（退出网页端登录用）
   clearSiteData: (domain) => ipcRenderer.invoke('mb-clear-site-data', domain),
   // 主进程需要当前网页正文时向渲染层发请求（webview 在 guest 进程）

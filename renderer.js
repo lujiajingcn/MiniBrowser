@@ -5924,6 +5924,22 @@ async function webChatSend(providerId, question, handlers) {
   const sent = await webExec(sess.wv, P.buildSendScript(providerId, question), 12000);
   if (!sent || sent.__timeout) throw new Error('网页端发送超时（页面可能未加载完成或被拦截）');
   if (!sent.ok) throw new Error((sent && sent.error) || '网页端发送失败');
+  // 合成 Enter 很多编辑器不认（千问的富文本编辑器就是）：输入框里还留着文字就说明没发出去，
+  // 这时补一个真实按键事件（isTrusted=true），和「真实粘贴」同理。
+  let submitted = true;
+  try {
+    const left = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
+    submitted = !String((left && left.value) || '').trim();
+  } catch (e) { submitted = true; }
+  if (!submitted && window.electronAPI && window.electronAPI.webviewKey &&
+      typeof sess.wv.getWebContentsId === 'function') {
+    try { await window.electronAPI.webviewKey(sess.wv.getWebContentsId(), 'Return'); } catch (e) { /* 忽略 */ }
+    await webSleep(400);
+    try {
+      const left2 = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
+      submitted = !String((left2 && left2.value) || '').trim();
+    } catch (e) { submitted = true; }
+  }
   let last = '';
   let stable = 0;
   let finishedAt = 0;      // 最近一次「流已结束」的时刻
@@ -6002,7 +6018,21 @@ async function webChatSend(providerId, question, handlers) {
   // 一整轮都没等到新回答：把上一轮留在页面上的旧答案当成回答返回会误导用户，
   // 这里直接报错，让面板显示「网页端对话失败」而不是悄悄给一句旧答案。
   if (!hasNewAnswer) {
-    throw new Error('网页端没有返回新回答（页面可能没发出去，或回复没被捕获）');
+    // 失败信息必须能区分「没发出去」和「发出去了但没抓到回复」，否则只能反复猜。
+    let seen = [];
+    let rawHead = '';
+    try {
+      const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.seen) || [])', 5000);
+      if (Array.isArray(s)) seen = s;
+      const raw = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.raw) || "")', 5000);
+      rawHead = String((raw && !raw.__timeout && raw) || '').slice(0, 160);
+    } catch (e) { /* 忽略 */ }
+    const why = submitted ? '消息已发出，但没抓到回复' : '消息没发出去';
+    const detail = seen.length
+      ? ('；本轮 POST：' + seen.slice(-4).join(' , '))
+      : '；没有捕获到任何 POST 请求';
+    throw new Error('网页端没有返回新回答（' + why + detail +
+      (rawHead ? '；原始负载开头：' + rawHead : '') + '）');
   }
   if (handlers.onTimeout) handlers.onTimeout(last);
   return last;

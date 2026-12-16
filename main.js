@@ -646,6 +646,25 @@ app.whenReady().then(() => {
     }
   });
 
+  // 往网页端发一个「真实按键」（isTrusted=true）。
+  // 合成 KeyboardEvent 很多富文本编辑器不认（千问新版输入区就是），
+  // 发送按钮被禁用、合成 Enter 也不生效时，用它补一次真实回车。
+  ipcMain.handle('mb-webview-key', async (_e, webContentsId, keyCode) => {
+    const id = Number(webContentsId) || 0;
+    const wc = webContents.fromId(id);
+    if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
+    const code = String(keyCode || 'Return');
+    try {
+      wc.focus();
+      // 只发 keyDown / keyUp：再加 char 会往编辑器里插一个换行。
+      wc.sendInputEvent({ type: 'keyDown', keyCode: code });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: code });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+
   ipcMain.handle('mb-open-local-file', openLocalFile);
   // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
   ipcMain.handle('mb-open-local-pdf', openLocalFile);

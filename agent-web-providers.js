@@ -182,7 +182,9 @@
       }
     }
 
-    function findSendButton(input) {
+    // allowDisabled：把「存在但被禁用」的发送按钮也找出来 —— 输入没进到编辑器模型里时
+    // 按钮就是禁用的，这时必须告诉调用方，否则只会看到「发送成功」却什么都没发出去。
+    function findSendButton(input, allowDisabled) {
       let scope = null;
       try { scope = input.closest ? input.closest('form') : null; } catch (e) { scope = null; }
       if (!scope) {
@@ -201,7 +203,7 @@
       let ir = null;
       try { ir = input.getBoundingClientRect(); } catch (e) { ir = null; }
       for (const b of nodes) {
-        if (b.disabled) continue;
+        if (b.disabled && !allowDisabled) continue;
         if (!isVisible(b)) continue;
         const label = labelOf(b);
         let score = 0;
@@ -410,8 +412,27 @@
       // 兜底填值：网页不认「真实粘贴」时用原生 setter + input 事件。
       const input = findInput();
       if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
-      setValue(input, String(arg == null ? '' : arg));
-      return { ok: true, value: inputText(input) };
+      const text = String(arg == null ? '' : arg);
+      // contenteditable 富文本编辑器（千问新版就是）不能直接改 textContent：
+      // 那样 DOM 里有字、编辑器自己的模型却是空的，发送按钮会一直禁用。
+      // execCommand('insertText') 走的是编辑器认的 beforeinput/input 通道。
+      if (input.isContentEditable && text && typeof document.execCommand === 'function') {
+        try {
+          input.focus();
+          const sel = window.getSelection();
+          if (sel) {
+            const range = document.createRange();
+            range.selectNodeContents(input);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          const before = inputText(input);
+          const ok = document.execCommand('insertText', false, text);
+          if (ok && inputText(input) !== before) return { ok: true, value: inputText(input), via: 'execCommand' };
+        } catch (e) { /* 落到下面的 setter 兜底 */ }
+      }
+      setValue(input, text);
+      return { ok: true, value: inputText(input), via: 'setter' };
     }
 
     if (mode === 'inputValue') {
@@ -440,7 +461,9 @@
           }));
         }
       } catch (e) { /* 忽略 */ }
-      return { ok: true, via: 'enter' };
+      // 合成 Enter 很多编辑器不认（千问的富文本编辑器就是）。带上「发送按钮是否禁用」，
+      // 调用方据此补一个真实按键事件。
+      return { ok: true, via: 'enter', buttonDisabled: !!findSendButton(input, true) };
     }
 
     if (mode === 'read') {
@@ -568,11 +591,14 @@ function parseReplyBody(body, pick) {
  */
 function webHook(pick, parse) {
   if (window.__mbWebChat) return;
-  const state = { last: { text: '', finished: false, at: 0 }, bufs: {}, raw: '' };
+  // seen：本轮见过的所有 POST 地址。回复抓不到时，它能区分「消息压根没发出去」
+  // 和「发出去了但接口地址 / 负载格式没被认出来」。
+  const state = { last: { text: '', finished: false, at: 0 }, bufs: {}, raw: '', seen: [] };
   state.reset = function () {
     state.last = { text: '', finished: false, at: Date.now() };
     state.bufs = {};
     state.raw = '';
+    state.seen = [];
   };
   window.__mbWebChat = state;
 
@@ -620,6 +646,9 @@ function webHook(pick, parse) {
         const init = arguments[1] || {};
         const url = (typeof input === 'string') ? input : ((input && input.url) || '');
         const method = init.method || (input && input.method) || 'GET';
+        if (String(method).toUpperCase() === 'POST' && state.seen.length < 40) {
+          state.seen.push(String(url || '').slice(0, 160));
+        }
         if (isChatUrl(url, method)) {
           state.bufs[url] = ''; // 新一轮：丢掉上一轮的残留
           p.then((res) => {
@@ -657,6 +686,9 @@ function webHook(pick, parse) {
     XMLHttpRequest.prototype.send = function () {
       try {
         const url = this.__mbUrl;
+        if (String(this.__mbMethod || '').toUpperCase() === 'POST' && state.seen.length < 40) {
+          state.seen.push(String(url || '').slice(0, 160));
+        }
         if (isChatUrl(url, this.__mbMethod)) {
           state.bufs[url] = '';
           this.addEventListener('load', () => {
