@@ -5637,6 +5637,7 @@ const WEB_CHAT_FINISHED_GRACE_MS = 3000; // 流结束后再宽限一会儿：网
 const WEB_CHAT_ACTION_GRACE_MS = 20000;  // 回复像「读取当前网页内容」这种动作标签时等更久
 const WEB_ACTION_LABEL_RE = /^(读取|搜索|浏览|联网|查询|打开|访问|正在)[^\n]{0,24}$/;
 const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
+const WEB_CHAT_NO_POST_MS = 45000;   // 页面一条请求都没发、也没有新回答：判死，不再干等 4 分钟
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
 
 function webProviders() {
@@ -5811,7 +5812,9 @@ async function webChatProbe(providerId) {
   if (!last) {
     // 一次都没读回来：隐藏页多半卡在加载中、渲染进程没响应，或者已经崩了。
     // 原来只有「判定未登录」才会重新加载，这条路径直接报一句含糊的「读取网页状态失败」。
-    // 这里先自愈一次：崩了（会话已被摘掉）就重建，否则重新加载再探。
+    // 这里自愈一次：崩了（会话已被摘掉）就重建，否则重新加载再探。
+    // 刻意不做「销毁 webview 换一个新的」：实测对卡住的 guest 做元素销毁会阻塞渲染进程，
+    // 整个侧边栏会跟着卡死，比报一句错更糟。
     if (sess.crashed || !webChatSessions.has(providerId)) {
       const fresh = getWebChatSession(providerId);
       if (fresh) sess = fresh;
@@ -5883,7 +5886,12 @@ async function webChatFill(sess, providerId, text) {
   let pasted = false;
   if (window.electronAPI && window.electronAPI.webviewPaste && typeof sess.wv.getWebContentsId === 'function') {
     try {
-      const r = await window.electronAPI.webviewPaste(sess.wv.getWebContentsId(), text);
+      // 主进程那侧可能一直不返回（guest 无响应时 sendInputEvent 会挂住），必须加超时，
+      // 否则整个侧边栏会永远停在「正在通过网页端思考…」，连报错都等不到。
+      const r = await Promise.race([
+        window.electronAPI.webviewPaste(sess.wv.getWebContentsId(), text),
+        new Promise((resolve) => { setTimeout(() => resolve(null), 8000); })
+      ]);
       pasted = !!(r && r.ok);
     } catch (e) {
       pasted = false;
@@ -5967,6 +5975,9 @@ async function webChatSend(providerId, question, handlers) {
   if (!sent.ok) throw new Error((sent && sent.error) || '网页端发送失败');
   // 合成 Enter 很多编辑器不认（千问的富文本编辑器就是）：输入框里还留着文字就说明没发出去，
   // 这时补一个真实按键事件（isTrusted=true），和「真实粘贴」同理。
+  // 点发送按钮后编辑器清空可能是异步的（Kimi 实测：点击已生效，但立刻查还是旧文字），
+  // 不等一下会误判「没发出去」，多送一个真实回车。
+  if (sent.via === 'button') await webSleep(400);
   let submitted = true;
   try {
     const left = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
@@ -5974,13 +5985,20 @@ async function webChatSend(providerId, question, handlers) {
   } catch (e) { submitted = true; }
   if (!submitted && window.electronAPI && window.electronAPI.webviewKey &&
       typeof sess.wv.getWebContentsId === 'function') {
-    try { await window.electronAPI.webviewKey(sess.wv.getWebContentsId(), 'Return'); } catch (e) { /* 忽略 */ }
+    try {
+      await Promise.race([
+        window.electronAPI.webviewKey(sess.wv.getWebContentsId(), 'Return'),
+        new Promise((resolve) => { setTimeout(() => resolve(null), 6000); })
+      ]);
+    } catch (e) { /* 忽略 */ }
     await webSleep(400);
     try {
       const left2 = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
       submitted = !String((left2 && left2.value) || '').trim();
     } catch (e) { submitted = true; }
   }
+  // 注意：不能因为「输入框里还留着文字」就立刻判死 —— 有的网页发出去后输入框并不清空，
+  // 那样会把正常对话误杀。是否真的没发出去，交给下面轮询里的「页面有没有发出请求」判断。
   let last = '';
   let stable = 0;
   let finishedAt = 0;      // 最近一次「流已结束」的时刻
@@ -6028,6 +6046,20 @@ async function webChatSend(providerId, question, handlers) {
       // 连续多轮文本不变 → 生成结束。
       stable++;
     }
+    // 页面一条请求都没发、也没有任何新回答：消息肯定没送出去，不必再干等 4 分钟。
+    // hook 记录的是本轮所有 POST（不只是聊天接口），一条都没有就说明页面压根没提交。
+    if (!hasNewAnswer && Date.now() - started > WEB_CHAT_NO_POST_MS) {
+      let seenNow = [];
+      try {
+        const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.seen) || [])', 5000);
+        if (Array.isArray(s)) seenNow = s;
+      } catch (e) { /* 忽略 */ }
+      if (!seenNow.length) {
+        if (handlers.onEnd) handlers.onEnd('no-post');
+        throw new Error('网页端没有返回新回答（消息没发出去；页面 45 秒内没有发出任何 POST 请求）');
+      }
+    }
+
     // 结束判定分两档：
     //  - hook 明确收到流结束 → 立刻收尾（最理想，拿到的是原始 markdown，围栏完整）
     //  - 只有 DOM 通道时，「页面没有停止生成按钮」只是弱信号：网页端思考可能长时间停顿，
