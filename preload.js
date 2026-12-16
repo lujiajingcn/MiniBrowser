@@ -102,6 +102,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-read', filePath),
   revealTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-reveal', filePath),
   deleteTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-delete', filePath),
+  // 文档标注（高亮/下划线/批注/书签）：按 docKey 分文件存于程序同级 Annotations/
+  annoList: (docKey) => ipcRenderer.invoke('mb-anno-list', docKey),
+  annoSave: (payload) => ipcRenderer.invoke('mb-anno-save', payload),
+  annoDelete: (payload) => ipcRenderer.invoke('mb-anno-delete', payload),
+  annoListAll: () => ipcRenderer.invoke('mb-anno-list-all'),
+  annoExport: (docKey) => ipcRenderer.invoke('mb-anno-export', docKey),
+  annoReveal: () => ipcRenderer.invoke('mb-anno-reveal'),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口
@@ -191,3 +198,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentSearchResponse: (token, payload) =>
     ipcRenderer.send('mb-agent-search-response', { token, payload })
 });
+
+// 文档标注 UI 由独立脚本注入宿主页面。
+// 之所以不在 index.html 里加 <script>：工作树里该文件有他人进行中的改动，
+// 聚在 preload 里可以做到零侵入；script 元素由 preload 插入后在主世界执行，
+// 通过 contextBridge 暴露的 electronAPI 访问标注 IPC。
+(function injectAnnotationsUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-annotations-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-annotations-ui-script';
+      s.src = 'annotations-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();

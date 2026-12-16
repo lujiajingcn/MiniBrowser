@@ -1,0 +1,553 @@
+'use strict';
+
+/**
+ * 文档标注 UI（宿主渲染进程，普通 <script>，由 preload.js 注入）。
+ *
+ * 职责：
+ *  - 监听所有标签 webview 的 ipc-message / did-navigate / did-finish-load
+ *  - 选中文字 → 弹浮动工具栏（高亮 / 下划线 / 批注 / 书签）
+ *  - 标注列表：跳转 / 删除 / 导出
+ *  - 样式与 DOM 全内联创建，不改 index.html / styles.css / renderer.js
+ *
+ * 约束：
+ *  - 无 Node 能力，只能通过 window.electronAPI（contextBridge）访问 IPC
+ *  - agent 的隐藏 webview（.agent-hidden-webview）不参与标注
+ *  - docKey 必须是文档稳定身份：mb-view://... 或 file:///http(s) URL
+ */
+(function () {
+  if (window.__mbAnnotationsUI) return;
+  window.__mbAnnotationsUI = true;
+
+  const API = window.electronAPI;
+  if (!API || !API.annoList) return; // 老环境/诊断窗口没有桥接，静默退出
+
+  const TYPES = {
+    highlight: { label: '高亮', icon: '▨' },
+    underline: { label: '下划线', icon: '▁' },
+    comment: { label: '批注', icon: '✎' },
+    bookmark: { label: '书签', icon: '⚑' }
+  };
+
+  // ---------------- 状态 ----------------
+  let currentWebview = null;   // 最近一次上报选区/加载完成的可见 webview
+  let currentDocKey = '';
+  let currentTitle = '';
+  let currentItems = [];
+  let pendingAnchor = null;    // 当前选区缓存（工具栏点击时 guest 选区可能已丢）
+  let pendingType = '';        // 批注输入时记住要保存的类型
+  let bookmarkTimer = 0;
+
+  const boundWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+  const seenWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+  // ---------------- DOM & 样式 ----------------
+  const STYLE_ID = 'mb-anno-ui-style';
+  function injectStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const css = [
+      '#mb-anno-root{position:fixed;inset:0;pointer-events:none;z-index:2147483000;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328}',
+      '#mb-anno-root button,#mb-anno-root textarea,#mb-anno-root input{pointer-events:auto;font:inherit}',
+      '#mb-anno-toolbar{position:absolute;display:flex;gap:2px;padding:4px;background:#fff;border:1px solid #d0d7de;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.18);white-space:nowrap}',
+      '#mb-anno-toolbar.hidden,#mb-anno-note.hidden,#mb-anno-bubble.hidden,#mb-anno-panel.hidden{display:none}',
+      '#mb-anno-toolbar button{border:0;background:transparent;border-radius:5px;padding:5px 9px;cursor:pointer;color:#24292f}',
+      '#mb-anno-toolbar button:hover{background:#f1f3f5}',
+      '#mb-anno-toolbar button[data-act="highlight"]:hover{background:#fff3b0}',
+      '#mb-anno-toolbar button[data-act="underline"]:hover{background:#ffe3e3}',
+      '#mb-anno-toolbar button[data-act="comment"]:hover{background:#dbeafe}',
+      '#mb-anno-toolbar button[data-act="bookmark"]:hover{background:#ede9fe}',
+      '#mb-anno-toolbar .sep{width:1px;background:#d8dee4;margin:2px 3px}',
+      '#mb-anno-note{position:absolute;width:280px;background:#fff;border:1px solid #d0d7de;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.18);padding:10px}',
+      '#mb-anno-note textarea{width:100%;min-height:74px;box-sizing:border-box;border:1px solid #d0d7de;border-radius:6px;padding:7px;resize:vertical;outline:none;background:#fff;color:#1f2328}',
+      '#mb-anno-note textarea:focus{border-color:#0969da}',
+      '#mb-anno-note .row{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}',
+      '#mb-anno-note button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;padding:4px 12px;cursor:pointer}',
+      '#mb-anno-note button.primary{background:#0969da;color:#fff;border-color:#0969da}',
+      '#mb-anno-bubble{position:absolute;max-width:320px;background:#fffbe6;border:1px solid #f0d98c;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.14);padding:8px 10px;white-space:pre-wrap;word-break:break-word}',
+      '#mb-anno-bubble .close{float:right;border:0;background:transparent;cursor:pointer;color:#8b6b00;font-size:14px;line-height:1}',
+      '#mb-anno-fab{position:absolute;right:16px;bottom:18px;pointer-events:auto;border:1px solid #d0d7de;background:#fff;border-radius:20px;padding:7px 13px;cursor:pointer;box-shadow:0 3px 12px rgba(0,0,0,.14);display:flex;align-items:center;gap:6px}',
+      '#mb-anno-fab:hover{background:#f6f8fa}',
+      '#mb-anno-fab .badge{background:#0969da;color:#fff;border-radius:9px;padding:0 6px;font-size:11px;min-width:18px;text-align:center}',
+      '#mb-anno-panel{position:absolute;right:16px;bottom:62px;width:360px;max-height:min(70vh,600px);background:#fff;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.2);display:flex;flex-direction:column;overflow:hidden}',
+      '#mb-anno-panel header{display:flex;align-items:center;gap:6px;padding:9px 12px;border-bottom:1px solid #eaeef2;font-weight:600}',
+      '#mb-anno-panel header .title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}',
+      '#mb-anno-panel header button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:5px;padding:3px 8px;cursor:pointer;font-size:12px}',
+      '#mb-anno-list{overflow:auto;padding:6px;flex:1}',
+      '#mb-anno-list .empty{color:#8b949e;text-align:center;padding:28px 10px}',
+      '#mb-anno-item{border:1px solid #eaeef2;border-radius:8px;padding:8px 9px;margin-bottom:6px;cursor:pointer;background:#fff}',
+      '#mb-anno-item:hover{border-color:#0969da;background:#f6faff}',
+      '#mb-anno-item .meta{display:flex;align-items:center;gap:6px;font-size:11px;color:#57606a;margin-bottom:4px}',
+      '#mb-anno-item .meta .kind{border-radius:4px;padding:1px 6px;font-weight:600}',
+      '#mb-anno-item .kind.highlight{background:#fff3b0;color:#7a5b00}',
+      '#mb-anno-item .kind.underline{background:#ffe3e3;color:#a40e26}',
+      '#mb-anno-item .kind.comment{background:#dbeafe;color:#0a4f9c}',
+      '#mb-anno-item .kind.bookmark{background:#ede9fe;color:#5b21b6}',
+      '#mb-anno-item .txt{font-size:12px;color:#24292f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '#mb-anno-item .note{font-size:12px;color:#57606a;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+      '#mb-anno-item .heading{font-size:11px;color:#8b949e;margin-top:2px}',
+      '#mb-anno-item .del{border:0;background:transparent;color:#cf222e;cursor:pointer;font-size:12px;padding:0 3px}',
+      '@media(prefers-color-scheme:dark){',
+      '#mb-anno-toolbar,#mb-anno-note,#mb-anno-bubble,#mb-anno-fab,#mb-anno-panel{background:#161b22;border-color:#30363d;color:#e6edf3}',
+      '#mb-anno-toolbar button,#mb-anno-note button{color:#e6edf3;background:transparent}',
+      '#mb-anno-note textarea{background:#0d1117;border-color:#30363d;color:#e6edf3}',
+      '#mb-anno-panel header,#mb-anno-item{border-color:#30363d}',
+      '#mb-anno-item:hover{background:#1c2430}',
+      '#mb-anno-list .empty,#mb-anno-item .meta,#mb-anno-item .note{color:#8b949e}',
+      '#mb-anno-item .txt{color:#e6edf3}',
+      '}'
+    ].join('\n');
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function buildUI() {
+    injectStyle();
+    const root = document.createElement('div');
+    root.id = 'mb-anno-root';
+    root.innerHTML = [
+      '<div id="mb-anno-toolbar" class="hidden">',
+      '<button data-act="highlight" title="高亮选中文字">▨ 高亮</button>',
+      '<button data-act="underline" title="给选中文字加下划线">▁ 下划线</button>',
+      '<button data-act="comment" title="给选中文字写批注">✎ 批注</button>',
+      '<button data-act="bookmark" title="在当前位置加书签">⚑ 书签</button>',
+      '<span class="sep"></span>',
+      '<button data-act="list" title="查看本文档全部标注">☰ 全部</button>',
+      '</div>',
+      '<div id="mb-anno-note" class="hidden">',
+      '<textarea id="mb-anno-note-text" placeholder="写下你的批注…"></textarea>',
+      '<div class="row"><button data-act="note-cancel">取消</button><button class="primary" data-act="note-save">保存</button></div>',
+      '</div>',
+      '<div id="mb-anno-bubble" class="hidden"><button class="close" data-act="bubble-close">×</button><span id="mb-anno-bubble-text"></span></div>',
+      '<button id="mb-anno-fab" title="文档标注">⚑ 标注 <span class="badge" id="mb-anno-count">0</span></button>',
+      '<div id="mb-anno-panel" class="hidden">',
+      '<header><span class="title" id="mb-anno-panel-title">本文档标注</span>',
+      '<button data-act="export" title="导出为 Markdown/JSON">导出</button>',
+      '<button data-act="panel-close">×</button></header>',
+      '<div id="mb-anno-list"></div>',
+      '</div>'
+    ].join('');
+    (document.body || document.documentElement).appendChild(root);
+
+    root.querySelector('#mb-anno-toolbar').addEventListener('click', onToolbarClick);
+    root.querySelector('#mb-anno-note').addEventListener('click', onNoteClick);
+    root.querySelector('#mb-anno-bubble').addEventListener('click', (e) => {
+      if (e.target && e.target.getAttribute('data-act') === 'bubble-close') hideBubble();
+    });
+    root.querySelector('#mb-anno-fab').addEventListener('click', togglePanel);
+    root.querySelector('#mb-anno-panel').addEventListener('click', onPanelClick);
+    // 标注面板内的滚轮不许穿透到网页（webview 在下面，会跟着滚）
+    root.querySelector('#mb-anno-panel').addEventListener('wheel', (e) => e.stopPropagation());
+  }
+
+  buildUI();
+  const $ = (sel) => document.querySelector(sel);
+  const toolbar = $('#mb-anno-toolbar');
+  const noteBox = $('#mb-anno-note');
+  const noteText = $('#mb-anno-note-text');
+  const bubble = $('#mb-anno-bubble');
+  const panel = $('#mb-anno-panel');
+  const listEl = $('#mb-anno-list');
+  const countEl = $('#mb-anno-count');
+
+  // ---------------- 工具函数 ----------------
+  function normalizeDocKey(url) {
+    if (!url) return '';
+    try {
+      const u = new URL(url);
+      u.hash = '';
+      return u.href;
+    } catch (_) {
+      return String(url).split('#')[0];
+    }
+  }
+
+  function docTitleOf(wv, url) {
+    if (!wv) return '';
+    let t = '';
+    try { t = String(wv.title || ''); } catch (_) { /* ignore */ }
+    if (!t) {
+      try { t = decodeURIComponent(String(url || '').split('/').pop() || ''); } catch (_) { /* ignore */ }
+    }
+    return t.slice(0, 200);
+  }
+
+  function clamp(v, lo, hi) {
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function placeAt(el, x, y) {
+    el.classList.remove('hidden');
+    // 等元素真正有尺寸再定位（刚 remove hidden 时 offsetWidth 可能为 0）
+    requestAnimationFrame(() => {
+      const w = el.offsetWidth || 200;
+      const h = el.offsetHeight || 100;
+      el.style.left = clamp(x, 6, Math.max(6, window.innerWidth - w - 6)) + 'px';
+      el.style.top = clamp(y, 6, Math.max(6, window.innerHeight - h - 6)) + 'px';
+    });
+  }
+
+  function newId() {
+    return 'anno-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  }
+
+  function toast(msg) {
+    // 不依赖 renderer.js 的 toast（它是模块内私有函数）；用 FAB 标题短暂提示
+    const fab = $('#mb-anno-fab');
+    if (!fab) return;
+    const old = fab.title;
+    fab.title = msg;
+    setTimeout(() => { try { fab.title = old; } catch (_) {} }, 2600);
+  }
+
+  // ---------------- webview 绑定 ----------------
+  function isRealWebview(wv) {
+    if (!wv || wv.tagName !== 'WEBVIEW') return false;
+    // agent 的隐藏 webview 不参与标注
+    try {
+      if (wv.classList && wv.classList.contains('agent-hidden-webview')) return false;
+    } catch (_) { /* ignore */ }
+    return true;
+  }
+
+  function bindWebview(wv) {
+    if (!isRealWebview(wv) || !wv.addEventListener) return;
+    if (boundWvs && boundWvs.has(wv)) return;
+    if (boundWvs) boundWvs.add(wv);
+
+    wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
+    wv.addEventListener('did-navigate', () => loadAndApply(wv));
+    wv.addEventListener('did-navigate-in-page', () => loadAndApply(wv));
+    wv.addEventListener('did-finish-load', () => loadAndApply(wv));
+  }
+
+  function bindAllWebviews() {
+    const all = document.querySelectorAll('webview');
+    for (const wv of all) {
+      if (seenWvs && seenWvs.has(wv)) continue;
+      if (seenWvs) seenWvs.add(wv);
+      bindWebview(wv);
+    }
+  }
+
+  // 新标签由 renderer.js 动态 append，用 MutationObserver 兜住
+  try {
+    const mo = new MutationObserver(bindAllWebviews);
+    mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
+  } catch (_) { /* ignore */ }
+  bindAllWebviews();
+
+  function activeWebview() {
+    // 优先用最近交互过的 webview；否则取当前可见的那个
+    if (currentWebview && currentWebview.isConnected) return currentWebview;
+    const all = Array.prototype.slice.call(document.querySelectorAll('webview'));
+    let best = null;
+    for (const wv of all) {
+      if (!isRealWebview(wv)) continue;
+      try {
+        const r = wv.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) best = wv;
+      } catch (_) { /* ignore */ }
+    }
+    return best;
+  }
+
+  // ---------------- 加载 / 渲染 ----------------
+  async function loadAndApply(wv) {
+    if (!isRealWebview(wv)) return;
+    let url = '';
+    try { url = String(wv.getURL() || ''); } catch (_) { /* ignore */ }
+    const key = normalizeDocKey(url);
+    if (!key) return;
+
+    currentWebview = wv;
+    currentDocKey = key;
+    currentTitle = docTitleOf(wv, url);
+    try {
+      const r = await API.annoList(key);
+      if (!r || !r.ok) {
+        currentItems = [];
+      } else {
+        currentItems = Array.isArray(r.items) ? r.items : [];
+        if (r.title) currentTitle = r.title;
+      }
+    } catch (_) {
+      currentItems = [];
+    }
+    updateCount();
+    if (!panel.classList.contains('hidden')) renderList();
+    try {
+      wv.send('mb-anno-apply', { items: currentItems });
+    } catch (_) { /* ignore */ }
+  }
+
+  function updateCount() {
+    if (countEl) countEl.textContent = String(currentItems.length);
+  }
+
+  // ---------------- 保存 ----------------
+  async function saveAnno(type, anchor, note) {
+    if (!anchor || !currentDocKey) {
+      toast('没有可用的选区锚点');
+      return;
+    }
+    if (type === 'bookmark') {
+      anchor = {
+        start: 0, end: 0, text: anchor.heading || '书签',
+        prefix: '', suffix: '', scrollY: anchor.scrollY || 0,
+        heading: anchor.heading || '', probe: anchor.probe || ''
+      };
+    }
+    const item = {
+      id: newId(),
+      type,
+      text: String(anchor.text || ''),
+      note: String(note || ''),
+      color: type === 'highlight' ? 'yellow' : 'default',
+      anchor,
+      createdAt: new Date().toISOString()
+    };
+    try {
+      const r = await API.annoSave({ docKey: currentDocKey, title: currentTitle, item });
+      if (!r || !r.ok) {
+        toast('保存失败：' + ((r && r.error) || '未知错误'));
+        return;
+      }
+      currentItems.push(r.item || item);
+      updateCount();
+      if (!panel.classList.contains('hidden')) renderList();
+      const wv = activeWebview();
+      if (wv) {
+        try { wv.send('mb-anno-apply', { items: currentItems }); } catch (_) { /* ignore */ }
+      }
+      toast('已保存' + (TYPES[type] ? TYPES[type].label : '标注'));
+    } catch (e) {
+      toast('保存失败：' + ((e && e.message) || String(e)));
+    }
+  }
+
+
+  function renderList() {
+    if (!listEl) return;
+    listEl.innerHTML = '';
+    const titleEl = $('#mb-anno-panel-title');
+    if (titleEl) titleEl.textContent = currentTitle ? '标注 · ' + currentTitle.slice(0, 30) : '本文档标注';
+    // 逐条创建，避免 innerHTML 拼接用户文本带来注入
+    for (const it of currentItems) {
+      const row = document.createElement('div');
+      row.id = 'mb-anno-item';
+      row.setAttribute('data-id', String(it.id || ''));
+      row.innerHTML = [
+        '<div class="meta"><span class="kind ' + String(it.type || '') + '">' +
+        ((TYPES[it.type] && TYPES[it.type].label) || it.type || '标注') +
+        '</span><button class="del" data-act="del" title="删除这条标注">✕</button></div>',
+        '<div class="txt"></div>',
+        '<div class="note"></div>',
+        '<div class="heading"></div>'
+      ].join('');
+      row.querySelector('.txt').textContent = String(it.text || '').replace(/\s+/g, ' ').slice(0, 120);
+      row.querySelector('.note').textContent = it.note ? '批注：' + String(it.note).replace(/\s+/g, ' ').slice(0, 100) : '';
+      row.querySelector('.heading').textContent = (it.anchor && it.anchor.heading)
+        ? '位置：' + String(it.anchor.heading).slice(0, 60) : '';
+      listEl.appendChild(row);
+    }
+    if (!currentItems.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '还没有标注。选中文字后右键或点浮动工具栏开始。';
+      listEl.appendChild(empty);
+    }
+  }
+
+  function togglePanel() {
+    if (panel.classList.contains('hidden')) {
+      renderList();
+      panel.classList.remove('hidden');
+      loadAndApply(activeWebview()); // 打开时拉一次最新数据
+    } else {
+      panel.classList.add('hidden');
+    }
+  }
+
+  function onPanelClick(e) {
+    const t = e.target;
+    if (!t) return;
+    const actEl = t.closest ? t.closest('button[data-act]') : null;
+    if (actEl) {
+      const act = actEl.getAttribute('data-act');
+      if (act === 'panel-close') { panel.classList.add('hidden'); return; }
+      if (act === 'export') {
+        if (!currentDocKey) return;
+        API.annoExport(currentDocKey).then((r) => {
+          if (r && r.ok) toast('已导出：' + r.file);
+          else if (r && !r.canceled) toast('导出失败：' + (r.error || '未知错误'));
+        }).catch(() => toast('导出失败'));
+        return;
+      }
+      if (act === 'del') {
+        const row = t.closest('#mb-anno-item');
+        const id = row && row.getAttribute('data-id');
+        if (!id) return;
+        API.annoDelete({ docKey: currentDocKey, id }).then((r) => {
+          if (r && r.ok) {
+            currentItems = currentItems.filter((x) => x.id !== id);
+            updateCount();
+            renderList();
+            const wv = activeWebview();
+            if (wv) { try { wv.send('mb-anno-apply', { items: currentItems }); } catch (_) {} }
+          }
+        }).catch(() => toast('删除失败'));
+        return;
+      }
+      return;
+    }
+    const row = t.closest ? t.closest('#mb-anno-item') : null;
+    if (!row) return;
+    const id = row.getAttribute('data-id');
+    const wv = activeWebview();
+    if (!wv || !id) return;
+    try { wv.send('mb-anno-jump', { id }); } catch (_) { /* ignore */ }
+  }
+
+  function onNoteClick(e) {
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+    if (!btn) return;
+    const act = btn.getAttribute('data-act');
+    if (act === 'note-cancel') {
+      noteBox.classList.add('hidden');
+      pendingAnchor = null;
+      return;
+    }
+    if (act === 'note-save') {
+      const note = String(noteText.value || '').trim();
+      if (!note) { toast('批注内容不能为空'); return; }
+      const type = pendingType || 'comment';
+      const anchor = pendingAnchor;
+      noteBox.classList.add('hidden');
+      noteText.value = '';
+      pendingAnchor = null;
+      saveAnno(type, anchor, note);
+    }
+  }
+
+  function onToolbarClick(e) {
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+    if (!btn) return;
+    const act = btn.getAttribute('data-act');
+    if (act === 'list') {
+      toolbar.classList.add('hidden');
+      togglePanel();
+      return;
+    }
+    if (act === 'bookmark') {
+      toolbar.classList.add('hidden');
+      const wv = activeWebview();
+      if (!wv) return;
+      // 书签不要选区锚点，向 guest 要滚动位置 + 最近标题
+      clearTimeout(bookmarkTimer);
+      bookmarkTimer = setTimeout(() => { toast('书签捕获超时'); }, 4000);
+      pendingBookmarkWv = wv;
+      try { wv.send('mb-anno-capture-bookmark'); } catch (_) { /* ignore */ }
+      return;
+    }
+    if (!pendingAnchor) {
+      toast('选区已失效，请重新选中文字');
+      toolbar.classList.add('hidden');
+      return;
+    }
+    if (act === 'comment') {
+      pendingType = 'comment';
+      const r = toolbar.getBoundingClientRect();
+      placeAt(noteBox, r.left, r.top + r.height + 6);
+      toolbar.classList.add('hidden');
+      noteText.focus();
+      return;
+    }
+    const type = act === 'underline' ? 'underline' : 'highlight';
+    const anchor = pendingAnchor;
+    toolbar.classList.add('hidden');
+    pendingAnchor = null;
+    saveAnno(type, anchor, '');
+  }
+
+  let pendingBookmarkWv = null;
+
+  function hideBubble() {
+    bubble.classList.add('hidden');
+  }
+
+  // ---------------- guest 消息 ----------------
+  function onGuestMessage(wv, e) {
+    const payload = (e.args && e.args[0]) || {};
+    const ch = e.channel;
+    if (ch === 'mb-anno-selection') {
+      if (!isRealWebview(wv)) return;
+      currentWebview = wv;
+      const url = safeGetUrl(wv);
+      currentDocKey = normalizeDocKey(url);
+      currentTitle = docTitleOf(wv, url);
+      pendingAnchor = payload.anchor || null;
+      hideBubble();
+      noteBox.classList.add('hidden');
+      let r;
+      try { r = wv.getBoundingClientRect(); } catch (_) { r = { left: 0, top: 0 }; }
+      placeAt(toolbar, (r.left || 0) + (payload.x || 0), (r.top || 0) + (payload.y || 0) + 12);
+      return;
+    }
+    if (ch === 'mb-anno-selection-clear') {
+      // 只隐藏工具栏；不清 pendingAnchor —— 用户点工具栏时 guest 也会发 mousedown
+      toolbar.classList.add('hidden');
+      return;
+    }
+    if (ch === 'mb-anno-anchor') {
+      if (payload.anchor) pendingAnchor = payload.anchor;
+      return;
+    }
+    if (ch === 'mb-anno-click') {
+      if (!payload.note) {
+        hideBubble();
+        return;
+      }
+      let r;
+      try { r = wv.getBoundingClientRect(); } catch (_) { r = { left: 0, top: 0 }; }
+      const txt = $('#mb-anno-bubble-text');
+      if (txt) txt.textContent = String(payload.note);
+      placeAt(bubble, (r.left || 0) + 20, (r.top || 0) + Math.max(10, (r.height || 600) - 130));
+      return;
+    }
+    if (ch === 'mb-anno-bookmark-captured') {
+      clearTimeout(bookmarkTimer);
+      toolbar.classList.add('hidden');
+      const w = pendingBookmarkWv || wv;
+      pendingBookmarkWv = null;
+      const url = safeGetUrl(w);
+      currentDocKey = normalizeDocKey(url);
+      currentTitle = docTitleOf(w, url);
+      saveAnno('bookmark', payload.anchor || null, '');
+      return;
+    }
+    if (ch === 'mb-anno-applied') {
+      // 渲染完成，调试期可看 console；不打扰用户
+      return;
+    }
+  }
+
+  function safeGetUrl(wv) {
+    try { return String(wv.getURL() || ''); } catch (_) { return ''; }
+  }
+
+  // 宿主点击网页其它区域时收起浮动层（不干扰 guest 自身的 mousedown 转发）
+  document.addEventListener('mousedown', (e) => {
+    if (!e.target || e.target.id === 'mb-anno-root' || (e.target.closest && e.target.closest('#mb-anno-root'))) return;
+    toolbar.classList.add('hidden');
+    hideBubble();
+  }, true);
+
+  // 暴露只读状态，方便诊断脚本检查
+  window.mbAnnotations = {
+    getDocKey: () => currentDocKey,
+    getItems: () => currentItems.slice(),
+    getAnchor: () => pendingAnchor,
+    refresh: () => loadAndApply(activeWebview())
+  };
+})();

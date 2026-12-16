@@ -150,6 +150,418 @@ function shouldAttachPageM3u8(currentSrc, src) {
 const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint };
 // <<< END INLINED video-detect.js <<<
 
+// >>> BEGIN INLINED annotation-dom.js (由 tools/inline-annotation-dom.js 生成，请勿手改) >>>
+// 本段由 tools/inline-annotation-dom.js 从 annotation-dom.js 自动生成。
+// 理由见该脚本注释：guest preload 沙箱无法 require 外部模块。
+// 请修改 annotation-dom.js 后重新运行 node tools/inline-annotation-dom.js
+//
+// 注意：这里刻意不套 IIFE —— 内联的函数需要对外可见，
+// 供下方 webview-preload 的标注消息处理器调用。
+/**
+ * 文档标注的 DOM 引擎（真源，纯 DOM 逻辑，不依赖 Electron / Node）。
+ *
+ * 【为什么单独成文件】
+ * webview-preload.js 运行在完全沙箱化的 guest 渲染进程里，无法 require 任何
+ * 外部模块（见 tools/inline-video-detect.js 的注释）。因此本文件是**唯一真源**，
+ * 由 tools/inline-annotation-dom.js 内联进 webview-preload.js；Node 单测直接
+ * require 本文件验证纯逻辑部分，避免「测的是副本」。
+ *
+ * 【锚点设计：全文字符偏移 + 前后文兜底】
+ * 锚点 = { start, end, prefix, suffix, scrollY, heading }
+ *  - start/end 是 root.textContent 里的字符位置（整数），不是 XPath。
+ *    原因：XPath 对 DOM 结构变化极敏感（一个 <span> 插入就让后面全错位），
+ *    而字符偏移只关心文字本身，包裹 span 不改变 textContent，天然免疫。
+ *  - prefix/suffix 是选中文字前后各 40 字。若偏移处取出的文字与保存的 text
+ *    不符（文档被改动/重新排版），用 prefix+suffix 在全文里搜索重新定位。
+ *  - scrollY/heading 供书签跳转用。
+ *
+ * 【渲染】用 <span class="mb-anno ..."> 包裹文本节点片段，不用 CSS Highlight
+ * API —— 后者无法挂 data-anno-id，批注点击/跳转/删除都做不到。
+ * 包裹会把文本节点 splitText，所以移除时必须 normalize()，否则下次偏移错位。
+ */
+
+const AN_STYLE_ID = 'mb-annotation-style';
+const AN_SPAN_ATTR = 'data-anno-id';
+const AN_PREFIX_LEN = 40;
+const AN_MAX_TEXT_LEN = 200000;
+
+const AN_STYLE_CSS = [
+  '.mb-anno { border-radius: 2px; }',
+  '.mb-anno-highlight { background-color: rgba(255, 214, 10, 0.45); box-shadow: 0 0 0 1px rgba(255, 214, 10, 0.35); }',
+  '.mb-anno-underline { background-color: transparent; border-bottom: 2px solid #e5484d; }',
+  '.mb-anno-comment { background-color: rgba(59, 130, 246, 0.25); border-bottom: 2px dotted #3b82f6; cursor: help; }',
+  '.mb-anno-bookmark { background-color: rgba(139, 92, 246, 0.22); border-left: 3px solid #8b5cf6; padding-left: 2px; }',
+  '.mb-anno-flash { animation: mb-anno-flash 1.2s ease-out; }',
+  '@keyframes mb-anno-flash { 0% { background-color: rgba(255, 120, 0, 0.75); } 100% { background-color: transparent; } }'
+].join('\n');
+
+/** 取 root 的纯文本（与 TreeWalker 遍历顺序一致，保证偏移可比）。 */
+function anTextOf(root) {
+  if (!root) return '';
+  try {
+    return root.textContent || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/** 计算 DOM 节点+偏移在 root.textContent 中的全局字符位置；找不到返回 -1。 */
+function anOffsetOf(root, node, offset) {
+  if (!root || !node) return -1;
+  let total = 0;
+  let found = false;
+  try {
+    const walker = (root.ownerDocument || document).createTreeWalker(
+      root, NodeFilter.SHOW_TEXT, null, false
+    );
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      if (n === node) {
+        found = true;
+        break;
+      }
+      total += (n.nodeValue || '').length;
+    }
+  } catch (_) {
+    return -1;
+  }
+  if (!found) return -1;
+  // offset 是 node 内的字符位置；元素节点时 offset 是子节点索引，这里只处理文本节点
+  return total + (node.nodeType === 3 ? offset : 0);
+}
+
+/**
+ * 把当前 window.getSelection() 序列化成锚点。
+ * @returns {null|{start:number,end:number,text:string,prefix:string,suffix:string,scrollY:number,heading:string}}
+ */
+function anSerializeSelection(root) {
+  const doc = (root && root.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+  if (!doc || !doc.getSelection) return null;
+  const sel = doc.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  const text = String(sel.toString() || range.toString() || '').slice(0, AN_MAX_TEXT_LEN);
+  if (!text.trim()) return null;
+
+  const start = anOffsetOf(root, range.startContainer, range.startOffset);
+  const end = anOffsetOf(root, range.endContainer, range.endOffset);
+  if (start < 0 || end < 0 || end <= start) return null;
+
+  const full = anTextOf(root);
+  return {
+    start,
+    end,
+    text,
+    prefix: full.slice(Math.max(0, start - AN_PREFIX_LEN), start),
+    suffix: full.slice(end, end + AN_PREFIX_LEN),
+    scrollY: (typeof window !== 'undefined' && window.scrollY) || 0,
+    heading: anHeadingNear(root, range.startContainer)
+  };
+}
+
+/** 取选区附近最近的标题文字，供书签/标注列表显示位置。 */
+function anHeadingNear(root, node) {
+  if (!node) return '';
+  let el = node.nodeType === 3 ? node.parentElement : node;
+  let guard = 0;
+  while (el && root && el !== root && guard++ < 40) {
+    if (/^H[1-6]$/i.test(el.tagName || '')) {
+      return String(el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    }
+    el = el.parentElement;
+  }
+  return '';
+}
+
+/**
+ * 用前后文兜底重新定位：全文搜索 prefix+text 或 text+suffix，返回 [start,end]。
+ * 返回 null 表示找不到（文档被大幅改动）。
+ */
+function anLocateByContext(root, anchor) {
+  if (!anchor) return null;
+  const full = anTextOf(root);
+  const text = String(anchor.text || '');
+  const prefix = String(anchor.prefix || '');
+  const suffix = String(anchor.suffix || '');
+  if (!text) return null;
+
+  // 优先 prefix + text（更靠前、歧义少），再 text + suffix，最后裸 text
+  const candidates = [];
+  if (prefix && suffix) candidates.push(prefix + text + suffix);
+  if (prefix) candidates.push(prefix + text);
+  if (suffix) candidates.push(text + suffix);
+  candidates.push(text);
+
+  for (let i = 0; i < candidates.length; i++) {
+    const needle = candidates[i];
+    const at = full.indexOf(needle);
+    if (at < 0) continue;
+    const textAt = at + (prefix ? prefix.length : 0);
+    if (full.slice(textAt, textAt + text.length) === text) {
+      return [textAt, textAt + text.length];
+    }
+  }
+  return null;
+}
+
+/**
+ * 校验偏移处文字是否与保存的 text 一致；不一致则用前后文重定位。
+ * textHint：标注的正文在 item.text 上（不在 anchor 里），由调用方显式传入；
+ * 也兼容 anchor 自带 text 的旧调用方式。
+ */
+function anResolveOffsets(root, anchor, textHint) {
+  if (!anchor || !Number.isFinite(anchor.start) || !Number.isFinite(anchor.end)) return null;
+  const want = String(textHint || (anchor && anchor.text) || '');
+  const full = anTextOf(root);
+  const got = full.slice(anchor.start, anchor.end);
+  // 允许末尾少量差异（例如导出/重排导致的空白变化），但主体必须一致
+  if (want && got.replace(/\s+/g, '') === want.replace(/\s+/g, '')) {
+    return [anchor.start, anchor.end];
+  }
+  if (!want) return null;
+  return anLocateByContext(root, {
+    text: want,
+    prefix: anchor.prefix,
+    suffix: anchor.suffix
+  });
+}
+
+/** 由 [start,end) 构造 Range（跨文本节点）。失败返回 null。 */
+function anRangeFromOffsets(root, start, end) {
+  if (!root || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || !doc.createRange) return null;
+  let sNode = null, sOff = 0, eNode = null, eOff = 0, total = 0, done = false;
+  try {
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      const len = (n.nodeValue || '').length;
+      if (!sNode && start >= total && start <= total + len) {
+        sNode = n;
+        sOff = start - total;
+        if (sOff === len && len > 0) {
+          // 落在节点末尾，挪到下一个文本节点的开头（若有）
+          const next = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+          let seen = false;
+          while (next.nextNode()) {
+            if (seen) { sNode = next.currentNode; sOff = 0; break; }
+            if (next.currentNode === n) seen = true;
+          }
+        }
+      }
+      if (eNode === null && end >= total && end <= total + len) {
+        eNode = n;
+        eOff = end - total;
+        done = true;
+        break;
+      }
+      total += len;
+    }
+  } catch (_) {
+    return null;
+  }
+  if (!done || !sNode || !eNode) return null;
+  try {
+    const range = doc.createRange();
+    range.setStart(sNode, Math.min(sOff, sNode.nodeValue.length));
+    range.setEnd(eNode, Math.min(eOff, eNode.nodeValue.length));
+    return range;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 注入标注样式（幂等）。 */
+function anEnsureStyle(doc) {
+  if (!doc || !doc.head) return;
+  if (doc.getElementById(AN_STYLE_ID)) return;
+  const style = doc.createElement('style');
+  style.id = AN_STYLE_ID;
+  style.textContent = AN_STYLE_CSS;
+  doc.head.appendChild(style);
+}
+
+/** 包裹一条标注；成功返回 span 数组（可能跨多个文本节点）。 */
+function anWrapAnnotation(root, anno) {
+  if (!anno || !anno.id) return [];
+  let offsets;
+  if (anno.type === 'bookmark') {
+    // 书签是零宽锚点，anchor.text 常是标题而非正文片段，不能走文本校验。
+    // 优先按 heading 在全文里定位（书签保存到的是「当前位置的最近标题」），
+    // 找不到再退回保存时的 start。
+    const full = anTextOf(root);
+    const heading = String((anno.anchor && anno.anchor.heading) || '');
+    const at = heading ? full.indexOf(heading) : -1;
+    const p = at >= 0 ? at : (Number(anno.anchor && anno.anchor.start) || 0);
+    offsets = [p, p];
+  } else {
+    offsets = anResolveOffsets(root, anno.anchor, anno.text);
+  }
+  if (!offsets) return [];
+  // 书签没有可选文字。为了让它可见、可点击跳转，取锚点处的一个字符包成
+  // 标记 span（紫色左边框），不影响正文语义。
+  if (anno.type === 'bookmark' && offsets[0] === offsets[1]) {
+    offsets[1] = Math.min(offsets[0] + 1, anTextOf(root).length);
+  }
+  const range = anRangeFromOffsets(root, offsets[0], offsets[1]);
+  if (!range) return [];
+
+  const doc = root.ownerDocument;
+  const spans = [];
+  try {
+    // 收集与 Range 相交的文本节点（先收集再改，避免遍历中节点被 split）
+    const nodes = [];
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      try {
+        if (range.intersectsNode(n)) nodes.push(n);
+      } catch (_) { /* ignore */ }
+    }
+    for (const n of nodes) {
+      const len = (n.nodeValue || '').length;
+      let s = 0, e = len;
+      try {
+        if (n === range.startContainer) s = range.startOffset;
+        if (n === range.endContainer) e = range.endOffset;
+      } catch (_) { /* ignore */ }
+      if (e <= s || !n.parentNode) continue;
+      const r = doc.createRange();
+      r.setStart(n, s);
+      r.setEnd(n, e);
+      const span = doc.createElement('span');
+      span.className = 'mb-anno mb-anno-' + String(anno.type || 'highlight');
+      span.setAttribute(AN_SPAN_ATTR, String(anno.id));
+      if (anno.type === 'comment' && anno.note) span.title = String(anno.note);
+      r.surroundContents(span);
+      spans.push(span);
+    }
+  } catch (_) {
+    // 单条失败不影响其它标注；调用方按 spans.length 判断
+  }
+  anEnsureStyle(doc);
+  return spans;
+}
+
+/** 移除一条标注的包裹，并 normalize 合并文本节点（保证偏移锚点继续有效）。 */
+function anUnwrapAnnotation(root, id) {
+  if (!root || !id) return 0;
+  const doc = root.ownerDocument || root;
+  let removed = 0;
+  try {
+    const spans = Array.prototype.slice.call(
+      doc.querySelectorAll('[' + AN_SPAN_ATTR + '="' + String(id).replace(/"/g, '\\"') + '"]')
+    );
+    for (const span of spans) {
+      const parent = span.parentNode;
+      if (!parent) continue;
+      while (span.firstChild) parent.insertBefore(span.firstChild, span);
+      parent.removeChild(span);
+      removed++;
+    }
+    if (removed) root.normalize();
+  } catch (_) { /* ignore */ }
+  return removed;
+}
+
+/** 清空所有标注包裹（重载文档时先清后铺，避免重复叠加）。 */
+function anClearAll(root) {
+  if (!root) return 0;
+  const doc = root.ownerDocument || root;
+  let removed = 0;
+  try {
+    const spans = Array.prototype.slice.call(doc.querySelectorAll('[' + AN_SPAN_ATTR + ']'));
+    for (const span of spans) {
+      const parent = span.parentNode;
+      if (!parent) continue;
+      while (span.firstChild) parent.insertBefore(span.firstChild, span);
+      parent.removeChild(span);
+      removed++;
+    }
+    if (removed) root.normalize();
+  } catch (_) { /* ignore */ }
+  return removed;
+}
+
+/** 应用一批标注：先清空旧包裹，再逐条铺上。返回成功/失败数。 */
+function anApplyAnnotations(root, items) {
+  if (!root) return { applied: 0, failed: 0, total: 0 };
+  anClearAll(root);
+  let applied = 0, failed = 0;
+  const list = Array.isArray(items) ? items : [];
+  // 按 start 从后往前包裹，避免前面插入的 span 影响后面 Range 的节点引用
+  const sorted = list.slice().sort((a, b) => {
+    const sa = a && a.anchor ? a.anchor.start : 0;
+    const sb = b && b.anchor ? b.anchor.start : 0;
+    return (Number(sb) || 0) - (Number(sa) || 0);
+  });
+  for (const anno of sorted) {
+    const spans = anWrapAnnotation(root, anno);
+    if (spans.length) applied++;
+    else failed++;
+  }
+  return { applied, failed, total: list.length };
+}
+
+/** 滚动到某条标注并短暂高亮闪烁。 */
+function anScrollTo(root, id) {
+  if (!root || !id) return false;
+  const doc = root.ownerDocument || root;
+  try {
+    const spans = doc.querySelectorAll('[' + AN_SPAN_ATTR + '="' + String(id).replace(/"/g, '\\"') + '"]');
+    if (!spans.length) return false;
+    const first = spans[0];
+    if (first.scrollIntoView) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    for (const s of spans) {
+      s.classList.add('mb-anno-flash');
+      setTimeout(() => { try { s.classList.remove('mb-anno-flash'); } catch (_) {} }, 1300);
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 生成书签锚点：记录当前滚动位置、可见区首个标题、以及视口顶部文字片段。 */
+function anCaptureBookmark(root) {
+  if (!root) return null;
+  const full = anTextOf(root);
+  const scrollY = (typeof window !== 'undefined' && window.scrollY) || 0;
+  let heading = '';
+  const doc = root.ownerDocument;
+  try {
+    const hs = doc.querySelectorAll('h1,h2,h3,h4,h5,h6');
+    for (const h of hs) {
+      const r = h.getBoundingClientRect();
+      if (r.top < 200) heading = String(h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    }
+  } catch (_) { /* ignore */ }
+  // 用视口顶部附近的一小段文字做定位锚（不依赖精确 offset）
+  const probe = full.slice(0, 200000);
+  return {
+    start: 0,
+    end: 0,
+    text: heading || '书签',
+    prefix: '',
+    suffix: '',
+    scrollY,
+    heading,
+    probe: probe.slice(0, 120)
+  };
+}
+
+/** 纯逻辑：校验一个锚点对象是否基本合法（供单测用）。 */
+function anValidAnchor(anchor) {
+  if (!anchor || typeof anchor !== 'object') return false;
+  if (!Number.isFinite(anchor.start) || !Number.isFinite(anchor.end)) return false;
+  return anchor.end >= anchor.start && typeof anchor.text === 'string';
+}
+
+
+const anDom = { AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS, anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear, anLocateByContext, anResolveOffsets, anRangeFromOffsets, anEnsureStyle, anWrapAnnotation, anUnwrapAnnotation, anClearAll, anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor };
+// <<< END INLINED annotation-dom.js <<<
+
 /**
  * webview 内部注入脚本（最小权限）。
  * 行为：页面内「可导航链接」的左键 / 中键 / Ctrl+左键点击，一律在新建标签页打开；
@@ -1039,5 +1451,99 @@ ipcRenderer.on('mb-debold-frames', (_e, payload) => {
   } catch (_) {
     /* ignore */
   }
+});
+
+// ---------------------------------------------------------------------------
+// 文档标注（高亮 / 下划线 / 批注 / 书签）
+//
+// guest 侧负责两件事：
+//  1) 选区上报：鼠标松开时把锚点 + 坐标发给宿主，宿主据此弹浮动工具栏。
+//     锚点先缓存在 anPendingAnchor —— 用户点宿主工具栏时 guest 选区可能已丢，
+//     宿主可用 mb-anno-query 把缓存锚点取回。
+//  2) 接受宿主的 apply / jump / clear 指令，用 anDom 在正文里包裹或定位 span。
+//
+// 注意：这里的 DOM 操作**只针对主文档**（document.body）。同源 iframe 里的
+// 选区不参与标注 —— 标注是「文档伴读」能力，绑定的是整个文档而非某个子框架。
+// ---------------------------------------------------------------------------
+let anPendingAnchor = null;
+
+function anOnMouseDown(e) {
+  if (!e || e.button !== 0) return;
+  anPendingAnchor = null;
+  try { ipcRenderer.sendToHost('mb-anno-selection-clear', {}); } catch (_) { /* ignore */ }
+}
+
+function anOnMouseUp(e) {
+  if (!e || e.button !== 0) return;
+  // 延后一帧，等浏览器把选区状态稳定下来（右键/拖拽时会晚一拍）
+  setTimeout(() => {
+    try {
+      const anchor = anDom.anSerializeSelection(document.body);
+      if (!anchor || !anchor.text || !anchor.text.trim()) return;
+      anPendingAnchor = anchor;
+      ipcRenderer.sendToHost('mb-anno-selection', {
+        anchor,
+        x: e.clientX || 0,
+        y: e.clientY || 0
+      });
+    } catch (_) { /* ignore */ }
+  }, 0);
+}
+
+function anOnClick(e) {
+  try {
+    const el = e && e.target;
+    if (!el || !el.closest) return;
+    const span = el.closest('[' + anDom.AN_SPAN_ATTR + ']');
+    if (!span) return;
+    ipcRenderer.sendToHost('mb-anno-click', {
+      id: span.getAttribute(anDom.AN_SPAN_ATTR) || '',
+      note: span.title || ''
+    });
+  } catch (_) { /* ignore */ }
+}
+
+document.addEventListener('mousedown', anOnMouseDown, true);
+document.addEventListener('mouseup', anOnMouseUp, true);
+document.addEventListener('click', anOnClick, true);
+
+// 宿主请求取回缓存锚点（工具栏按钮点击时用）
+ipcRenderer.on('mb-anno-query', () => {
+  try {
+    ipcRenderer.sendToHost('mb-anno-anchor', { anchor: anPendingAnchor });
+  } catch (_) { /* ignore */ }
+});
+
+// 宿主下发整篇文档的标注列表 → 渲染
+ipcRenderer.on('mb-anno-apply', (_e, payload) => {
+  try {
+    const items = (payload && payload.items) || [];
+    const r = anDom.anApplyAnnotations(document.body, items);
+    ipcRenderer.sendToHost('mb-anno-applied', r);
+  } catch (err) {
+    ipcRenderer.sendToHost('mb-anno-applied', {
+      applied: 0, failed: 0, error: (err && err.message) || String(err)
+    });
+  }
+});
+
+// 宿主下发跳转请求
+ipcRenderer.on('mb-anno-jump', (_e, payload) => {
+  const id = payload && payload.id;
+  let ok = false;
+  try { ok = anDom.anScrollTo(document.body, id); } catch (_) { /* ignore */ }
+  ipcRenderer.sendToHost('mb-anno-jumped', { id: id || '', ok });
+});
+
+// 宿主下发清空请求（切换文档时）
+ipcRenderer.on('mb-anno-clear', () => {
+  try { anDom.anClearAll(document.body); } catch (_) { /* ignore */ }
+});
+
+// 宿主请求捕获书签锚点（滚动位置 + 最近标题），不需要选区
+ipcRenderer.on('mb-anno-capture-bookmark', () => {
+  let anchor = null;
+  try { anchor = anDom.anCaptureBookmark(document.body); } catch (_) { /* ignore */ }
+  ipcRenderer.sendToHost('mb-anno-bookmark-captured', { anchor });
 });
 
