@@ -5964,8 +5964,13 @@ async function webChatSend(providerId, question, handlers) {
       return text;
     }
   }
-  if (handlers.onTimeout) handlers.onTimeout(last);
   if (handlers.onEnd) handlers.onEnd('timeout');
+  // 一整轮都没等到新回答：把上一轮留在页面上的旧答案当成回答返回会误导用户，
+  // 这里直接报错，让面板显示「网页端对话失败」而不是悄悄给一句旧答案。
+  if (!hasNewAnswer) {
+    throw new Error('网页端没有返回新回答（页面可能没发出去，或回复没被捕获）');
+  }
+  if (handlers.onTimeout) handlers.onTimeout(last);
   return last;
 }
 window.mbAgentHost = {

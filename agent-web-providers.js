@@ -468,6 +468,11 @@
  */
 function pickPayloadText(obj) {
   if (!obj || typeof obj !== 'object') return { text: '', mode: '' };
+  // DeepSeek 网页端现在的增量格式：data: {"v":"<片段>"}。
+  // 带 p / o 字段的是状态或批量属性（response/status、BATCH 之类），不是正文，不能当文本。
+  if (typeof obj.v === 'string' && obj.v && obj.p == null && obj.o == null) {
+    return { text: obj.v, mode: 'delta' };
+  }
   const deltaPaths = [
     ['choices', 0, 'delta', 'content'],
     ['delta', 'content'],
@@ -530,7 +535,11 @@ function parseReplyBody(body, pick) {
       if (r && r.text) full = r.mode === 'delta' ? (full + r.text) : r.text;
     }
   }
-  return { text: full, done: sawData ? /\[DONE\]/.test(s) : true };
+  // 流结束标记：OpenAI 风格是 [DONE]；DeepSeek 新格式是状态事件（response/status、quasi_status = FINISHED）。
+  const finished = /\[DONE\]/.test(s)
+    || /"p"\s*:\s*"response\/status"[^}]*"v"\s*:\s*"FINISHED"/.test(s)
+    || /"p"\s*:\s*"quasi_status"[^}]*"v"\s*:\s*"FINISHED"/.test(s);
+  return { text: full, done: sawData ? finished : true };
 }
 
 /**
@@ -569,6 +578,8 @@ function webHook(pick, parse) {
     if (method && String(method).toUpperCase() !== 'POST') return false;
     if (!/chat|completion|conversation|message|reply|generate|response/i.test(u)) return false;
     if (/share|history|title|avatar|upload|config|setting|model\/list/i.test(u)) return false;
+    // 埋点 / 事件上报的地址里也常带 chat 字样，抓回来只会污染原始负载日志。
+    if (/event|report|feedback|track|beacon|metric|telemetry/i.test(u)) return false;
     return true;
   }
 

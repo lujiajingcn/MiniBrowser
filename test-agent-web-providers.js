@@ -465,4 +465,51 @@ test('动作标签判定：只认网页自带动作那种短句，不认正常�
   assert.equal(W.looksLikeWebAction('```minibrowser_tool' + '\n' + '{"name": "read_current_page"}' + '\n```'), false);
 });
 
+test('回复捕获：DeepSeek 新格式（v 字段增量）能拼成完整回复并识别结束', () => {
+  const sse = [
+    "data: {\"v\":\"我\"}",
+    "data: {\"v\":\"已经\"}",
+    "data: {\"v\":\"读到\"}",
+    "data: {\"p\":\"response\",\"o\":\"BATCH\",\"v\":[{\"p\":\"accumulated_token_usage\",\"v\":2458},{\"p\":\"quasi_status\",\"v\":\"FINISHED\"}]}",
+    "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}",
+    "event: close",
+    "data: {\"click_behavior\":\"none\",\"auto_resume\":false}"
+  ].join('\n');
+  const r = W.extractReplyFromBody(sse);
+  assert.equal(r.text, '我已经读到');
+  assert.equal(r.done, true, '状态事件里的 FINISHED 没被当成流结束');
+});
+
+test('pickPayloadText：DeepSeek 状态 / 批量事件不能当正文', () => {
+  assert.deepEqual(W.pickPayloadText({"v":"片段"}), { text: '片段', mode: 'delta' });
+  assert.deepEqual(W.pickPayloadText({"p":"response/status","o":"SET","v":"FINISHED"}), { text: '', mode: '' });
+  assert.deepEqual(W.pickPayloadText({"p":"response","o":"BATCH","v":[{"p":"quasi_status","v":"FINISHED"}]}), { text: '', mode: '' });
+  assert.deepEqual(W.pickPayloadText({"v":""}), { text: '', mode: '' });
+});
+
+test('hook：埋点 / 事件上报地址不会被当成聊天请求', () => {
+  const src = W.buildHookSource();
+  const win = {
+    fetch: function () {
+      return Promise.resolve({
+        clone: function () {
+          return { body: null, text: function () { return Promise.resolve(''); } };
+        }
+      });
+    },
+    dispatchEvent: function () {}
+  };
+  function XHR() {}
+  XHR.prototype = { open: function () {}, send: function () {} };
+  const fn = new Function('window', 'location', 'XMLHttpRequest', 'TextDecoder', 'CustomEvent', 'return ' + src);
+  fn(win, { href: 'https://chat.deepseek.com/a/chat/s/abc' }, XHR, function () {}, function () {});
+  win.fetch('/api/v0/event/report', { method: 'POST' });
+  win.fetch('/api/v0/chat/completion', { method: 'POST' });
+  const state = win.__mbWebChat;
+  assert.ok(state, 'hook 没有挂上状态容器');
+  const keys = Object.keys(state.bufs);
+  assert.equal(keys.some((k) => k.indexOf('event/report') >= 0), false, '埋点地址被当成了聊天请求：' + keys.join(','));
+  assert.equal(keys.some((k) => k.indexOf('chat/completion') >= 0), true, '聊天地址没被识别：' + keys.join(','));
+});
+
 console.log('[agent-web-providers] 通过 ' + passed + ' 项');
