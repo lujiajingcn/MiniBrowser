@@ -152,6 +152,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   webviewPaste: (webContentsId, text) => ipcRenderer.invoke('mb-webview-paste', webContentsId, text),
   // 往网页端发一个真实按键（合成 KeyboardEvent 很多富文本编辑器不认）
   webviewKey: (webContentsId, keyCode) => ipcRenderer.invoke('mb-webview-key', webContentsId, keyCode),
+  // 网页端真实页面快照（排查发送失败用），主进程落盘到 logs/web-page.log
+  webChatDiagnostic: (snap) => ipcRenderer.invoke('mb-webchat-diagnostic', snap),
   // 清除某个站点的登录态（退出网页端登录用）
   clearSiteData: (domain) => ipcRenderer.invoke('mb-clear-site-data', domain),
   // 主进程需要当前网页正文时向渲染层发请求（webview 在 guest 进程）

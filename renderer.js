@@ -5911,6 +5911,180 @@ async function webChatFill(sess, providerId, text) {
   return { ok: true, via: 'fill' };
 }
 
+/**
+ * 在隐藏页里采集「真实页面状态」快照（注入 guest，必须自包含）。
+ * 排查「消息发不出去 / 抓不到回复」时，只有这些真实数据能定位到底是
+ * 输入框找错、按钮没点中、hook 没装上，还是回答选择器不匹配 —— 靠猜是猜不出来的。
+ */
+function webPageSnapshotFn(cfg) {
+  var out = { url: String(location.href || ''), title: String(document.title || '') };
+  function vis(n) {
+    try {
+      var r = n.getBoundingClientRect();
+      if (!r || r.width < 24 || r.height < 12) return false;
+      var st = window.getComputedStyle(n);
+      return !(st && (st.display === 'none' || st.visibility === 'hidden'));
+    } catch (e) { return false; }
+  }
+  function brief(n) {
+    if (!n) return null;
+    var html = '';
+    var ph = '';
+    var aria = '';
+    try {
+      html = String(n.outerHTML || '').slice(0, 220);
+      ph = n.getAttribute('placeholder') || n.getAttribute('data-placeholder') || '';
+      aria = n.getAttribute('aria-label') || '';
+    } catch (e) { /* 忽略 */ }
+    return {
+      tag: String(n.tagName || ''),
+      placeholder: String(ph || ''),
+      aria: String(aria || ''),
+      cls: String((typeof n.className === 'string' ? n.className : '') || '').slice(0, 120),
+      editable: !!n.isContentEditable,
+      disabled: !!n.disabled,
+      visible: vis(n),
+      text: String(n.textContent || '').slice(0, 80),
+      value: (n.tagName === 'TEXTAREA' || n.tagName === 'INPUT') ? String(n.value || '').slice(0, 80) : '',
+      html: html
+    };
+  }
+  function pickAll(sel, limit) {
+    var list = [];
+    try { list = Array.prototype.slice.call(document.querySelectorAll(sel)); } catch (e) { list = []; }
+    return list.slice(0, limit);
+  }
+  var inSels = (cfg && cfg.inputSelectors) || [];
+  var inputs = [];
+  var selHits = [];
+  for (var i = 0; i < inSels.length; i++) {
+    var list = pickAll(inSels[i], 6);
+    selHits.push({ sel: String(inSels[i]), hits: list.length });
+    for (var j = 0; j < list.length && inputs.length < 8; j++) {
+      var b = brief(list[j]);
+      if (b) { b.sel = inSels[i]; inputs.push(b); }
+    }
+  }
+  out.inputs = inputs;
+  out.inputSelHits = selHits;
+  // 页面上真实存在的可输入元素（不依赖 provider 配置）。选择器没命中时只有这个能看出
+  // 「页面上明明有输入框、只是我们的选择器过期了」，否则只会得到一句「没找到输入框」，
+  // 下次还是只能靠猜。
+  var allIn = [];
+  var cand = pickAll('textarea,input[type="text"],input:not([type]),[contenteditable="true"],[role="textbox"]', 40);
+  for (var m = 0; m < cand.length && allIn.length < 10; m++) {
+    var ab = brief(cand[m]);
+    if (ab) allIn.push(ab);
+  }
+  out.allInputs = allIn;
+  var btns = pickAll('button,[role="button"],[aria-label]', 400);
+  var sends = [];
+  for (var k = 0; k < btns.length && sends.length < 8; k++) {
+    var el = btns[k];
+    var label = '';
+    try {
+      label = ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title'))) || '')
+        + ' ' + String(el.textContent || '')
+        + ' ' + String((typeof el.className === 'string' ? el.className : '') || '');
+    } catch (e) { label = ''; }
+    if (/发送|send|submit|arrow|up|icon/i.test(label)) {
+      var sb = brief(el);
+      if (sb) sends.push(sb);
+    }
+  }
+  out.sendButtons = sends;
+  var ansSels = (cfg && cfg.answerSelectors) || [];
+  var answers = [];
+  for (var a = 0; a < ansSels.length; a++) {
+    var nodes = pickAll(ansSels[a], 6);
+    for (var c = 0; c < nodes.length && answers.length < 8; c++) {
+      answers.push({
+        sel: ansSels[a],
+        cls: String((typeof nodes[c].className === 'string' ? nodes[c].className : '') || '').slice(0, 100),
+        text: String(nodes[c].textContent || '').slice(0, 80)
+      });
+    }
+  }
+  out.answers = answers;
+  out.hookInstalled = !!(window.__mbWebChat && typeof window.__mbWebChat.reset === 'function');
+  out.seen = (window.__mbWebChat && Array.isArray(window.__mbWebChat.seen)) ? window.__mbWebChat.seen.slice(0, 12) : [];
+  var bodyText = '';
+  try { bodyText = String((document.body && document.body.innerText) || '').slice(0, 6000); } catch (e) { bodyText = ''; }
+  out.bodyLen = bodyText.length;
+  out.hasStopButton = /停止生成|停止回答|中止生成/.test(bodyText);
+  return out;
+}
+
+/**
+ * 采集隐藏页快照并落盘；落盘失败绝不能影响主流程。
+ * persist=false 时只采集不落盘（成功路径不需要留证据，避免把日志撑大）。
+ */
+async function collectWebSnapshot(sess, providerId, question, stage, persist) {
+  const provider = webProviderById(providerId);
+  const cfg = (provider && provider.guest) || {};
+  const snap = {
+    stage: String(stage || ''),
+    at: new Date().toISOString(),
+    provider: String(providerId || ''),
+    questionHead: String(question || '').slice(0, 60)
+  };
+  try {
+    const code = '(' + webPageSnapshotFn.toString() + ')(' + JSON.stringify(cfg) + ')';
+    const r = await webExec(sess.wv, code, 6000);
+    if (r && r.__timeout) snap.error = '快照脚本 6 秒无响应';
+    else if (r && typeof r === 'object') Object.assign(snap, r);
+    else snap.error = '快照脚本没有返回对象';
+  } catch (e) {
+    snap.error = String((e && e.message) || e);
+  }
+  try {
+    if (persist !== false && window.electronAPI && window.electronAPI.webChatDiagnostic) {
+      await Promise.race([
+        window.electronAPI.webChatDiagnostic(snap),
+        new Promise((resolve) => { setTimeout(resolve, 4000); })
+      ]);
+    }
+  } catch (e) { /* 忽略：诊断失败不能影响主流程 */ }
+  return snap;
+}
+
+/** 把快照压成一句人能读的原因；hook 没装上时绝不能断言「消息没发出去」。 */
+function describeSendFailure(snap) {
+  if (!snap) return '未知原因';
+  const parts = [];
+  if (snap.error) parts.push('页面快照失败：' + snap.error);
+  if (snap.hookInstalled === false) {
+    parts.push('网络 hook 未装上，页面发出的请求我们看不到，无法确认消息是否发出');
+  } else if (Array.isArray(snap.seen) && !snap.seen.length) {
+    parts.push('页面没有发出任何 POST 请求');
+  }
+  const inputs = Array.isArray(snap.inputs) ? snap.inputs : [];
+  const allInputs = Array.isArray(snap.allInputs) ? snap.allInputs : [];
+  if (!inputs.length) {
+    if (allInputs.length) {
+      const visAll = allInputs.filter((i) => i && i.visible).length;
+      parts.push('配置的选择器没命中任何输入框，但页面上有 ' + allInputs.length +
+        ' 个可输入元素（可见 ' + visAll + ' 个），说明输入框选择器过期');
+    } else {
+      parts.push('页面上没有任何可输入元素（可能没登录，或页面还没加载完）');
+    }
+  } else {
+    const filled = inputs.filter((i) => i && (String(i.value || '').trim() || String(i.text || '').trim())).length;
+    const hidden = inputs.filter((i) => i && !i.visible).length;
+    parts.push('输入框 ' + inputs.length + ' 个，其中 ' + filled + ' 个有内容' +
+      (hidden ? '，' + hidden + ' 个不可见' : ''));
+  }
+  const sends = Array.isArray(snap.sendButtons) ? snap.sendButtons : [];
+  if (!sends.length) {
+    parts.push('没找到发送按钮');
+  } else {
+    parts.push('发送按钮 ' + sends.length + ' 个（禁用 ' + sends.filter((b) => b && b.disabled).length + ' 个）');
+  }
+  if (snap.url) parts.push('地址 ' + String(snap.url).slice(0, 80));
+  parts.push('详细快照见 logs/web-page.log');
+  return parts.join('；');
+}
+
 /** 注入网络拦截 hook：网页跳转会把它清掉，所以每次加载后都要重装。 */
 async function installWebHook(sess) {
   const P = webProviders();
@@ -5931,7 +6105,10 @@ async function installWebHook(sess) {
   sess.hooked = false;
   try {
     await webExec(sess.wv, P.buildHookSource(), 8000);
-    sess.hooked = true;
+    // 必须验证真的装上了：webExec 超时只会 resolve {__timeout:true}，不抛错。
+    // 不验证的话 sess.hooked 会一直是 true，回复抓不到时还会把「抓不到」误报成「消息没发出去」。
+    const chk = await webExec(sess.wv, '!!(window.__mbWebChat && typeof window.__mbWebChat.reset === "function")', 5000);
+    sess.hooked = chk === true;
   } catch (e) {
     sess.hooked = false;
   }
@@ -5955,7 +6132,7 @@ async function webChatSend(providerId, question, handlers) {
   if (!probe.loggedIn) {
     throw new Error(provider.label + ' 网页端未登录：请先点「打开网页登录」完成登录');
   }
-  await installWebHook(sess);
+  const hooked = await installWebHook(sess);
   // 复位捕获状态：只认本轮的新回复
   try {
     await webExec(sess.wv, '(window.__mbWebChat && window.__mbWebChat.reset && window.__mbWebChat.reset(), true)', 5000);
@@ -5999,6 +6176,12 @@ async function webChatSend(providerId, question, handlers) {
   }
   // 注意：不能因为「输入框里还留着文字」就立刻判死 —— 有的网页发出去后输入框并不清空，
   // 那样会把正常对话误杀。是否真的没发出去，交给下面轮询里的「页面有没有发出请求」判断。
+  // 发送尝试完立刻留一份真实页面快照：输入框里还有没有字、发送按钮是不是还禁用、
+  // hook 到底装没装上。失败时只看结果猜不出原因。
+  // 只有提交看起来可疑时才留：正常对话每轮都写会把日志撑大，真出问题的那条反而难找。
+  if (!submitted || !hooked) {
+    await collectWebSnapshot(sess, providerId, question, 'after-submit');
+  }
   let last = '';
   let stable = 0;
   let finishedAt = 0;      // 最近一次「流已结束」的时刻
@@ -6048,15 +6231,16 @@ async function webChatSend(providerId, question, handlers) {
     }
     // 页面一条请求都没发、也没有任何新回答：消息肯定没送出去，不必再干等 4 分钟。
     // hook 记录的是本轮所有 POST（不只是聊天接口），一条都没有就说明页面压根没提交。
-    if (!hasNewAnswer && Date.now() - started > WEB_CHAT_NO_POST_MS) {
+    if (hooked && !hasNewAnswer && Date.now() - started > WEB_CHAT_NO_POST_MS) {
       let seenNow = [];
       try {
         const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.seen) || [])', 5000);
         if (Array.isArray(s)) seenNow = s;
       } catch (e) { /* 忽略 */ }
       if (!seenNow.length) {
+        const snap = await collectWebSnapshot(sess, providerId, question, 'no-post');
         if (handlers.onEnd) handlers.onEnd('no-post');
-        throw new Error('网页端没有返回新回答（消息没发出去；页面 45 秒内没有发出任何 POST 请求）');
+        throw new Error('网页端没有返回新回答（页面 45 秒内没有发出任何 POST 请求；' + describeSendFailure(snap) + '）');
       }
     }
 
@@ -6100,12 +6284,16 @@ async function webChatSend(providerId, question, handlers) {
       const raw = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.raw) || "")', 5000);
       rawHead = String((raw && !raw.__timeout && raw) || '').slice(0, 160);
     } catch (e) { /* 忽略 */ }
-    const why = submitted ? '消息已发出，但没抓到回复' : '消息没发出去';
+    const snap = await collectWebSnapshot(sess, providerId, question, 'timeout');
+    // 只有 hook 真的装上了，「没抓到 POST」才说明页面没提交；否则只能说我们看不到。
+    const why = !hooked
+      ? '网络 hook 未装上，无法确认消息是否发出'
+      : (submitted ? '消息已发出，但没抓到回复' : '输入框里还留着文字，多半没发出去');
     const detail = seen.length
       ? ('；本轮 POST：' + seen.slice(-4).join(' , '))
-      : '；没有捕获到任何 POST 请求';
+      : (hooked ? '；没有捕获到任何 POST 请求' : '');
     throw new Error('网页端没有返回新回答（' + why + detail +
-      (rawHead ? '；原始负载开头：' + rawHead : '') + '）');
+      (rawHead ? '；原始负载开头：' + rawHead : '') + '；' + describeSendFailure(snap) + '）');
   }
   if (handlers.onTimeout) handlers.onTimeout(last);
   return last;

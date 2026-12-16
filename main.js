@@ -665,6 +665,21 @@ app.whenReady().then(() => {
     }
   });
 
+  // 网页端「真实页面快照」：发送失败时把隐藏页的真实状态落盘到 logs/web-page.log。
+  // 没有这份数据就只能靠猜（输入框找错 / 按钮没点中 / hook 没装上 / 回答选择器不匹配）。
+  ipcMain.handle('mb-webchat-diagnostic', async (_e, snap) => {
+    try {
+      const dir = path.join(app.getPath('userData'), 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      const body = JSON.stringify(snap == null ? {} : snap, null, 2);
+      fs.appendFileSync(path.join(dir, 'web-page.log'),
+        '\n---- ' + new Date().toISOString() + ' ----\n' + body + '\n', 'utf8');
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+
   ipcMain.handle('mb-open-local-file', openLocalFile);
   // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
   ipcMain.handle('mb-open-local-pdf', openLocalFile);

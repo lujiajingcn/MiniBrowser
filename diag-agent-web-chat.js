@@ -32,6 +32,17 @@ ipcMain.handle('mb-webview-key', async (_e, webContentsId, keyCode) => {
     return { ok: true };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 });
+// 真实页面快照的落盘通道：诊断不加载 main.js，这里按 main.js 的实现补上，
+// 否则渲染层拿不到 webChatDiagnostic，失败时就留不下快照。
+ipcMain.handle('mb-webchat-diagnostic', async (_e, snap) => {
+  try {
+    const dir = require('node:path').join(app.getPath('userData'), 'logs');
+    require('node:fs').mkdirSync(dir, { recursive: true });
+    require('node:fs').appendFileSync(require('node:path').join(dir, 'web-page.log'),
+      '\n---- ' + new Date().toISOString() + ' ----\n' + JSON.stringify(snap == null ? {} : snap, null, 2) + '\n', 'utf8');
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
 const APP = 'E:\\study_lujiajing\\WorkSpace_MiniBrowser\\MiniBrowser';
 const { setupAgent } = require(APP + '\\agent-core');
 setupAgent();
@@ -406,7 +417,7 @@ async function main() {
   const costH = Date.now() - tH;
   log('step: 没发出去 ' + JSON.stringify(sent3) + ' 耗时=' + costH);
   check('消息没发出去时报错且不等满 4 分钟',
-    !!(sent3 && sent3.ok === false && /没发出去/.test(String(sent3.error || '')) && costH < 120000),
+    !!(sent3 && sent3.ok === false && /没有发出任何 POST|没发出去/.test(String(sent3.error || '')) && costH < 120000),
     JSON.stringify(sent3) + ' 耗时=' + costH);
 
   // I. 输入框清空了但页面一条请求都没发：45 秒内必须报错，而不是干等 4 分钟。
@@ -419,6 +430,17 @@ async function main() {
   check('页面没有任何 POST 时提前报错',
     !!(sent4 && sent4.ok === false && /没有发出任何 POST|没发出去/.test(String(sent4.error || '')) && costI < 120000),
     JSON.stringify(sent4) + ' 耗时=' + costI);
+
+  // J. 失败时必须留下真实页面快照（logs/web-page.log），否则下次只能靠猜。
+  const snapLog = path.join(UD, 'logs', 'web-page.log');
+  let snapBody = '';
+  try { snapBody = fs.readFileSync(snapLog, 'utf8'); } catch (e) { snapBody = ''; }
+  log('step: 快照日志 ' + snapBody.length + ' 字节');
+  check('失败时落盘真实页面快照',
+    snapBody.indexOf('"stage"') >= 0 && snapBody.indexOf('hookInstalled') >= 0 &&
+    snapBody.indexOf('sendButtons') >= 0 && snapBody.indexOf('"inputs"') >= 0 &&
+    snapBody.indexOf('allInputs') >= 0 && snapBody.indexOf('inputSelHits') >= 0,
+    snapBody.slice(-240));
 
   try { server.close(); } catch (_) { /* ignore */ }
   finish(out);
