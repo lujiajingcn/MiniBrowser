@@ -47,7 +47,10 @@
     "diag:agent-web-tools-dom": "electron --disable-gpu --no-sandbox diag-agent-web-tools-dom.js",
     "test:anno": "node test-annotations.js",
     "lint:anno": "node --check annotations.js && node --check annotation-dom.js && node --check annotations-ui.js && node tools/inline-annotation-dom.js --check",
-    "diag:anno": "electron --disable-gpu --no-sandbox diag-annotations.js"
+    "diag:anno": "electron --disable-gpu --no-sandbox diag-annotations.js",
+    "test:progress": "node test-reading-progress.js",
+    "lint:progress": "node --check reading-progress.js && node --check reading-progress-ui.js && node --check webview-preload.js && node --check preload.js",
+    "diag:progress": "electron --disable-gpu --no-sandbox diag-progress.js"
   },
   "devDependencies": {
     "electron": "31.7.7",
@@ -105,6 +108,8 @@
       "annotations.js",
       "annotation-dom.js",
       "annotations-ui.js",
+      "reading-progress.js",
+      "reading-progress-ui.js",
       "web-net-tap.js",
       "settings-store.js",
       "video-download.js",

@@ -1,0 +1,480 @@
+'use strict';
+
+/**
+ * 阅读进度 UI（宿主渲染进程，普通 <script>，由 preload.js 注入）。
+ *
+ * 职责：
+ *  - 监听可见 webview 的加载 / guest 滚动上报，经 IPC 落盘阅读进度
+ *  - 重新打开同一文档时自动续读：PDF 跳到 #page=N，HTML 滚到上次的 scrollY
+ *  - 显示进度卡片（位置、累计时长、最后阅读时间），支持手动续读与清除
+ *  - PDF 页码由主进程 pdf-text.js 探测（guest 侧拿不到阅读器内部状态）
+ *
+ * 约束：与 annotations-ui.js 一样，样式和 DOM 全内联，
+ * 不改 index.html / styles.css / renderer.js（工作树里有他人 WIP）。
+ */
+
+(function () {
+  if (window.__mbReadingProgressUI) return;
+  window.__mbReadingProgressUI = true;
+
+  const API = window.electronAPI;
+  if (!API || !API.progressGet) return; // 老环境/诊断窗口没有桥接，静默退出
+
+  const SAVE_INTERVAL_MS = 30000;
+  const PDF_POLL_MS = 3000;
+  const MAX_ADD_MS = 120000;
+
+  let currentWebview = null;
+  let currentDocKey = '';
+  let currentTitle = '';
+  let currentRecord = null;
+  let lastPosition = null;   // 最近一次上报的位置，给定时累计时长复用
+  let lastTickAt = 0;        // 上次计入时长的时间戳
+  let lastSaveAt = 0;
+  let lastPdfPage = 0;
+  let toastTimer = 0;
+
+  const boundWvs = new WeakSet();
+  const seenWvs = new WeakSet();
+  const restoredOnce = new WeakMap(); // wv -> Set(docKey)，每个文档只自动续读一次
+
+  // ---------------- DOM & 样式 ----------------
+  const STYLE_ID = 'mb-reading-progress-style';
+  function injectStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const css = [
+      '#mb-progress-root{position:fixed;left:16px;bottom:16px;z-index:2147482990;',
+      'font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328}',
+      '#mb-progress-root.hidden,#mb-progress-toast.hidden{display:none}',
+      '#mb-progress-card{background:#fff;border:1px solid #d0d7de;border-radius:10px;',
+      'box-shadow:0 4px 18px rgba(0,0,0,.14);overflow:hidden;min-width:230px;max-width:330px;cursor:pointer}',
+      '#mb-progress-summary{display:flex;align-items:center;gap:8px;padding:7px 11px;white-space:nowrap}',
+      '#mb-progress-summary .mark{font-weight:700;color:#0969da}',
+      '#mb-progress-summary .text{flex:1;overflow:hidden;text-overflow:ellipsis}',
+      '#mb-progress-summary .time{color:#57606a;font-size:11px}',
+      '#mb-progress-detail{border-top:1px solid #eaeef2;padding:9px 11px;display:flex;flex-direction:column;gap:7px;cursor:default}',
+      '#mb-progress-detail.hidden{display:none}',
+      '#mb-progress-detail .line{color:#57606a;font-size:12px;word-break:break-all}',
+      '#mb-progress-detail .row{display:flex;gap:6px}',
+      '#mb-progress-detail button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;',
+      'padding:4px 9px;cursor:pointer;font-size:12px;pointer-events:auto}',
+      '#mb-progress-detail button:hover{background:#eaeef2}',
+      '#mb-progress-toast{position:fixed;left:16px;bottom:70px;z-index:2147482991;',
+      'background:#0d1117;color:#f0f6fc;border-radius:8px;padding:7px 12px;',
+      'box-shadow:0 4px 18px rgba(0,0,0,.25);font:12px/1.5 -apple-system,BlinkMacSystemFont,',
+      '"Segoe UI","Microsoft YaHei",sans-serif;pointer-events:none;max-width:420px}',
+      '#mb-progress-bar{height:3px;background:#d8dee4}',
+      '#mb-progress-bar>i{display:block;height:100%;background:#0969da;width:0}',
+      '@media(prefers-color-scheme:dark){',
+      '#mb-progress-card{background:#161b22;border-color:#30363d;color:#e6edf3}',
+      '#mb-progress-summary .time,#mb-progress-detail .line{color:#8b949e}',
+      '#mb-progress-detail{border-color:#30363d}',
+      '#mb-progress-detail button{background:#21262d;border-color:#30363d;color:#e6edf3}',
+      '#mb-progress-bar{background:#30363d}',
+      '}'
+    ].join('\n');
+    const style = document.createElement('style');
+    style.id = STYLE_ID;
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function buildUI() {
+    injectStyle();
+    const root = document.createElement('div');
+    root.id = 'mb-progress-root';
+    root.className = 'hidden';
+    root.innerHTML = [
+      '<div id="mb-progress-card">',
+      '<div id="mb-progress-summary"><span class="mark">进度</span>',
+      '<span class="text"></span><span class="time"></span></div>',
+      '<div id="mb-progress-bar"><i></i></div>',
+      '<div id="mb-progress-detail" class="hidden">',
+      '<div class="line"></div>',
+      '<div class="row"><button data-act="go">回到上次位置</button>',
+      '<button data-act="clear">清除进度</button></div>',
+      '</div></div>'
+    ].join('');
+    (document.body || document.documentElement).appendChild(root);
+
+    const toast = document.createElement('div');
+    toast.id = 'mb-progress-toast';
+    toast.className = 'hidden';
+    (document.body || document.documentElement).appendChild(toast);
+
+    root.querySelector('#mb-progress-summary').addEventListener('click', () => {
+      const d = root.querySelector('#mb-progress-detail');
+      d.classList.toggle('hidden');
+    });
+    root.querySelector('#mb-progress-detail').addEventListener('click', onDetailClick);
+  }
+
+  buildUI();
+  const $ = (sel) => document.querySelector(sel);
+  const root = $('#mb-progress-root');
+  const detail = $('#mb-progress-detail');
+  const toastEl = $('#mb-progress-toast');
+
+  // ---------------- 工具函数 ----------------
+  function normalizeDocKey(url) {
+    if (!url) return '';
+    try {
+      const u = new URL(url);
+      u.hash = '';
+      return u.href;
+    } catch (_) {
+      return String(url).split('#')[0];
+    }
+  }
+
+  function docTitleOf(wv, url) {
+    let t = '';
+    try { t = String(wv.title || ''); } catch (_) { /* ignore */ }
+    if (!t) {
+      try { t = decodeURIComponent(String(url || '').split('/').pop() || ''); } catch (_) { /* ignore */ }
+    }
+    return t.slice(0, 200);
+  }
+
+  function isPdfUrl(url) {
+    return /\.pdf(?:[#?]|$)/i.test(String(url || ''));
+  }
+
+  function withPageHash(url, page) {
+    const n = Math.max(1, Math.floor(Number(page) || 1));
+    try {
+      const u = new URL(url);
+      u.hash = 'page=' + n;
+      return u.href;
+    } catch (_) {
+      return String(url).replace(/[#&]page=\d+/gi, '') + '#page=' + n;
+    }
+  }
+
+  function isRealWebview(wv) {
+    if (!wv || wv.tagName !== 'WEBVIEW') return false;
+    try {
+      if (wv.classList && wv.classList.contains('agent-hidden-webview')) return false;
+    } catch (_) { /* ignore */ }
+    return true;
+  }
+
+  function safeGetUrl(wv) {
+    try { return String(wv.getURL() || ''); } catch (_) { return ''; }
+  }
+
+  function toast(msg) {
+    if (!toastEl) return;
+    toastEl.textContent = String(msg || '');
+    toastEl.classList.remove('hidden');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200);
+  }
+
+  function fmtDuration(ms) {
+    const min = Math.floor((Number(ms) || 0) / 60000);
+    if (min < 1) return '不足 1 分钟';
+    if (min < 60) return min + ' 分钟';
+    const h = Math.floor(min / 60);
+    return h + ' 小时 ' + (min % 60) + ' 分钟';
+  }
+
+  function fmtTime(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (v) => String(v).padStart(2, '0');
+    const now = new Date();
+    const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+    if (d.toDateString() === now.toDateString()) return '今天 ' + hm;
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
+  }
+
+  // ---------------- webview 绑定 ----------------
+  function bindWebview(wv) {
+    if (!isRealWebview(wv) || !wv.addEventListener) return;
+    if (boundWvs.has(wv)) return;
+    boundWvs.add(wv);
+
+    wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
+    wv.addEventListener('did-finish-load', () => loadAndApply(wv, true));
+    wv.addEventListener('did-navigate-in-page', () => {
+      // PDF 翻页只改 hash，不需要重新读进度；滚动文档也由 guest 自己上报
+      currentWebview = currentWebview || wv;
+    });
+  }
+
+  function bindAllWebviews() {
+    const all = document.querySelectorAll('webview');
+    for (const wv of all) {
+      if (seenWvs.has(wv)) continue;
+      seenWvs.add(wv);
+      bindWebview(wv);
+    }
+  }
+
+  try {
+    const mo = new MutationObserver(bindAllWebviews);
+    mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
+  } catch (_) { /* ignore */ }
+  bindAllWebviews();
+
+  function activeWebview() {
+    if (currentWebview && currentWebview.isConnected) return currentWebview;
+    const all = Array.prototype.slice.call(document.querySelectorAll('webview'));
+    let best = null;
+    for (const wv of all) {
+      if (!isRealWebview(wv)) continue;
+      try {
+        const r = wv.getBoundingClientRect();
+        if (r.width > 4 && r.height > 4) best = wv;
+      } catch (_) { /* ignore */ }
+    }
+    return best;
+  }
+
+  // ---------------- 加载 / 续读 ----------------
+  async function loadAndApply(wv, allowRestore) {
+    if (!isRealWebview(wv)) return;
+    const url = safeGetUrl(wv);
+    const key = normalizeDocKey(url);
+    if (!key) return;
+
+    currentWebview = wv;
+    const switched = key !== currentDocKey;
+    if (switched) {
+      currentDocKey = key;
+      currentTitle = docTitleOf(wv, url);
+      lastTickAt = 0;
+      lastPdfPage = 0;
+    }
+
+    let record = null;
+    try {
+      const r = await API.progressGet(key);
+      if (r && r.ok) record = r.record || null;
+    } catch (_) { /* ignore */ }
+    currentRecord = record;
+    renderCard();
+
+    if (!allowRestore || !record) return;
+    let set = restoredOnce.get(wv);
+    if (!set) { set = new Set(); restoredOnce.set(wv, set); }
+    if (set.has(key)) return;
+    set.add(key);
+
+    const savedPage = Number(record.page) || 0;
+    if (record.mode === 'page' && savedPage > 1) {
+      const next = withPageHash(url, savedPage);
+      if (next !== url) {
+        try {
+          wv.loadURL(next);
+          toast('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+        } catch (_) { /* ignore */ }
+      }
+      return;
+    }
+    if (record.mode === 'scroll') {
+      const y = Number(record.scrollY) || 0;
+      const ratio = Number(record.ratio) || 0;
+      if (y > 8 || ratio > 0.01) {
+        try {
+          wv.send('mb-progress-restore', {
+            scrollY: y, ratio,
+            scrollHeight: Number(record.scrollHeight) || 0,
+            viewportHeight: Number(record.viewportHeight) || 0
+          });
+        } catch (_) { /* ignore */ }
+        toast('已续读：' + (record.heading ? record.heading + ' · ' : '') +
+          Math.round(ratio * 100) + '%');
+      }
+    }
+  }
+
+  // ---------------- 保存进度 ----------------
+  function addMsNow() {
+    const now = Date.now();
+    const delta = lastTickAt ? Math.min(MAX_ADD_MS, Math.max(0, now - lastTickAt)) : 0;
+    lastTickAt = now;
+    return delta;
+  }
+
+  function savePosition(wv, position) {
+    if (!isRealWebview(wv) || !position || !currentDocKey) return;
+    const url = safeGetUrl(wv);
+    const key = normalizeDocKey(url);
+    if (!key || key !== currentDocKey) {
+      // 后台标签上报时，只更新它自己的文档，不抢当前文档的焦点
+      const payload = Object.assign({}, position, {
+        docKey: key,
+        title: docTitleOf(wv, url),
+        addMs: 0
+      });
+      API.progressSave(payload).catch(() => {});
+      return;
+    }
+    const now = Date.now();
+    const addMs = addMsNow();
+    const payload = Object.assign({}, position, {
+      docKey: currentDocKey,
+      title: currentTitle,
+      addMs
+    });
+    lastPosition = Object.assign({}, position);
+    lastSaveAt = now;
+    API.progressSave(payload).then((r) => {
+      if (r && r.ok && r.record) {
+        currentRecord = r.record;
+        renderCard();
+      }
+    }).catch(() => { /* ignore */ });
+  }
+
+  function onGuestMessage(wv, e) {
+    const ch = e.channel;
+    const payload = (e.args && e.args[0]) || {};
+    if (ch === 'mb-progress-report') {
+      savePosition(wv, {
+        mode: 'scroll',
+        scrollY: Number(payload.scrollY) || 0,
+        scrollHeight: Number(payload.scrollHeight) || 0,
+        viewportHeight: Number(payload.viewportHeight) || 0,
+        ratio: Number(payload.ratio) || 0,
+        heading: String(payload.heading || '')
+      });
+      return;
+    }
+    if (ch === 'mb-progress-restored') {
+      // guest 完成滚动后可能会再次触发上报，忽略这条纯通知
+      return;
+    }
+  }
+
+  // PDF 页码：Guest 侧读不到 Chromium 阅读器内部状态，交给主进程探测。
+  async function pollPdf() {
+    const wv = activeWebview();
+    if (!wv) return;
+    const url = safeGetUrl(wv);
+    if (!url || !isPdfUrl(url)) return;
+    const key = normalizeDocKey(url);
+    if (key !== currentDocKey) return;
+
+    let st;
+    try {
+      st = await API.progressPdfState({ url, totalPages: currentRecord && currentRecord.totalPages });
+    } catch (_) { return; }
+    if (!st || !st.ok || !st.page) return;
+
+    const changed = st.page !== lastPdfPage;
+    const due = Date.now() - lastSaveAt >= SAVE_INTERVAL_MS;
+    if (!changed && !due) return;
+    lastPdfPage = st.page;
+    savePosition(wv, { mode: 'page', page: st.page, totalPages: st.total || 0, heading: '' });
+  }
+
+  // 没翻页也要累计阅读时长：每 30 秒把最近一次位置重写一遍（addMs 由时间差得出）。
+  function tickElapsed() {
+    if (!currentDocKey || !lastPosition) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const wv = activeWebview();
+    if (!wv) return;
+    if (Date.now() - lastSaveAt < SAVE_INTERVAL_MS) return;
+    const addMs = addMsNow();
+    if (addMs < 1000) return;
+    lastSaveAt = Date.now();
+    API.progressSave(Object.assign({}, lastPosition, {
+      docKey: currentDocKey,
+      title: currentTitle,
+      addMs
+    })).then((r) => {
+      if (r && r.ok && r.record) { currentRecord = r.record; renderCard(); }
+    }).catch(() => {});
+  }
+
+  setInterval(() => { pollPdf().catch(() => {}); }, PDF_POLL_MS);
+  setInterval(() => { try { tickElapsed(); } catch (_) {} }, SAVE_INTERVAL_MS);
+
+  // ---------------- 卡片渲染 ----------------
+  function renderCard() {
+    if (!currentRecord) {
+      root.classList.add('hidden');
+      return;
+    }
+    root.classList.remove('hidden');
+    const rec = currentRecord;
+    let posText = '';
+    let percent = 0;
+    if (rec.mode === 'page') {
+      posText = rec.totalPages
+        ? '第 ' + rec.page + ' / ' + rec.totalPages + ' 页'
+        : '第 ' + rec.page + ' 页';
+      percent = rec.totalPages ? Math.round(rec.page / rec.totalPages * 100) : 0;
+    } else {
+      percent = Math.round((Number(rec.ratio) || 0) * 100);
+      posText = (rec.heading ? rec.heading + ' · ' : '') + percent + '%';
+    }
+    root.querySelector('#mb-progress-summary .text').textContent = posText;
+    root.querySelector('#mb-progress-summary .time').textContent = fmtDuration(rec.totalMs);
+    root.querySelector('#mb-progress-bar>i').style.width = Math.min(100, Math.max(0, percent)) + '%';
+    root.querySelector('#mb-progress-detail .line').textContent =
+      '上次阅读：' + fmtTime(rec.updatedAt) +
+      ' · 打开 ' + (Number(rec.openCount) || 0) + ' 次' +
+      ' · 累计 ' + fmtDuration(rec.totalMs);
+  }
+
+  function onDetailClick(e) {
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
+    if (!btn || !currentRecord) return;
+    const act = btn.getAttribute('data-act');
+    if (act === 'clear') {
+      const key = currentDocKey;
+      API.progressClear(key).then((r) => {
+        if (r && r.ok) {
+          currentRecord = null;
+          lastPosition = null;
+          renderCard();
+          toast('已清除阅读进度');
+        } else {
+          toast('清除失败：' + ((r && r.error) || '未知错误'));
+        }
+      }).catch(() => toast('清除失败'));
+      return;
+    }
+    if (act === 'go') {
+      const wv = activeWebview();
+      const rec = currentRecord;
+      if (!wv || !rec) return;
+      if (rec.mode === 'page' && rec.page > 1) {
+        try {
+          wv.loadURL(withPageHash(safeGetUrl(wv), rec.page));
+          toast('已跳转到第 ' + rec.page + ' 页');
+        } catch (_) { /* ignore */ }
+      } else if (rec.mode === 'scroll') {
+        try {
+          wv.send('mb-progress-restore', {
+            scrollY: rec.scrollY || 0, ratio: rec.ratio || 0,
+            scrollHeight: rec.scrollHeight || 0, viewportHeight: rec.viewportHeight || 0
+          });
+          toast('已回到上次位置');
+        } catch (_) { /* ignore */ }
+      }
+    }
+  }
+
+  // 暴露只读状态与纯工具函数，方便诊断脚本检查
+  window.mbReadingProgress = {
+    getDocKey: () => currentDocKey,
+    getRecord: () => currentRecord,
+    normalizeDocKey,
+    withPageHash,
+    isPdfUrl,
+    refresh: () => loadAndApply(activeWebview(), false),
+    restore: () => {
+      const wv = activeWebview();
+      if (!wv || !currentRecord) return;
+      const set = restoredOnce.get(wv) || new Set();
+      set.delete(currentDocKey);
+      restoredOnce.set(wv, set);
+      loadAndApply(wv, true);
+    }
+  };
+})();

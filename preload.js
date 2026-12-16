@@ -109,6 +109,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   annoListAll: () => ipcRenderer.invoke('mb-anno-list-all'),
   annoExport: (docKey) => ipcRenderer.invoke('mb-anno-export', docKey),
   annoReveal: () => ipcRenderer.invoke('mb-anno-reveal'),
+  // 阅读进度与续读：按 docKey 存于程序同级 ReadingProgress/
+  progressGet: (docKey) => ipcRenderer.invoke('mb-progress-get', docKey),
+  progressSave: (payload) => ipcRenderer.invoke('mb-progress-save', payload),
+  progressClear: (docKey) => ipcRenderer.invoke('mb-progress-clear', docKey),
+  progressList: () => ipcRenderer.invoke('mb-progress-list'),
+  // PDF 阅读器的当前页码（主进程用 pdf-text.js 探测，guest 侧读不到时兜底）
+  progressPdfState: (payload) => ipcRenderer.invoke('mb-progress-pdf-state', payload),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口
@@ -210,6 +217,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-annotations-ui-script';
       s.src = 'annotations-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 阅读进度 UI 同样独立注入：不改 index.html / styles.css / renderer.js，
+// 避免与工作树里他人进行中的改动冲突。
+(function injectReadingProgressUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-reading-progress-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-reading-progress-ui-script';
+      s.src = 'reading-progress-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

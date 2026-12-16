@@ -1547,3 +1547,92 @@ ipcRenderer.on('mb-anno-capture-bookmark', () => {
   ipcRenderer.sendToHost('mb-anno-bookmark-captured', { anchor });
 });
 
+// ---------------------------------------------------------------------------
+// 阅读进度（guest 侧）
+//
+// 只负责滚动型文档（mb-view:// 转换出的 HTML、普通网页/文本）。
+// 页码型（PDF）由宿主通过主进程 pdf-text.js 探测，guest 这里读不到阅读器状态。
+// 上报走 ipcRenderer.sendToHost，宿主 UI 再落盘；恢复由宿主发 mb-progress-restore。
+// ---------------------------------------------------------------------------
+(function setupReadingProgressGuest() {
+  let rpTimer = 0;
+  let rpLastY = -1;
+  let rpLastRatio = -1;
+
+  function rpMetrics() {
+    const doc = document.documentElement || document.body;
+    const body = document.body;
+    const scrollY = Math.max(0, Number(window.scrollY) || Number(doc && doc.scrollTop) || 0);
+    const scrollHeight = Math.max(0, Number(doc && doc.scrollHeight) || Number(body && body.scrollHeight) || 0);
+    const viewportHeight = Math.max(0, Number(window.innerHeight) || 0);
+    const range = Math.max(0, scrollHeight - viewportHeight);
+    const ratio = range > 0 ? Math.min(1, Math.max(0, scrollY / range)) : 0;
+
+    let heading = '';
+    try {
+      const hs = document.querySelectorAll('h1,h2,h3,h4');
+      let best = null;
+      let bestTop = -Infinity;
+      for (let i = 0; i < hs.length; i++) {
+        const r = hs[i].getBoundingClientRect();
+        if (r.top <= 80 && r.top > bestTop) { best = hs[i]; bestTop = r.top; }
+      }
+      if (best) heading = String(best.textContent || '').trim().slice(0, 300);
+    } catch (_) { /* ignore */ }
+
+    return {
+      scrollY: Math.floor(scrollY),
+      scrollHeight: Math.floor(scrollHeight),
+      viewportHeight: Math.floor(viewportHeight),
+      ratio,
+      heading
+    };
+  }
+
+  function rpReport(force) {
+    const m = rpMetrics();
+    // 页面刚加载完时位置是 0，不上报 —— 否则会在宿主恢复之前把上次进度覆盖成开头。
+    // 用户主动滚回顶部会走 scroll 事件（非 force），那条照常记录。
+    if (force && m.scrollY <= 8) return;
+    // 没有滚动空间的页面不记录进度，避免 0/0 把已有进度覆盖掉
+    if (!force && m.scrollHeight <= m.viewportHeight + 4) return;
+    if (!force && Math.abs(m.scrollY - rpLastY) < 8 && Math.abs(m.ratio - rpLastRatio) < 0.005) return;
+    rpLastY = m.scrollY;
+    rpLastRatio = m.ratio;
+    try { ipcRenderer.sendToHost('mb-progress-report', m); } catch (_) { /* ignore */ }
+  }
+
+  function rpOnScroll() {
+    clearTimeout(rpTimer);
+    rpTimer = setTimeout(() => rpReport(false), 600);
+  }
+
+  try { window.addEventListener('scroll', rpOnScroll, { passive: true }); } catch (_) { /* ignore */ }
+  const kick = () => setTimeout(() => rpReport(true), 300);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', kick, { once: true });
+  } else {
+    kick();
+  }
+
+  // 宿主下发续读位置。文档刚加载完时高度可能还在变，分三次重试。
+  ipcRenderer.on('mb-progress-restore', (_e, payload) => {
+    const p = payload || {};
+    let target = Math.floor(Number(p.scrollY) || 0);
+    const vh = Number(p.viewportHeight) || 0;
+    const sh = Number(p.scrollHeight) || 0;
+    if (!target && sh > 0 && vh > 0) {
+      target = Math.floor(Math.min(1, Math.max(0, Number(p.ratio) || 0)) * Math.max(0, sh - vh));
+    }
+    if (target <= 0) return;
+    const attempt = (left) => {
+      try {
+        window.scrollTo(0, target);
+        rpReport(false);
+      } catch (_) { /* ignore */ }
+      if (left > 0) setTimeout(() => attempt(left - 1), left === 3 ? 100 : 400);
+    };
+    attempt(3);
+  });
+})();
+
