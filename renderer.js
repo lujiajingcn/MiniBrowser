@@ -5716,6 +5716,15 @@ function getWebChatSession(providerId) {
   wv.addEventListener('did-fail-load', (e) => {
     sess.error = '网页加载失败（' + ((e && e.errorCode) || '未知') + '）';
   });
+  // 渲染进程没了：这个 webview 不能再用，摘掉它，让下次探测重建一个。
+  // 不摘的话 executeJavaScript 会一直不返回，探测只剩一句「读取网页状态失败」。
+  const dropCrashed = () => {
+    sess.crashed = true;
+    try { if (wv.parentNode) wv.parentNode.removeChild(wv); } catch (e) { /* 忽略 */ }
+    if (webChatSessions.get(providerId) === sess) webChatSessions.delete(providerId);
+  };
+  wv.addEventListener('render-process-gone', dropCrashed);
+  wv.addEventListener('crashed', dropCrashed);
   document.body.appendChild(wv);
   wv.src = provider.url;
   return sess;
@@ -5756,32 +5765,64 @@ async function webChatProbe(providerId) {
   const P = webProviders();
   const provider = webProviderById(providerId);
   if (!P || !provider) return { ok: false, error: '网页端登录模块不可用', loggedIn: false };
-  const sess = getWebChatSession(providerId);
+  let sess = getWebChatSession(providerId);
   if (!sess) return { ok: false, error: '未知的服务商', loggedIn: false };
 
   const runProbe = async () => {
-    await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
-    if (sess.error) return { error: sess.error, last: null };
+    const ready = await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
+    if (sess.error) return { error: sess.error, last: null, why: '', ready };
     // SPA 需要渲染时间：最多重试 4 次，等到输入框出现为止。
+    // 超时和异常必须分开记下来：以前两者都变成 last=null，最后只剩一句
+    // 「读取网页状态失败」，用户和排查都无从下手。
     let last = null;
+    let why = '';
     for (let i = 0; i < 4; i++) {
       if (sess.error) break;
       try {
-        last = await webExec(sess.wv, P.buildProbeScript(providerId), 8000);
-        if (last && last.__timeout) last = null;
+        const r = await webExec(sess.wv, P.buildProbeScript(providerId), 8000);
+        if (r && r.__timeout) { last = null; why = 'timeout'; }
+        else { last = r; why = ''; }
       } catch (e) {
         last = null;
+        why = 'error:' + ((e && e.message) || String(e));
       }
       if (last && last.hasInput) break;
       await webSleep(1200);
     }
-    return { error: '', last };
+    return { error: '', last, why, ready };
+  };
+
+  /** 把「为什么读不回来」说清楚：没加载完 / 脚本无响应 / 脚本抛错 + 实际地址。 */
+  const describe = (r) => {
+    const parts = [];
+    if (!r.ready) parts.push('隐藏会话页 ' + Math.round(WEB_CHAT_READY_MS / 1000) + ' 秒内没有加载完成');
+    if (r.why === 'timeout') parts.push('页面脚本 8 秒无响应（连续 4 次）');
+    else if (r.why) parts.push('页面脚本异常：' + String(r.why).slice(6));
+    // 只用本地记录的目标地址：webview 的 getURL() 在导航挂起时会同步阻塞渲染进程，
+    // 整个侧边栏会跟着卡死（实测过），失败路径里绝不能调。
+    const url = String(sess.url || provider.url || '');
+    if (url) parts.push('地址：' + url.slice(0, 120));
+    return parts.join('；') || '未知原因';
   };
 
   let r = await runProbe();
   if (r.error) return { ok: false, error: r.error, loggedIn: false };
   let last = r.last;
-  if (!last) return { ok: false, error: '读取网页状态失败', loggedIn: false };
+  if (!last) {
+    // 一次都没读回来：隐藏页多半卡在加载中、渲染进程没响应，或者已经崩了。
+    // 原来只有「判定未登录」才会重新加载，这条路径直接报一句含糊的「读取网页状态失败」。
+    // 这里先自愈一次：崩了（会话已被摘掉）就重建，否则重新加载再探。
+    if (sess.crashed || !webChatSessions.has(providerId)) {
+      const fresh = getWebChatSession(providerId);
+      if (fresh) sess = fresh;
+    } else {
+      await reloadWebChatSession(sess);
+    }
+    r = await runProbe();
+    if (r.error) return { ok: false, error: r.error, loggedIn: false };
+    last = r.last;
+    if (!last) return { ok: false, error: '读取网页状态失败（' + describe(r) + '）', loggedIn: false };
+  }
   let loggedIn = !!last.hasInput && !last.hasLoginButton;
   if (!loggedIn) {
     // 第一次探测说未登录：隐藏页多半是登录之前加载的旧页面。重新加载一次再探，

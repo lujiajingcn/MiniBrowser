@@ -54,7 +54,8 @@ function finish(o) {
   setTimeout(() => app.exit(0), 300);
 }
 log('script loaded ' + new Date().toISOString());
-setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 150000);
+// G 题要等探测超时与自愈（约两分钟），看门狗放宽到 5 分钟。
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 300000);
 
 const CHAT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock DeepSeek</title></head>
 <body>
@@ -118,6 +119,8 @@ const QWEN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 
 </body></html>`;
 
 let statefulLoggedIn = false;
+// G 题：第一次请求故意不响应（隐藏页卡在加载中），重新加载后才给正常页面。
+let hangOnceServed = false;
 const STATEFUL_LOGGED_OUT = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问（未登录）</title></head>
 <body>
   <div class="composer">
@@ -133,6 +136,13 @@ function startServer() {
       if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
       else if (req.url.indexOf('stateful') >= 0) res.end(statefulLoggedIn ? CHAT_PAGE : STATEFUL_LOGGED_OUT);
       else if (req.url.indexOf('qwen') >= 0) res.end(QWEN_PAGE);
+      // 一直不响应：模拟隐藏页彻底卡死在加载中。
+      else if (req.url.indexOf('hang-forever') >= 0) { /* 故意不结束响应 */ }
+      // 第一次不响应、之后正常：模拟「卡住一次，重新加载就好了」。
+      else if (req.url.indexOf('hang-once') >= 0) {
+        if (hangOnceServed) res.end(CHAT_PAGE);
+        else { hangOnceServed = true; /* 故意不结束响应 */ }
+      }
       else res.end(CHAT_PAGE);
     });
     server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
@@ -297,6 +307,18 @@ async function main() {
   log('step: 千问形态发送 ' + JSON.stringify(sent2));
   check('千问形态：补真实回车后能发出并拿到回答',
     sent2 && sent2.ok && sent2.text.indexOf('千问形态测试') >= 0, JSON.stringify(sent2).slice(0, 240));
+
+  // G. 隐藏页根本没加载出来（刚重启、导航卡住）：原来只会报一句含糊的「读取网页状态失败」。
+  //    现在必须自愈（重新加载再探），仍然读不回来时要说清楚卡在哪。
+  //    先 logout 把隐藏会话页销毁，确保探测面对的是一个「还没有任何文档」的新 webview ——
+  //    否则导航挂起时旧文档还在，探测会直接读到旧页面，根本测不到卡住的路径。
+  await js("window.mbAgentHost.webChat.logout('deepseek')");
+  await point(base + '/hang-once.html');
+  const probe5 = await jsT("window.mbAgentHost.webChat.probe('deepseek')", 180000, '卡死自愈探测');
+  log('step: 卡死自愈探测 ' + JSON.stringify(probe5));
+  check('隐藏页没加载出来时自愈后仍能识别为已登录',
+    !!(probe5 && probe5.ok && probe5.loggedIn === true && String(probe5.url || '').indexOf('hang-once') >= 0),
+    JSON.stringify(probe5));
 
   try { server.close(); } catch (_) { /* ignore */ }
   finish(out);
