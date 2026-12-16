@@ -5639,6 +5639,7 @@ const WEB_ACTION_LABEL_RE = /^(读取|搜索|浏览|联网|查询|打开|访问|
 const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
 const WEB_CHAT_NO_POST_MS = 45000;   // 页面一条请求都没发、也没有新回答：判死，不再干等 4 分钟
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
+let lastWebSendMeta = null;            // 最近一次发送实际走的通道，随快照一起落盘（排查用）
 
 function webProviders() {
   return (typeof window !== 'undefined' && window.MBWebProviders) ? window.MBWebProviders : null;
@@ -6012,6 +6013,89 @@ function webPageSnapshotFn(cfg) {
   try { bodyText = String((document.body && document.body.innerText) || '').slice(0, 6000); } catch (e) { bodyText = ''; }
   out.bodyLen = bodyText.length;
   out.hasStopButton = /停止生成|停止回答|中止生成/.test(bodyText);
+
+  // —— 发送环节专项：定位「按钮没点中」还是「回车没送到输入框」——
+  var inputEl = null;
+  for (var q0 = 0; q0 < inSels.length && !inputEl; q0++) {
+    var l0 = pickAll(inSels[q0], 6);
+    for (var q1 = 0; q1 < l0.length; q1++) { if (vis(l0[q1])) { inputEl = l0[q1]; break; } }
+  }
+  if (!inputEl) {
+    var all0 = pickAll('textarea,div[contenteditable="true"]', 6);
+    for (var q2 = 0; q2 < all0.length; q2++) { if (vis(all0[q2])) { inputEl = all0[q2]; break; } }
+  }
+  var ae = null;
+  try { ae = document.activeElement; } catch (e) { ae = null; }
+  try { out.docHasFocus = !!document.hasFocus(); } catch (e) { out.docHasFocus = false; }
+  out.inputFocused = !!(ae && inputEl && ae === inputEl);
+  out.activeElement = ae ? {
+    tag: String(ae.tagName || ''),
+    cls: String((typeof ae.className === 'string' ? ae.className : '') || '').slice(0, 120),
+    role: String((ae.getAttribute && ae.getAttribute('role')) || ''),
+    editable: !!ae.isContentEditable,
+    isInput: !!(inputEl && ae === inputEl),
+    html: String(ae.outerHTML || '').slice(0, 200)
+  } : null;
+
+  // 发送脚本的搜索范围（form 或向上 5 层）里所有可点元素，不过滤标签：
+  // 真实发送按钮可能既不是 <button>、类名也没有 send，只有这份原始清单能看出它长什么样。
+  var scope = null;
+  if (inputEl) {
+    try { scope = inputEl.closest ? inputEl.closest('form') : null; } catch (e) { scope = null; }
+    if (!scope) {
+      var p0 = inputEl.parentElement;
+      for (var s0 = 0; s0 < 5 && p0; s0++) p0 = p0.parentElement;
+      scope = p0 || document;
+    }
+  }
+  out.scopeTag = scope ? String(scope.tagName || '') : '';
+  var near = [];
+  if (scope) {
+    var candBtn = [];
+    try {
+      candBtn = Array.prototype.slice.call(scope.querySelectorAll(
+        'button,[role="button"],[class*="send"],[class*="Send"],[class*="submit"],[class*="Submit"],a,svg,[data-role="icon"]'
+      ));
+    } catch (e) { candBtn = []; }
+    for (var n0 = 0; n0 < candBtn.length && near.length < 20; n0++) {
+      var nb = brief(candBtn[n0]);
+      if (nb) near.push(nb);
+    }
+  }
+  out.nearInput = near;
+
+  // 按发送脚本同一套规则（选择器 + 标签正则）看它会选中谁、为什么。
+  var probe = [];
+  if (scope) {
+    var cands = [];
+    try {
+      cands = Array.prototype.slice.call(scope.querySelectorAll(
+        'button,[role="button"],[class*="send-button"],[class*="sendButton"],' +
+        '[class*="submit-button"],[class*="submitButton"],[class*="icon-send"]'
+      ));
+    } catch (e) { cands = []; }
+    for (var c0 = 0; c0 < cands.length && probe.length < 20; c0++) {
+      var el2 = cands[c0];
+      var cls2 = typeof el2.className === 'string' ? el2.className : '';
+      var dis2 = !!el2.disabled
+        || (el2.getAttribute && el2.getAttribute('aria-disabled') === 'true')
+        || /(^|\s)disabled(\s|$)/i.test(cls2);
+      var lab2 = '';
+      try {
+        lab2 = ((el2.getAttribute && (el2.getAttribute('aria-label') || el2.getAttribute('title') ||
+          el2.getAttribute('placeholder') || el2.getAttribute('data-placeholder'))) || '')
+          + ' ' + String(el2.textContent || '') + ' ' + cls2;
+      } catch (e) { lab2 = ''; }
+      probe.push({
+        matched: /发送|提交|提问|send|submit/i.test(lab2),
+        disabled: dis2,
+        visible: vis(el2),
+        label: String(lab2).replace(/\s+/g, ' ').slice(0, 120),
+        html: String(el2.outerHTML || '').slice(0, 200)
+      });
+    }
+  }
+  out.sendProbe = probe;
   return out;
 }
 
@@ -6026,7 +6110,8 @@ async function collectWebSnapshot(sess, providerId, question, stage, persist) {
     stage: String(stage || ''),
     at: new Date().toISOString(),
     provider: String(providerId || ''),
-    questionHead: String(question || '').slice(0, 60)
+    questionHead: String(question || '').slice(0, 60),
+    sendMeta: lastWebSendMeta
   };
   try {
     const code = '(' + webPageSnapshotFn.toString() + ')(' + JSON.stringify(cfg) + ')';
@@ -6058,6 +6143,14 @@ function describeSendFailure(snap) {
   } else if (Array.isArray(snap.seen) && !snap.seen.length) {
     parts.push('页面没有发出任何 POST 请求');
   }
+  const meta = snap.sendMeta || {};
+  if (meta.via === 'enter') {
+    parts.push('发送脚本没找到发送按钮，只发了合成回车（富文本编辑器通常不认）');
+  } else if (meta.via === 'button') {
+    parts.push('已点击发送按钮');
+  }
+  if (meta.keySent) parts.push(meta.keyOk ? '补的真实回车已送达' : '补的真实回车没有送达');
+  if (snap.inputFocused === false) parts.push('焦点不在输入框上');
   const inputs = Array.isArray(snap.inputs) ? snap.inputs : [];
   const allInputs = Array.isArray(snap.allInputs) ? snap.allInputs : [];
   if (!inputs.length) {
@@ -6154,6 +6247,14 @@ async function webChatSend(providerId, question, handlers) {
   // 这时补一个真实按键事件（isTrusted=true），和「真实粘贴」同理。
   // 点发送按钮后编辑器清空可能是异步的（Kimi 实测：点击已生效，但立刻查还是旧文字），
   // 不等一下会误判「没发出去」，多送一个真实回车。
+  // 发送通道实际走了哪条路、要留证据时一并落盘（否则只能从结果猜）。
+  const sendMeta = {
+    via: String((sent && sent.via) || ''),
+    buttonDisabled: !!(sent && sent.buttonDisabled),
+    submitted: true,
+    keySent: false,
+    keyOk: null
+  };
   if (sent.via === 'button') await webSleep(400);
   let submitted = true;
   try {
@@ -6163,10 +6264,12 @@ async function webChatSend(providerId, question, handlers) {
   if (!submitted && window.electronAPI && window.electronAPI.webviewKey &&
       typeof sess.wv.getWebContentsId === 'function') {
     try {
-      await Promise.race([
+      const kr = await Promise.race([
         window.electronAPI.webviewKey(sess.wv.getWebContentsId(), 'Return'),
         new Promise((resolve) => { setTimeout(() => resolve(null), 6000); })
       ]);
+      sendMeta.keySent = true;
+      sendMeta.keyOk = !!(kr && kr.ok);
     } catch (e) { /* 忽略 */ }
     await webSleep(400);
     try {
@@ -6178,6 +6281,8 @@ async function webChatSend(providerId, question, handlers) {
   // 那样会把正常对话误杀。是否真的没发出去，交给下面轮询里的「页面有没有发出请求」判断。
   // 发送尝试完立刻留一份真实页面快照：输入框里还有没有字、发送按钮是不是还禁用、
   // hook 到底装没装上。失败时只看结果猜不出原因。
+  sendMeta.submitted = submitted;
+  lastWebSendMeta = sendMeta;
   // 只有提交看起来可疑时才留：正常对话每轮都写会把日志撑大，真出问题的那条反而难找。
   if (!submitted || !hooked) {
     await collectWebSnapshot(sess, providerId, question, 'after-submit');
