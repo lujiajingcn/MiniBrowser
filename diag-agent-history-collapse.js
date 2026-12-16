@@ -6,7 +6,8 @@
  *   A. 按钮存在于历史对话标题栏右侧，初始为展开态（箭头朝上，提示「收起历史对话」）。
  *   B. 点击后列表收起（高度归零、不占位），箭头翻转为朝下，提示改为「展开历史对话」。
  *   C. 再点一次恢复展开；收起/展开状态写入 localStorage。
- *   D. 重新加载页面后仍保持上次的收起状态。
+ *   D. 点击标题栏空白处（非右侧图标）同样能切换，且不会双重触发。
+ *   E. 重新加载页面后仍保持上次的收起状态。
  *
  * 用法：env -u ELECTRON_RUN_AS_NODE electron.exe diag-agent-history-collapse.js
  * 结果写入 %TEMP%\mb-diag-agent-history.json（截图同目录）。
@@ -137,6 +138,16 @@ async function main() {
   if (s2.listHeight <= 0) out.fails.push('再次点击后列表未展开：h=' + s2.listHeight);
   if (s2.btnHref !== '#i-chevron-up') out.fails.push('展开后箭头应朝上：' + s2.btnHref);
   if (s2.stored !== '0') out.fails.push('展开状态未持久化：' + s2.stored);
+
+  // 3.5 点击标题栏本身（非右侧图标）也应切换，且不会与图标的双重冒泡冲突
+  await js("document.querySelector('#sidebar-body .ag-history-head').click(); true");
+  await wait(400);
+  const sHeadOff = await snap();
+  if (!sHeadOff.listHidden) out.fails.push('点击标题栏未收起历史对话');
+  await js("document.querySelector('#sidebar-body .ag-history-head').click(); true");
+  await wait(400);
+  const sHeadOn = await snap();
+  if (sHeadOn.listHidden) out.fails.push('再次点击标题栏未展开历史对话');
 
   // 4. 收起后重载页面 → 仍保持收起
   await js("document.querySelector('#sidebar-body .ag-history-toggle').click(); true");

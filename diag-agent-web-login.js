@@ -88,6 +88,16 @@ async function main() {
     JSON.stringify(top && top.options));
   check('默认选中 API Key', top && top.value === 'apikey', top && top.value);
 
+  // A2. 工具栏登录方式状态标识：常驻、默认 API Key
+  const badgeJs = "(function(){const b=document.querySelector('#sidebar-body .ag-toolbar .ag-auth-badge');" +
+    "return b ? { text: b.textContent.trim(), web: b.classList.contains('web')," +
+    "  apikey: b.classList.contains('apikey') } : null;})()";
+  const badge0 = await js(badgeJs);
+  check('工具栏有登录方式状态标识', badge0 !== null, JSON.stringify(badge0));
+  check('默认状态标识为 API Key',
+    badge0 && badge0.text === 'API Key' && badge0.apikey && !badge0.web,
+    JSON.stringify(badge0));
+
   // B. API Key 模式显示原有设置内容
   const apiPane = await js("(function(){const p=document.querySelector('#sidebar-body .ag-pane:not(.hidden)');" +
     "if(!p) return null;" +
@@ -127,6 +137,18 @@ async function main() {
       && webPane.buttons.join(',').indexOf('检测登录状态') >= 0
       && webPane.buttons.join(',').indexOf('退出登录') >= 0,
     JSON.stringify(webPane && webPane.buttons));
+  const badgeWeb = await js(badgeJs);
+  check('切到网页端后状态标识同步为「网页端」',
+    badgeWeb && badgeWeb.text === '网页端' && badgeWeb.web && !badgeWeb.apikey,
+    JSON.stringify(badgeWeb));
+  out.shotWebBadge = path.join(os.tmpdir(), 'mb-diag-agent-web-badge.png');
+  try {
+    await wait(300);
+    const shot = await win.webContents.capturePage();
+    fs.writeFileSync(out.shotWebBadge, shot.toPNG());
+  } catch (e) {
+    out.shotError = String((e && e.message) || e);
+  }
 
   // D. 切回 API Key
   await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +
@@ -140,6 +162,10 @@ async function main() {
   check('切回 API Key 后恢复原设置内容',
     back && back.mode === 'apikey' && back.paneCount === 1 && back.hasKey === true,
     JSON.stringify(back));
+  const badgeBack = await js(badgeJs);
+  check('切回 API Key 后状态标识同步为「API Key」',
+    badgeBack && badgeBack.text === 'API Key' && badgeBack.apikey && !badgeBack.web,
+    JSON.stringify(badgeBack));
 
   // E. 配置落盘
   await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +

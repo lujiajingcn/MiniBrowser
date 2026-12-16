@@ -908,6 +908,30 @@ body.sidebar-resizing .sidebar-resizer-grip {
   gap: 4px;
   flex: 0 0 auto;
 }
+/* 登录方式状态标识：常驻工具栏，区分 API Key / 网页端两种登录方式。 */
+.ag-auth-badge {
+  margin-left: auto;
+  flex: 0 0 auto;
+  height: 20px;
+  line-height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+.ag-auth-badge.web {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.ag-auth-badge.apikey {
+  color: var(--fg-secondary);
+  background: var(--btn-ghost-bg);
+}
 /* 历史会话列表：常驻在工具栏下方，限高可滚动，不挤压对话区 */
 .ag-history {
   flex: 0 0 auto;
@@ -926,7 +950,10 @@ body.sidebar-resizing .sidebar-resizer-grip {
   color: var(--fg-secondary);
   background: var(--btn-ghost-bg);
   border-bottom: 1px solid var(--surface-head-border);
+  cursor: pointer;
+  -webkit-app-region: no-drag;
 }
+.ag-history-head:hover { background: var(--btn-ghost-hover-bg); }
 .ag-history-count { opacity: 0.75; }
 /* 标题栏右侧：数量 + 收起/展开按钮 */
 .ag-history-head-right {

@@ -69,7 +69,10 @@
     newBtn.title = '新建对话';
     const setBtn = h('button', 'ag-btn', '设置');
     setBtn.title = '接口与模型设置';
-    toolbar.append(newBtn, setBtn);
+    // 常驻状态标识：当前登录方式（API Key / 网页端），不用打开设置就能看到。
+    const authBadge = h('span', 'ag-auth-badge apikey', 'API Key');
+    authBadge.title = '当前登录方式：API Key（点「设置」切换）';
+    toolbar.append(newBtn, setBtn, authBadge);
     root.appendChild(toolbar);
 
     // 历史会话列表（常驻可见）：替代原下拉框，每条显示标题 / 相对时间 / 摘要。
@@ -281,7 +284,7 @@
     root.appendChild(composer);
 
     Object.assign(el, {
-      toolbar, newBtn, setBtn, history, historyCount, historyList,
+      toolbar, newBtn, setBtn, authBadge, history, historyHead, historyCount, historyList,
       historyToggle, historyHeadRight,
       config, modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
       webLoginBtn, webProbeBtn, webLogoutBtn,
@@ -957,12 +960,26 @@
     return el.modeSel && el.modeSel.value === 'web' ? 'web' : 'apikey';
   }
 
+  /** 把工具栏的状态标识同步为当前登录方式。 */
+  function syncAuthBadge() {
+    if (!el.authBadge) return;
+    const isWeb = currentAuthMode() === 'web';
+    el.authBadge.textContent = isWeb ? '网页端' : 'API Key';
+    el.authBadge.classList.toggle('web', isWeb);
+    el.authBadge.classList.toggle('apikey', !isWeb);
+    el.authBadge.title = isWeb
+      ? '当前登录方式：网页端登录（点「设置」切换）'
+      : '当前登录方式：API Key（点「设置」切换）';
+    el.authBadge.setAttribute('aria-label', el.authBadge.title);
+  }
+
   /** 切换登录方式面板；persist=true 时把选择写进配置文件。 */
   function applyAuthMode(mode, persist) {
     const isWeb = mode === 'web';
     el.modeSel.value = isWeb ? 'web' : 'apikey';
     el.apiPane.classList.toggle('hidden', isWeb);
     el.webPane.classList.toggle('hidden', !isWeb);
+    syncAuthBadge();
     if (persist && api.agentConfigSet) {
       api.agentConfigSet({ authMode: isWeb ? 'web' : 'apikey' }).catch(() => {});
     }
@@ -1144,9 +1161,9 @@
       renderSessions();
       renderWelcome();
     });
-    // 右上角「收起/展开」按钮：只切换列表显隐，不影响当前会话与消息。
-    el.historyToggle.addEventListener('click', (e) => {
-      e.stopPropagation();
+    // 整个标题栏（含右侧图标）都可切换显隐；图标按钮的 click 会冒泡到这里，
+    // 因此只在父级监听一次，避免点图标时切换两下。
+    el.historyHead.addEventListener('click', () => {
       setHistoryCollapsed(!historyCollapsed);
     });
     el.historyList.addEventListener('click', (e) => {
@@ -1492,6 +1509,7 @@
   buildDom();
   wire();
   syncAdvancedUi();
+  syncAuthBadge();
   syncSendState();
   // 恢复上次的历史列表收起状态（默认展开）。
   try {
