@@ -173,8 +173,23 @@ async function main() {
     if (decision === 'stop') {
       await js("window.electronAPI.agentStop(" + JSON.stringify(id) + ")");
     } else {
-      await js("window.electronAPI.agentApprovalResponse(" +
-        JSON.stringify(approval.token) + ", " + (decision === 'allow' ? 'true' : 'false') + ")");
+      // 像真实用户一样点卡片上的按钮：只有走点击，卡片才会进入
+      // 「已允许，正在执行…」的中间态，才能验证它之后会不会被收尾。
+      // 以前这里直接调 IPC，卡片停在「已允许」没人发现。
+      const idx = decision === 'allow' ? 0 : 1;
+      const clicked = await js("(() => {\n" +
+        "  const cards = Array.from(document.querySelectorAll('#sidebar-body .ag-approval'));\n" +
+        "  const card = cards[cards.length - 1];\n" +
+        "  if (!card) return false;\n" +
+        "  const btn = card.querySelectorAll('.ag-approval-actions button')[" + idx + "];\n" +
+        "  if (!btn) return false;\n" +
+        "  btn.click();\n" +
+        "  return true;\n" +
+        "})()");
+      if (!clicked) {
+        await js("window.electronAPI.agentApprovalResponse(" +
+          JSON.stringify(approval.token) + ", " + (decision === 'allow' ? 'true' : 'false') + ")");
+      }
     }
     let events = [];
     for (let i = 0; i < 120; i++) {
@@ -182,7 +197,20 @@ async function main() {
       events = await js('window.__apprEvents.slice()');
       if (events.some((e) => e.type === 'done' || e.type === 'error' || e.type === 'cancelled')) break;
     }
-    return { id, approval, events };
+    // 卡片最终文案：done 之后 finishStream 还要等 Markdown 渲染，轮询几次再读。
+    let cardText = '';
+    for (let i = 0; i < 30; i++) {
+      cardText = await js("(() => {\n" +
+        "  const cards = Array.from(document.querySelectorAll('#sidebar-body .ag-approval'));\n" +
+        "  const card = cards[cards.length - 1];\n" +
+        "  if (!card) return '';\n" +
+        "  const a = card.querySelector('.ag-approval-actions');\n" +
+        "  return a ? (a.textContent || '') : '';\n" +
+        "})()");
+      if (cardText && !cardText.includes('正在执行') && cardText !== '允许拒绝') break;
+      await wait(100);
+    }
+    return { id, approval, events, cardText };
   }
 
   // A. 允许：工具应执行
@@ -193,6 +221,7 @@ async function main() {
   if (!aResult || !aResult.approved) fails.push('允许路径：未收到批准回执');
   if (!aTool || !aTool.ok) fails.push('允许路径：工具应执行成功 → ' + aTypes.join(','));
   if (!aTypes.includes('done')) fails.push('允许路径：未收到 done');
+  if (a.cardText !== '已执行') fails.push('允许路径：卡片应停在「已执行」，实际「' + a.cardText + '」');
 
   // B. 拒绝：工具不应执行，且模型收到拒绝说明
   const b = await ask('SAVECASE 保存这段文字', 'deny');
@@ -203,6 +232,7 @@ async function main() {
   if (!bTool || bTool.ok) fails.push('拒绝路径：工具不应执行 → ' + bTypes.join(','));
   if (bTool && !String(bTool.detail).includes('拒绝')) fails.push('拒绝路径：detail 应说明已拒绝 → ' + bTool.detail);
   if (!bTypes.includes('done')) fails.push('拒绝路径：未收到 done');
+  if (b.cardText !== '已拒绝') fails.push('拒绝路径：卡片应停在「已拒绝」，实际「' + b.cardText + '」');
 
   // C. 停止：审批应立即取消，不执行工具
   const c = await ask('CANCELCASE 打开另一个网址', 'stop');
@@ -212,6 +242,11 @@ async function main() {
   if (cResult && cResult.approved) fails.push('取消路径：回执不应为批准');
   if (cTool) fails.push('取消路径：不应执行工具 → ' + cTypes.join(','));
   if (!cTypes.includes('cancelled')) fails.push('取消路径：未收到 cancelled → ' + cTypes.join(','));
+  // 取消路径的卡片可能先被 approval-result 收成「已取消」，也可能先被
+  // finishStream 收成「本轮已结束，未执行」——两种都算收尾，唯独不能停在可点击/执行中。
+  if (!c.cardText || c.cardText.includes('正在执行') || c.cardText === '允许拒绝') {
+    fails.push('取消路径：卡片未收尾，实际「' + c.cardText + '」');
+  }
 
   finish({
     pass: fails.length === 0,
@@ -220,6 +255,7 @@ async function main() {
     denyTypes: bTypes,
     cancelTypes: cTypes,
     denyDetail: bTool && bTool.detail,
+    cardTexts: { allow: a.cardText, deny: b.cardText, cancel: c.cardText },
     seenTexts,
     sentStates,
     shot: shotPath || undefined

@@ -320,25 +320,38 @@
     el.messages.appendChild(wrap);
     el.messages.scrollTop = el.messages.scrollHeight;
 
-    let settled = false;
-    const answer = (approved, label) => {
-      if (settled) return;
-      settled = true;
+    // 两个标志必须分开，缺一不可：
+    //   answered —— 用户点过按钮，只允许回传一次（防重复 IPC）；
+    //   closed   —— 卡片已有最终结论，之后的更新一律忽略。
+    // 以前只有一个 settled，用户一点「允许」就置位，主进程回传的
+    // approval-result 和本轮结束时 finishStream 的收尾都被它挡掉，
+    // 卡片永远停在「已允许，正在执行…」，看上去就像卡在写文件。
+    let answered = false;
+    let closed = false;
+    const show = (label) => {
       allowBtn.disabled = true;
       denyBtn.disabled = true;
       actions.textContent = label;
+    };
+    const answer = (approved, label) => {
+      if (answered || closed) return;
+      answered = true;
+      show(label);
       if (api.agentApprovalResponse) api.agentApprovalResponse(ev.token, approved);
+    };
+    // 主进程回传（拒绝/超时/取消）与工具结果都走这里；final=true 表示结论已定。
+    const settle = (label, final) => {
+      if (closed) return;
+      show(label);
+      if (final) {
+        closed = true;
+        pendingApprovalCards.delete(ev.token);
+      }
     };
     allowBtn.addEventListener('click', () => answer(true, '已允许，正在执行…'));
     denyBtn.addEventListener('click', () => answer(false, '已拒绝'));
-    // 主进程回传结果（含超时/取消）时同步按钮态，避免界面停在可点击状态。
-    pendingApprovalCards.set(ev.token, { allowBtn, denyBtn, actions, settle: (label) => {
-      if (settled) return;
-      settled = true;
-      allowBtn.disabled = true;
-      denyBtn.disabled = true;
-      actions.textContent = label;
-    } });
+    // awaiting：已批准、正在等工具结果（tool 事件不带 token，靠它来认领）。
+    pendingApprovalCards.set(ev.token, { name: String(ev.name || ''), awaiting: false, settle });
     return wrap;
   }
 
@@ -652,8 +665,11 @@
   function finishStream() {
     streamingId = '';
     answerEl = null;
-    // 一轮结束：未回传的确认卡片统一置灰，避免按钮留在可点击状态误导用户。
-    for (const card of pendingApprovalCards.values()) card.settle('本轮已结束，未执行');
+    // 一轮结束：还没结论的确认卡片统一收尾，避免按钮留在可点击状态误导用户。
+    // 已批准但没等到工具结果的不能写「未执行」——工具可能已经跑完了。
+    for (const card of pendingApprovalCards.values()) {
+      card.settle(card.awaiting ? '已允许，本轮已结束' : '本轮已结束，未执行', true);
+    }
     pendingApprovalCards.clear();
     el.sendBtn.classList.remove('hidden');
     el.stopBtn.classList.add('hidden');
@@ -824,14 +840,28 @@
     } else if (ev.type === 'approval-result') {
       const card = pendingApprovalCards.get(ev.token);
       if (card) {
-        card.settle(ev.approved ? '已允许' :
-          ev.reason === 'timeout' ? '等待超时，已取消' :
-          ev.reason === 'cancelled' ? '已取消' : '已拒绝');
-        pendingApprovalCards.delete(ev.token);
+        if (ev.approved) {
+          // 批准 ≠ 完成：工具此刻才开始执行。卡片留在待定表里，
+          // 等随后的 tool 事件给出最终结论，否则会一直停在「正在执行」。
+          card.awaiting = true;
+          card.settle('已允许，正在执行…', false);
+        } else {
+          card.settle(ev.reason === 'timeout' ? '等待超时，已取消' :
+            ev.reason === 'cancelled' ? '已取消' : '已拒绝', true);
+        }
       }
     } else if (ev.type === 'tool') {
       note((ev.ok ? '工具 ' : '工具失败 ') + (ev.name || '') + '：' +
         String(ev.detail || '').replace(/\s+/g, ' ').slice(0, 80), 'muted');
+      // 工具结果到了：把还在等结果的那张确认卡片收尾。tool 事件不带 token，
+      // 但审批与工具执行是串行的，优先按工具名认领，退而取最早的一张。
+      let waiting = null;
+      for (const c of pendingApprovalCards.values()) {
+        if (!c.awaiting) continue;
+        if (c.name && ev.name && c.name === ev.name) { waiting = c; break; }
+        if (!waiting) waiting = c;
+      }
+      if (waiting) waiting.settle(ev.ok ? '已执行' : '执行失败', true);
     } else if (ev.type === 'done') {
       const text = ev.text || '';
       htmlOf(text).then((html) => {
