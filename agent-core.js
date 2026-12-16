@@ -880,46 +880,62 @@ async function handleWebTurn(win, payload) {
     aborted: false,
     timer: null,
     delegateCount: 0,
-    approvals: new Map(),
+    // 审批等待用的是 Set（requestApproval 里是 .add / .delete）：
+    // 建成 Map 会在第一次弹确认卡片时直接抛「ctrl.approvals.add is not a function」。
+    approvals: new Set(),
     abortHooks: new Set()
   };
+  // 登记到 activeRequests：点「停止」或退出时才能把正在等待的确认立刻取消，
+  // 否则会一直挂到审批超时。
+  activeRequests.set(requestId, ctrl);
   const results = [];
-  for (const call of calls) {
-    const checked = P.parseToolArguments(call.name, JSON.stringify(call.args || {}));
-    let toolResult;
-    if (!checked.ok) {
-      toolResult = { ok: false, error: checked.error };
-    } else {
-      let approval = { approved: true };
-      if (P.toolNeedsApproval(call.name)) {
-        const request = P.makeApprovalRequest(requestId, 'web_' + Date.now().toString(36), call.name, checked.args);
-        approval = await requestApproval(ctrl, request, requestId);
-        emit(ctrl, {
-          type: 'approval-result', requestId, token: request.token,
-          approved: !!approval.approved, reason: approval.reason || ''
-        });
-      }
-      if (!approval.approved) {
-        const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
-          : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
-        toolResult = { ok: false, error: why };
+  try {
+    for (const call of calls) {
+      if (ctrl.aborted) break;
+      const checked = P.parseToolArguments(call.name, JSON.stringify(call.args || {}));
+      let toolResult;
+      if (!checked.ok) {
+        toolResult = { ok: false, error: checked.error };
       } else {
-        try {
-          toolResult = await executeTool(call.name, checked.args, ctrl);
-        } catch (e) {
-          toolResult = { ok: false, error: (e && e.message) || String(e) };
+        let approval = { approved: true };
+        if (P.toolNeedsApproval(call.name)) {
+          const request = P.makeApprovalRequest(requestId, 'web_' + Date.now().toString(36), call.name, checked.args);
+          approval = await requestApproval(ctrl, request, requestId);
+          emit(ctrl, {
+            type: 'approval-result', requestId, token: request.token,
+            approved: !!approval.approved, reason: approval.reason || ''
+          });
+        }
+        if (!approval.approved) {
+          const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
+            : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
+          toolResult = { ok: false, error: why };
+        } else {
+          try {
+            toolResult = await executeTool(call.name, checked.args, ctrl);
+          } catch (e) {
+            toolResult = { ok: false, error: (e && e.message) || String(e) };
+          }
         }
       }
+      const detail = toolResult.ok
+        ? (call.name === 'read_current_page'
+          ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
+          : '已执行')
+        : (toolResult.error || '执行失败');
+      emit(ctrl, { type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail });
+      results.push({ name: call.name, ok: !!toolResult.ok, content: toolResult });
     }
-    const detail = toolResult.ok
-      ? (call.name === 'read_current_page'
-        ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
-        : '已执行')
-      : (toolResult.error || '执行失败');
-    emit(ctrl, { type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail });
-    results.push({ name: call.name, ok: !!toolResult.ok, content: toolResult });
+    return {
+      ok: true,
+      final: false,
+      aborted: !!ctrl.aborted,
+      results,
+      text: P.formatWebToolResults(results)
+    };
+  } finally {
+    activeRequests.delete(requestId);
   }
-  return { ok: true, final: false, results, text: P.formatWebToolResults(results) };
 }
 
 // ---------- 工具白名单执行 ----------

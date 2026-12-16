@@ -1159,6 +1159,12 @@
         finishStream();
         return;
       }
+      // 用户点了「停止」：主进程把正在等待的确认按取消处理，这一轮直接收场。
+      if (turn.aborted) {
+        if (answerEl) answerEl.textContent = '已取消。';
+        finishStream();
+        return;
+      }
       if (turn.final) {
         // 模型可能用了网页自带的功能（DeepSeek 网页端会先回一句「读取当前网页内容」），
         // 那既不是最终答案也没调用我们的工具 —— 纠正一次，让它按协议输出工具块。
@@ -1469,6 +1475,8 @@
       if (currentAuthMode() === 'web') {
         const host = window.mbAgentHost;
         if (host && host.webChat) host.webChat.abort(el.providerSel.value);
+        // 主进程里可能正卡在工具确认卡片上：一并通知，否则会一直挂到审批超时。
+        if (api.agentStop) api.agentStop(streamingId);
         return;
       }
       if (!api.agentStop) return;

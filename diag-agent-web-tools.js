@@ -10,6 +10,9 @@
  * 第二题换成 DeepSeek 网页端现在的 SSE 格式（data: {"v":"片段"} 增量 + 状态事件收尾），
  * 并且故意让 DOM 渲染成另一段文字：最终答案必须来自网络 hook，一旦退回 DOM 兜底就会失败。
  *
+ * 第三题走副作用工具（save_text_clip）：必须弹确认卡片，点「允许」后才执行 ——
+ * 网页端这条链路上的审批等待和 API 模式不是同一套控制器，容易在这里炸。
+ *
  * 用法：electron --disable-gpu --no-sandbox diag-agent-web-tools.js
  */
 const { app, BrowserWindow } = require('electron');
@@ -56,8 +59,13 @@ const CHAT_PAGE = [
   "      ta.value = \"\";",
   "      if (q.indexOf(\"新格式\") >= 0) useNew = true;",
   "      var answer;",
-  "      if (q.indexOf(\"工具：read_current_page\") >= 0) {",
-  "        answer = useNew ? \"最终回答（新格式）：我已经读到当前页了。\" : \"最终回答：我已经读到当前页了。\";",
+  "      if (q.indexOf(\"工具：read_current_page\") >= 0 || q.indexOf(\"工具：save_text_clip\") >= 0) {",
+  "        if (q.indexOf(\"save_text_clip\") >= 0) answer = \"最终回答（确认）：已经存好了。\";",
+  "        else if (useNew) answer = \"最终回答（新格式）：我已经读到当前页了。\";",
+  "        else answer = \"最终回答：我已经读到当前页了。\";",
+  "      } else if (q.indexOf(\"存成收藏\") >= 0) {",
+  "        answer = BT + \"minibrowser_tool\" + NL +",
+  "          JSON.stringify({ name: \"save_text_clip\", arguments: { text: \"测试收藏内容\", title: \"示例\", url: \"https://example.com/\" } }) + NL + BT;",
   "      } else {",
   "        answer = BT + \"minibrowser_tool\" + NL +",
   "          JSON.stringify({ name: \"read_current_page\", arguments: {} }) + NL + BT;",
@@ -148,6 +156,7 @@ async function main() {
 
   const snapJs = "(function(){const msgs=[...document.querySelectorAll('#sidebar-body .ag-msg.assistant .ag-msg-body')];const last=msgs.length?msgs[msgs.length-1]:null;const notes=[...document.querySelectorAll('#sidebar-body .ag-note')].map(n=>n.textContent).join(' | ');return { answer: last ? last.textContent : '', notes: notes };})()";
   const clickJs = "(function(){const b=document.querySelector('#sidebar-body .ag-send-btn'); if(b) b.click(); return true;})()";
+  const approveJs = "(function(){const b=document.querySelector('#sidebar-body .ag-approval .ag-btn.primary'); if(b && !b.disabled){ b.click(); return true; } return false;})()";
 
   const ask = async (question) => {
     const fillJs = [
@@ -220,6 +229,20 @@ async function main() {
 
   const s2 = await waitSession('最终回答（新格式）');
   check('新格式对话同样落盘', s2.body.indexOf('最终回答（新格式）') >= 0, s2.body.slice(0, 200));
+
+  // 第三题：副作用工具必须弹确认卡片，点「允许」后才执行
+  await ask('请把这段文字存成收藏');
+  let approved = false;
+  for (let i = 0; i < 40; i++) {
+    await wait(500);
+    approved = await js(approveJs);
+    if (approved) break;
+  }
+  check('网页端副作用工具弹出确认卡片', !!approved, 'approved=' + approved);
+  const r3 = await waitAnswer('最终回答（确认）', 80);
+  log('step3: answer=' + JSON.stringify(r3.answer) + ' notes=' + JSON.stringify(r3.notes));
+  check('确认后工具被执行', r3.notes.indexOf('save_text_clip') >= 0, JSON.stringify(r3.notes));
+  check('确认后最终答案回到面板', r3.answer.indexOf('最终回答（确认）') >= 0, JSON.stringify(r3.answer));
 
   // 留一张侧边栏截图：工具记录 + 最终回答
   try {
