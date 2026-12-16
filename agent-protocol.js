@@ -605,33 +605,135 @@ function validateConfigPatch(patch, current) {
 const WEB_TOOL_BLOCK_LANG = 'minibrowser_tool';
 
 /**
+ * 扫描文本里所有「像工具调用」的 JSON 对象。
+ * 只关心带 name / tool 字段的对象，其余一律跳过；命中后跳过对象内部，
+ * 免得 arguments 子对象被重复匹配。
+ */
+function scanJsonObjects(text) {
+  const s = String(text || '');
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s.charAt(i) !== '{') continue;
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let end = -1;
+    for (let j = i; j < s.length; j++) {
+      const ch = s.charAt(j);
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === '{') { depth++; continue; }
+      if (ch === '}') {
+        depth--;
+        if (depth === 0) { end = j; break; }
+      }
+    }
+    if (end < 0) break;
+    const raw = s.slice(i, end + 1);
+    let obj = null;
+    try { obj = JSON.parse(raw); } catch (_) { obj = null; }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      const nm = obj.name || obj.tool;
+      if (typeof nm === 'string' && nm.trim()) {
+        out.push({ obj: obj, start: i, end: end + 1 });
+        i = end;
+        continue;
+      }
+    }
+    // 不是工具调用对象：继续往里找（工具块可能嵌在更大的 JSON 里）
+  }
+  return out;
+}
+
+/** 把一个 JSON 对象转成工具调用；工具名不在白名单就返回 null。 */
+function toWebToolCall(c) {
+  const obj = (c && c.obj) || null;
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const name = String(obj.name || obj.tool || '').trim();
+  if (!name) return null;
+  // 只认白名单里的工具名：提示词里带着工具块格式示例，模型把提示词复述回来时，
+  // 里面的 {"name":"工具名"} 会被误当成真调用。
+  if (!ALLOWED_TOOLS.has(name) && !MCP.parseMcpToolName(name)) return null;
+  let args = obj.arguments;
+  if (args == null) args = obj.args;
+  if (args == null) args = obj.parameters;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch (_) { args = {}; }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+  return { name: name, args: args, start: c.start, end: c.end };
+}
+
+/**
  * 从网页端回复里抽取工具调用块。
- * 格式：三个反引号 + minibrowser_tool + 一行 JSON。
- * 解析不出来就当普通文本 —— 模型没调用工具时本来就不该有这些块。
+ *
+ * 网页端回复有三种形态，都得认出来：
+ *   1. 原始 markdown 围栏：三个反引号 + minibrowser_tool + JSON
+ *   2. 网页已渲染的代码块组件：语言标签单独一行 + 「复制」「下载」按钮 + 代码文本
+ *      （网页的 markdown 渲染器把围栏吃掉了，DOM 里只剩这些）
+ *   3. 裸 JSON：围栏和语言标签都没了，只剩一个 JSON 对象
+ *
+ * 防误触靠「工具名必须在白名单」：提示词里带着格式示例，模型把示例复述回来时
+ * 里面的 {"name":"工具名"} 不是白名单工具，不会被当成真调用。
  */
 function extractWebToolCalls(text) {
-  const out = [];
   const s = String(text || '');
-  const fence = new RegExp('```' + WEB_TOOL_BLOCK_LANG + '[ \\t]*\\r?\\n?([\\s\\S]*?)```', 'g');
-  let m;
-  while ((m = fence.exec(s)) !== null) {
-    const body = String(m[1] || '').trim();
-    if (!body) continue;
-    let obj = null;
-    try { obj = JSON.parse(body); } catch (_) { obj = null; }
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
-    const name = String(obj.name || obj.tool || '').trim();
-    if (!name) continue;
-    // 只认白名单里的工具名：提示词里带着工具块格式示例，模型把提示词复述回来时，
-    // 里面的 {"name":"工具名"} 会被误当成真调用。
-    if (!ALLOWED_TOOLS.has(name) && !MCP.parseMcpToolName(name)) continue;
-    let args = obj.arguments;
-    if (args == null) args = obj.args;
-    if (typeof args === 'string') {
-      try { args = JSON.parse(args); } catch (_) { args = {}; }
+  if (!s) return [];
+  const hits = [];
+
+  // (1) 围栏块：```minibrowser_tool ... ``` 或 ~~~minibrowser_tool ... ~~~
+  const marks = ['```', '~~~'];
+  for (let k = 0; k < marks.length; k++) {
+    const mk = marks[k];
+    const re = new RegExp(mk + '[ \\t]*' + WEB_TOOL_BLOCK_LANG + '[ \\t]*\\r?\\n?([\\s\\S]*?)' + mk, 'gi');
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const body = String(m[1] || '');
+      if (!body.trim()) continue;
+      // 正文在整段匹配里的起点（围栏部分在正文之前）
+      const base = m.index + m[0].length - body.length - mk.length;
+      for (const c of scanJsonObjects(body)) {
+        const call = toWebToolCall(c);
+        if (call) hits.push({ name: call.name, args: call.args, start: base + c.start, end: base + c.end });
+      }
     }
-    if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
-    out.push({ name, args });
+  }
+
+  // (2) 网页渲染形态：语言标签单独成行，后面跟着代码文本（可能夹着按钮文字）
+  const labelRe = new RegExp('^[ \\t]*' + WEB_TOOL_BLOCK_LANG + '[ \\t]*$', 'gim');
+  let lm;
+  while ((lm = labelRe.exec(s)) !== null) {
+    const from = lm.index + lm[0].length;
+    const rest = s.slice(from, from + 4000);
+    for (const c of scanJsonObjects(rest)) {
+      const call = toWebToolCall(c);
+      if (call) hits.push({ name: call.name, args: call.args, start: from + c.start, end: from + c.end });
+    }
+  }
+
+  // (3) 兜底：整段里的裸 JSON（围栏和语言标签都丢了）
+  for (const c of scanJsonObjects(s)) {
+    const call = toWebToolCall(c);
+    if (call) hits.push({ name: call.name, args: call.args, start: c.start, end: c.end });
+  }
+
+  // 同一段文本只算一次（围栏块和裸 JSON 会指向同一个对象）
+  hits.sort((a, b) => a.start - b.start || (b.end - a.end));
+  const out = [];
+  const used = [];
+  for (const h of hits) {
+    let overlap = false;
+    for (const u of used) {
+      if (h.start < u.end && u.start < h.end) { overlap = true; break; }
+    }
+    if (overlap) continue;
+    used.push({ start: h.start, end: h.end });
+    out.push({ name: h.name, args: h.args });
   }
   return out;
 }
@@ -757,6 +859,7 @@ module.exports = {
   allToolDefinitions,
   buildSystemPrompt,
   extractWebToolCalls,
+  scanJsonObjects,
   buildWebToolPrompt,
   formatWebToolResults,
   WEB_TOOL_BLOCK_LANG,

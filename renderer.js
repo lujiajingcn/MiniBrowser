@@ -5699,7 +5699,14 @@ function getWebChatSession(providerId) {
     'pointer-events:none!important;z-index:-1!important;';
   const sess = { provider, wv, url: provider.url, ready: false, error: '', aborted: false };
   webChatSessions.set(providerId, sess);
-  const markReady = () => { sess.ready = true; sess.error = ''; };
+  const markReady = () => {
+    sess.ready = true;
+    sess.error = '';
+    // 页面重新加载后，之前注入的网络 hook 会被新文档冲掉，必须重新装。
+    // 不重置的话 sess.hooked 一直是 true，installWebHook 直接跳过，
+    // 回复就只剩 DOM 兜底 —— 而网页端渲染后的代码块已经没有原始围栏了。
+    sess.hooked = false;
+  };
   wv.addEventListener('dom-ready', markReady);
   wv.addEventListener('did-finish-load', markReady);
   wv.addEventListener('did-fail-load', (e) => {
@@ -5819,9 +5826,22 @@ async function webChatFill(sess, providerId, text) {
 
 /** 注入网络拦截 hook：网页跳转会把它清掉，所以每次加载后都要重装。 */
 async function installWebHook(sess) {
-  if (sess.hooked) return true;
   const P = webProviders();
   if (!P) return false;
+  // 先确认 hook 是否还活着：网页跳转（SPA 整页刷新、登录回跳）会把注入的脚本冲掉，
+  // 光看 sess.hooked 标志会以为 hook 还在，结果永远收不到原始回复。
+  let alive = false;
+  try {
+    const r = await webExec(sess.wv, '!!(window.__mbWebChat && window.__mbWebChat.reset)', 5000);
+    alive = !!(r && !r.__timeout && r === true);
+  } catch (e) {
+    alive = false;
+  }
+  if (alive) {
+    sess.hooked = true;
+    return true;
+  }
+  sess.hooked = false;
   try {
     await webExec(sess.wv, P.buildHookSource(), 8000);
     sess.hooked = true;

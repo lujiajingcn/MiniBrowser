@@ -100,6 +100,7 @@
    * 拿不到本模块作用域，必须自包含。
    */
   function guestRun(cfg, mode, arg) {
+    const FENCE = String.fromCharCode(96, 96, 96);
     function isVisible(n) {
       let r = null;
       try { r = n.getBoundingClientRect(); } catch (e) { return false; }
@@ -217,6 +218,40 @@
       return bestScore > 0 ? best : null;
     }
 
+    // 代码块里的原始代码（网页渲染后 <pre> 里通常还包着 <code>）。
+    function codeBlockBody(pre) {
+      let code = null;
+      try { code = pre.querySelector('code'); } catch (e) { code = null; }
+      const src = code || pre;
+      let t = String((src && src.textContent) || '').replace(/\r/g, '');
+      t = t.replace(/^\n+/, '').replace(/\n+$/, '');
+      return t;
+    }
+
+    // 代码块的语言标签：<code class="language-xxx">，或组件头部的语言名。
+    function codeBlockLang(pre) {
+      let lang = '';
+      try {
+        const code = pre.querySelector('code');
+        if (code) {
+          const m = String(code.className || '').match(/language-([A-Za-z0-9_+#.-]+)/);
+          if (m) lang = m[1];
+        }
+      } catch (e) { lang = ''; }
+      if (!lang) {
+        let nodes = [];
+        try {
+          const scope = pre.parentNode || pre;
+          nodes = Array.prototype.slice.call(scope.querySelectorAll('[class*="lang"],[class*="Lang"]'));
+        } catch (e) { nodes = []; }
+        for (const n of nodes) {
+          const t = String(n.textContent || '').trim();
+          if (t && t.length <= 24 && /^[A-Za-z0-9_+#.-]+$/.test(t)) { lang = t; break; }
+        }
+      }
+      return lang;
+    }
+
     // 取元素的可读正文：剔除脚本、样式与「深度思考」折叠块。
     function extractText(node) {
       let clone = null;
@@ -224,8 +259,9 @@
       if (!clone) return String(node.innerText || node.textContent || '').trim();
       let bad = [];
       try {
+        // button 是网页自己的控件（代码块的「复制」「下载」），不是回答内容
         bad = Array.prototype.slice.call(
-          clone.querySelectorAll('script,style,noscript,template,[class*="thinking"],[class*="reasoning"],[class*="思考"]')
+          clone.querySelectorAll('script,style,noscript,template,button,[role="button"],[class*="thinking"],[class*="reasoning"],[class*="思考"]')
         );
       } catch (e) { bad = []; }
       for (let i = 0; i < bad.length; i++) {
@@ -236,7 +272,14 @@
         if (n.nodeType === 3) { out.push(n.nodeValue); return; }
         if (n.nodeType !== 1) return;
         const tag = n.tagName;
-        const block = /^(P|DIV|LI|H1|H2|H3|H4|H5|H6|TR|UL|OL|BLOCKQUOTE|PRE|SECTION|ARTICLE|HEADER)$/.test(tag);
+        if (tag === 'PRE') {
+          // 网页端把三个反引号的围栏渲染成了组件，DOM 里只剩代码文本，
+          // 围栏没了就认不出工具块 —— 这里还原成带围栏的 markdown。
+          const body = codeBlockBody(n);
+          if (body) out.push('\n' + FENCE + codeBlockLang(n) + '\n' + body + '\n' + FENCE + '\n');
+          return;
+        }
+        const block = /^(P|DIV|LI|H1|H2|H3|H4|H5|H6|TR|UL|OL|BLOCKQUOTE|SECTION|ARTICLE|HEADER)$/.test(tag);
         if (block && out.length) out.push('\n');
         for (let i = 0; i < n.childNodes.length; i++) walk(n.childNodes[i]);
         if (block) out.push('\n');

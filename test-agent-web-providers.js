@@ -434,4 +434,27 @@ test('hook 源码：语法合法且带状态容器与复位入口', () => {
   assert.ok(src.indexOf('reset') >= 0);
 });
 
+test('读回答：网页已渲染的代码块会还原成围栏形式（工具块才认得出）', () => {
+  const code = decorate(mkEl('code', {
+    className: 'language-minibrowser_tool',
+    children: ['{"name": "read_current_page", "arguments": {}}']
+  }));
+  const pre = decorate(mkEl('pre', { children: [code] }));
+  const head = decorate(mkEl('div', {
+    className: 'code-head',
+    children: [
+      decorate(mkEl('span', { className: 'code-lang', children: ['minibrowser_tool'] })),
+      decorate(mkEl('button', { children: ['复制'] })),
+      decorate(mkEl('button', { children: ['下载'] }))
+    ]
+  }));
+  const answer = decorate(mkEl('div', { className: 'ds-markdown', children: [head, pre] }));
+  const r = runGuest('deepseek', 'read', '问题', [answer]);
+  const FENCE = String.fromCharCode(96, 96, 96);
+  assert.ok(r.text.indexOf(FENCE + 'minibrowser_tool') >= 0, '代码块没有还原出围栏：' + r.text);
+  assert.ok(r.text.indexOf('{"name": "read_current_page"') >= 0, '代码内容丢失：' + r.text);
+  // 网页自己的「复制」「下载」按钮不是回答内容
+  assert.equal(r.text.indexOf('复制'), -1, '按钮文字混进正文：' + r.text);
+  assert.equal(r.text.indexOf('下载'), -1, '按钮文字混进正文：' + r.text);
+});
 console.log('[agent-web-providers] 通过 ' + passed + ' 项');

@@ -245,6 +245,39 @@ test('网页端：formatWebToolResults 拼出可回传的结果文本', () => {
   assert.ok(s.includes('用户已拒绝执行该工具'));
 });
 
+test('网页端：网页已渲染的代码块（语言标签 + 复制/下载按钮）也能解析出工具调用', () => {
+  // 网页的 markdown 渲染器把围栏吃掉了，DOM 里只剩这些
+  const rendered = 'minibrowser_tool' + '\n\n' + '复制' + '\n\n' + '下载' + '\n\n'
+    + '{"name": "read_current_page", "arguments": {"neighbors": 0}}';
+  const calls = P.extractWebToolCalls(rendered);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'read_current_page');
+  assert.equal(calls[0].args.neighbors, 0);
+});
+
+test('网页端：裸 JSON（围栏和语言标签都丢了）也能解析出工具调用', () => {
+  const bare = '{"name": "read_current_page", "arguments": {"neighbors": 0}}';
+  const calls = P.extractWebToolCalls(bare);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'read_current_page');
+  assert.equal(calls[0].args.neighbors, 0);
+  // 围栏形态和裸 JSON 指向同一段文本时只算一次
+  const both = 'minibrowser_tool' + '\n' + '```minibrowser_tool' + '\n'
+    + '{"name": "read_current_page", "arguments": {}}' + '\n```';
+  assert.equal(P.extractWebToolCalls(both).length, 1);
+});
+
+test('网页端：工具块被截断（没有收尾围栏）仍能解析', () => {
+  const cut = '```minibrowser_tool' + '\n' + '{"name": "read_current_page", "arguments": {}}';
+  const calls = P.extractWebToolCalls(cut);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'read_current_page');
+});
+
+test('网页端：渲染形态里的非白名单工具名同样不触发', () => {
+  const rendered = 'minibrowser_tool' + '\n\n' + '复制' + '\n\n' + '{"name": "rm_rf", "arguments": {}}';
+  assert.equal(P.extractWebToolCalls(rendered).length, 0);
+});
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }
