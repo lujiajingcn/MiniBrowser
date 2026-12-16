@@ -33,6 +33,8 @@ const DELEGATE_TIMEOUT_MS = 60000;
 const STREAM_TIMEOUT_MS = 120000;
 const TEST_TIMEOUT_MS = 20000;
 const CONTEXT_TIMEOUT_MS = 20000;
+// 搜索结果由渲染层隐藏 webview 读取（其内部已有 12 秒超时），主进程留一点余量。
+const SEARCH_TIMEOUT_MS = 16000;
 const TITLE_TIMEOUT_MS = 15000;
 const TITLE_MAX_CHARS = 24;
 const TITLE_BACKFILL_BATCH = 12;
@@ -41,6 +43,7 @@ let configCache = null;
 let mcpClient = null; // 三期：MCP server 客户端（延迟创建，退出时 shutdown）
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
+const pendingSearches = new Map(); // token -> { finish }，等待渲染层隐藏读取搜索结果
 const pendingApprovals = new Map(); // token -> { finish }，等待中的工具审批
 const titlingInFlight = new Set(); // 正在生成标题的 session id，避免重复请求模型
 let titleBackfillRunning = false;
@@ -432,6 +435,52 @@ function requestRendererContext(win) {
 }
 
 /**
+ * 请求渲染层用隐藏 webview 读取必应搜索结果正文。
+ * 不再打开可见标签页：既保住用户当前浏览位置，也把搜索结果真正交给模型，
+ * 避免过去「开了标签却只回一个 URL、模型只能凭记忆回答」的问题。
+ */
+function requestRendererSearch(ctrl, query) {
+  const q = String(query || '').trim();
+  const url = 'https://www.bing.com/search?q=' + encodeURIComponent(q);
+  return new Promise((resolve) => {
+    const token = 'search-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+    let done = false;
+    const onAbort = () => finish({ ok: false, error: '搜索已取消', query: q, url });
+    function finish(r) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      pendingSearches.delete(token);
+      if (ctrl && ctrl.abortHooks) ctrl.abortHooks.delete(onAbort);
+      const raw = r || {};
+      const text = P.truncateText(String(raw.text || ''), P.MAX_PAGE_CHARS);
+      resolve({
+        ok: true,
+        query: q,
+        url: String(raw.url || url),
+        ...(raw.title ? { title: String(raw.title) } : {}),
+        searchText: text,
+        ...(raw.error ? { searchError: String(raw.error) } : {}),
+        note: raw.error
+          ? ('搜索读取失败：' + String(raw.error))
+          : ('已搜索：' + q + '（后台读取，未打开标签页）')
+      });
+    }
+    const timer = setTimeout(() => {
+      finish({ text: '', error: '搜索结果读取超时（' + (SEARCH_TIMEOUT_MS / 1000) + ' 秒）' });
+    }, SEARCH_TIMEOUT_MS);
+    pendingSearches.set(token, { finish });
+    if (ctrl) {
+      if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
+      ctrl.abortHooks.add(onAbort);
+    }
+    if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-search-request', { token, query: q, url })) {
+      finish({ text: '', error: '无法向页面请求搜索结果' });
+    }
+  });
+}
+
+/**
  * 等待用户对有副作用的工具做确认。
  * 三条出口：用户回传 / 超时（按拒绝）/ 请求取消或退出（按拒绝，且立即返回）。
  * 取消路径必须接上，否则用户点「停止」时这里会一直挂到超时。
@@ -811,20 +860,17 @@ async function executeTool(name, args, ctrl) {
     }
     return out;
   }
-  if (name === 'open_tab' || name === 'search_web') {
-    const isSearch = name === 'search_web';
-    const url = isSearch
-      ? 'https://www.bing.com/search?q=' + encodeURIComponent(args.query)
-      : args.url;
-    // mode 告诉渲染端这是「搜索」还是「打开具体页面」：
-    // 搜索复用同一个工作标签页（反复搜索不再堆标签），
-    // 打开具体页面才新开标签（该地址已经开着则直接切过去），
-    // 避免一次提问炸出一堆标签页。
-    const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', {
-      url, mode: isSearch ? 'search' : 'page'
-    });
+  if (name === 'search_web') {
+    // 搜索不再打开可见标签：渲染层隐藏 webview 读取结果正文后回传，
+    // 用户浏览位置不变，模型也终于能拿到搜索结果而不是一条裸 URL。
+    return requestRendererSearch(ctrl, args.query);
+  }
+  if (name === 'open_tab') {
+    const url = args.url;
+    // 同地址已开着则直接切过去，避免重复开标签；mode 保留 page 供旧渲染端兼容。
+    const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', { url, mode: 'page' });
     return sent
-      ? { ok: true, opened: url, note: isSearch ? ('已搜索：' + (args.query || url)) : ('已打开：' + url) }
+      ? { ok: true, opened: url, note: '已打开：' + url }
       : { ok: false, error: '无法打开新标签（窗口已关闭）' };
   }
   if (name === 'save_text_clip') {
@@ -1078,7 +1124,8 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
         name,
         ok: !!toolResult.ok,
         detail: toolResult.ok
-          ? (toolResult.opened || P.truncateText(toolResult.text || toolResult.path || '', 80) ||
+          ? (toolResult.note || toolResult.opened ||
+            P.truncateText(toolResult.text || toolResult.path || '', 80) ||
             (name === 'read_current_page'
               ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
               : '已执行'))
@@ -1351,6 +1398,13 @@ function setupAgent() {
     const token = payload && payload.token;
     const cb = pendingContext.get(token);
     if (cb) cb(payload.payload || {});
+  });
+
+  // 搜索结果回传（隐藏 webview 读取）：与上下文响应同样的 fire-and-forget 通道。
+  ipcMain.on('mb-agent-search-response', (_e, payload) => {
+    const token = payload && payload.token;
+    const entry = pendingSearches.get(token);
+    if (entry) entry.finish(payload.payload || {});
   });
 
   // 工具审批回传同样是 send（fire-and-forget），用 ipcMain.on 接收。

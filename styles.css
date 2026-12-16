@@ -1155,12 +1155,28 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-config-actions { display: flex; gap: 6px; }
 .ag-adv-toggle {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: 0;
   background: transparent;
   color: var(--accent);
   font-size: 11px;
   padding: 2px 0;
   cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+/* 与「历史对话」收起/展开图标保持同一视觉规格 */
+.ag-adv-toggle .icon {
+  width: 14px;
+  height: 14px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
 }
 .ag-advanced {
   display: flex;
@@ -1260,7 +1276,53 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
   border-top: 1px solid var(--surface-head-border);
 }
 .ag-prompt-select { flex: 0 0 auto; cursor: pointer; }
-.ag-composer-actions { display: flex; justify-content: flex-end; gap: 6px; }
+/* 输入框右下角的发送/停止按钮：浮层不额外占一行 */
+.ag-input-wrap { position: relative; display: flex; }
+.ag-input-wrap > textarea.ag-input { padding-right: 38px; }
+.ag-composer-actions {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: flex;
+  gap: 4px;
+}
+.ag-send-btn,
+.ag-stop-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--input-border);
+  border-radius: 50%;
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-send-btn.primary { background: var(--accent); color: var(--surface-bg); border-color: var(--accent); }
+.ag-send-btn:hover:not(:disabled) { background: var(--accent-hover); }
+.ag-send-btn:disabled {
+  background: var(--btn-ghost-bg);
+  color: var(--fg-secondary);
+  border-color: var(--input-border);
+  opacity: 0.5;
+  cursor: default;
+}
+.ag-stop-btn:hover { background: var(--btn-ghost-hover-bg); color: var(--btn-ghost-hover-fg); }
+.ag-send-btn .icon,
+.ag-stop-btn .icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
 
 /* 工具栏里的侧边栏切换按钮与相邻导航按钮之间的分隔线 */
 .toolbar-sep {

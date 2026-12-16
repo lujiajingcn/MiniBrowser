@@ -128,7 +128,7 @@ async function main() {
   async function ask(text, decision) {
     // 等上一轮的 sendBtn 恢复可见（finishStream 已执行），否则 send() 会因 streamingId 残留直接返回。
     for (let i = 0; i < 60; i++) {
-      const idle = await js("(() => { const b = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button')).find(x => x.textContent.trim() === '发送'); return !!b && !b.classList.contains('hidden'); })()");
+      const idle = await js("(() => { const b = document.querySelector('#sidebar-body .ag-send-btn'); return !!b && !b.classList.contains('hidden'); })()");
       if (idle) break;
       await wait(100);
     }
@@ -139,8 +139,7 @@ async function main() {
       if (!ta) return false;
       ta.value = ${JSON.stringify(text)};
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      const btn = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
-        .find((b) => b.textContent.trim() === '发送');
+      const btn = document.querySelector('#sidebar-body .ag-send-btn');
       if (!btn) return false;
       btn.click();
       return true;
@@ -149,7 +148,7 @@ async function main() {
     const uiState = await js(`(() => {
       const ta = document.querySelector('#sidebar-body .ag-composer textarea');
       const btns = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
-        .map(b => b.textContent.trim() + (b.classList.contains('hidden') ? '(hidden)' : ''));
+        .map(b => (b.classList.contains('ag-send-btn') ? '发送' : '停止') + (b.classList.contains('hidden') ? '(hidden)' : ''));
       return { value: ta && ta.value, disabled: ta && ta.disabled, btns };
     })()`);
     sentStates.push({ text, uiState });

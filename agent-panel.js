@@ -56,11 +56,9 @@
     const toolbar = h('div', 'ag-toolbar');
     const newBtn = h('button', 'ag-btn', '新建');
     newBtn.title = '新建对话';
-    const delBtn = h('button', 'ag-btn', '删除');
-    delBtn.title = '删除当前对话';
     const setBtn = h('button', 'ag-btn', '设置');
     setBtn.title = '接口与模型设置';
-    toolbar.append(newBtn, delBtn, setBtn);
+    toolbar.append(newBtn, setBtn);
     root.appendChild(toolbar);
 
     // 历史会话列表（常驻可见）：替代原下拉框，每条显示标题 / 相对时间 / 摘要。
@@ -131,8 +129,15 @@
     const testBtn = h('button', 'ag-btn', '测试连接');
     actions.append(saveBtn, testBtn);
     // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）
-    const advancedToggle = h('button', 'ag-adv-toggle', '⚙ 高级：角色 / 技能 / MCP / 工作区');
+    // 左侧箭头与「历史对话」共用同一套图标：收起朝下、展开朝上。
+    const advancedToggle = h('button', 'ag-adv-toggle');
     advancedToggle.type = 'button';
+    advancedToggle.innerHTML =
+      '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg>' +
+      '<span>高级：角色 / 技能 / MCP / 工作区</span>';
+    advancedToggle.title = '展开高级设置';
+    advancedToggle.setAttribute('aria-label', '展开高级设置');
+    advancedToggle.setAttribute('aria-expanded', 'false');
     const advanced = h('div', 'ag-advanced hidden');
 
     const roleRow = h('div', 'ag-row');
@@ -206,15 +211,26 @@
     input.rows = 3;
     input.placeholder = '提问…（Enter 发送，Shift+Enter 换行）';
     input.spellcheck = false;
+    // 发送/停止按钮浮在输入框右下角，和常见聊天框一致；图标按钮不占额外一行。
+    const inputWrap = h('div', 'ag-input-wrap');
     const cActions = h('div', 'ag-composer-actions');
-    const sendBtn = h('button', 'ag-btn primary', '发送');
-    const stopBtn = h('button', 'ag-btn hidden', '停止');
+    const sendBtn = h('button', 'ag-send-btn primary');
+    sendBtn.type = 'button';
+    sendBtn.title = '发送';
+    sendBtn.setAttribute('aria-label', '发送');
+    sendBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-send"></use></svg>';
+    const stopBtn = h('button', 'ag-stop-btn hidden');
+    stopBtn.type = 'button';
+    stopBtn.title = '停止生成';
+    stopBtn.setAttribute('aria-label', '停止生成');
+    stopBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-stop"></use></svg>';
     cActions.append(sendBtn, stopBtn);
-    composer.append(promptSelect, input, cActions);
+    inputWrap.append(input, cActions);
+    composer.append(promptSelect, inputWrap);
     root.appendChild(composer);
 
     Object.assign(el, {
-      toolbar, newBtn, delBtn, setBtn, history, historyCount, historyList,
+      toolbar, newBtn, setBtn, history, historyCount, historyList,
       historyToggle, historyHeadRight,
       config, presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
       advancedToggle, advanced, roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
@@ -270,7 +286,6 @@
 
   function renderWelcome() {
     el.messages.innerHTML = '';
-    note('MiniBrowser 智能体已就绪。可询问当前网页、搜索资料或保存文字收藏。', 'muted');
   }
 
   /** 把时间戳格式化成简短的相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前 / MM-DD。 */
@@ -317,6 +332,24 @@
       /* 隐私模式下 localStorage 可能不可用，忽略即可 */
     }
     syncHistoryUi();
+  }
+
+  /** 与历史对话一致：收起时箭头朝下，展开时朝上，并同步提示与无障碍状态。 */
+  function syncAdvancedUi() {
+    if (!el.advancedToggle || !el.advanced) return;
+    const collapsed = el.advanced.classList.contains('hidden');
+    const use = el.advancedToggle.querySelector('use');
+    if (use) use.setAttribute('href', collapsed ? '#i-chevron-down' : '#i-chevron-up');
+    const label = collapsed ? '展开高级设置' : '收起高级设置';
+    el.advancedToggle.title = label;
+    el.advancedToggle.setAttribute('aria-label', label);
+    el.advancedToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+
+  /** 输入框为空（含纯空白）时禁用发送图标，避免发出空消息。 */
+  function syncSendState() {
+    if (!el.sendBtn || !el.input) return;
+    el.sendBtn.disabled = !el.input.value.trim();
   }
 
   function renderSessions() {
@@ -557,6 +590,7 @@
     el.sendBtn.classList.remove('hidden');
     el.stopBtn.classList.add('hidden');
     el.input.disabled = false;
+    syncSendState();
   }
 
   function setStreaming(id) {
@@ -564,6 +598,7 @@
     el.sendBtn.classList.add('hidden');
     el.stopBtn.classList.remove('hidden');
     el.input.disabled = false;
+    syncSendState();
   }
 
   function updateContextChip(text, meta) {
@@ -664,11 +699,13 @@
         preparing = false;
         el.input.disabled = false;
         el.sendBtn.classList.remove('hidden');
+        syncSendState();
         if (waitingNote && waitingNote.parentNode) waitingNote.parentNode.removeChild(waitingNote);
       }
     }
     bubble('user', text);
     el.input.value = '';
+    syncSendState();
     updateContextChip('');
     // 来源信息已随本次请求发出，清掉避免污染后续手动输入的问题。
     window.mbAgentPendingMeta = null;
@@ -693,13 +730,6 @@
     } catch (e) {
       if (answerEl) answerEl.textContent = '发送失败：' + ((e && e.message) || String(e));
       finishStream();
-    }
-  }
-
-  /** 一轮提问结束：让外壳收掉智能体的搜索工作标签页，别在标签栏留一堆搜索结果。 */
-  function closeAgentWorkTab() {
-    if (window.mbAgentHost && window.mbAgentHost.closeAgentWorkTab) {
-      try { window.mbAgentHost.closeAgentWorkTab(); } catch (_) { /* ignore */ }
     }
   }
 
@@ -738,14 +768,12 @@
         }
         finishStream();
         refreshSessions();
-        closeAgentWorkTab();
       });
     } else if (ev.type === 'error' || ev.type === 'cancelled') {
       if (target) {
         target.textContent = (ev.type === 'cancelled' ? '已取消。' : '错误：') + (ev.message || '');
       }
       finishStream();
-      closeAgentWorkTab();
     }
   }
 
@@ -863,9 +891,6 @@
       renderSessions();
       renderWelcome();
     });
-    el.delBtn.addEventListener('click', () => {
-      if (currentId) doDeleteOne(currentId);
-    });
     // 右上角「收起/展开」按钮：只切换列表显隐，不影响当前会话与消息。
     el.historyToggle.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -982,6 +1007,7 @@
     // 三期：高级区折叠 / 角色增删改 / MCP 手动重连
     el.advancedToggle.addEventListener('click', () => {
       el.advanced.classList.toggle('hidden');
+      syncAdvancedUi();
       if (!el.advanced.classList.contains('hidden')) {
         refreshSkills((cfg && cfg.enabledSkills) || []);
         refreshMcpStatus();
@@ -1085,6 +1111,7 @@
       const text = el.promptSelect.value;
       if (!text) return;
       el.input.value = text;
+      syncSendState();
       // 复位占位项，便于连续选择同一模板时仍能触发 change。
       el.promptSelect.value = '';
       el.input.focus();
@@ -1092,6 +1119,7 @@
         el.input.setSelectionRange(text.length, text.length);
       }
     });
+    el.input.addEventListener('input', syncSendState);
     el.sendBtn.addEventListener('click', send);
     el.stopBtn.addEventListener('click', () => {
       if (!streamingId || !api.agentStop) return;
@@ -1124,6 +1152,20 @@
         if (window.mbAgentHost && window.mbAgentHost.openTab) window.mbAgentHost.openTab(url, { mode });
       });
     }
+    // search_web：用隐藏 webview 读取必应结果正文，不打开可见标签、不打断当前浏览。
+    if (api.onAgentSearchRequest) {
+      api.onAgentSearchRequest(async ({ token, url }) => {
+        let payload = { url, title: '', text: '', error: '当前环境不支持后台读取搜索结果' };
+        if (window.mbAgentHost && window.mbAgentHost.readUrl) {
+          try {
+            payload = (await window.mbAgentHost.readUrl(url)) || payload;
+          } catch (e) {
+            payload = { url, title: '', text: '', error: '后台读取搜索结果失败：' + ((e && e.message) || String(e)) };
+          }
+        }
+        if (api.agentSearchResponse) api.agentSearchResponse(token, payload);
+      });
+    }
   }
 
   /** 供 renderer.js 右键菜单调用：展开侧边栏、带上选区与来源链接并预填问题。 */
@@ -1136,12 +1178,15 @@
     window.mbAgentPendingSelection = text;
     updateContextChip(text, ctx);
     el.input.value = '请解释下面这段网页文字：\n' + text.slice(0, 4000);
+    syncSendState();
     el.input.focus();
     // 带上来源信息，但让用户能先改问题再发送：这里只预填，不自动发。
   };
 
   buildDom();
   wire();
+  syncAdvancedUi();
+  syncSendState();
   // 恢复上次的历史列表收起状态（默认展开）。
   try {
     historyCollapsed = localStorage.getItem(HISTORY_COLLAPSE_KEY) === '1';

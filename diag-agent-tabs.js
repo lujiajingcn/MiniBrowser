@@ -5,8 +5,8 @@
  * 模拟模型的行为：先对同一个地址连开两次（open_tab），再连续搜索两次（search_web）。
  * 期望：
  *   1) 同一个地址只开一个标签（第二次切过去，不新开）；
- *   2) 反复搜索只占一个「工作标签页」；
- *   3) 一轮提问结束后工作标签页被回收，最终只多出目标页这一个标签。
+ *   2) search_web 改为隐藏 webview 后台读取，不再打开任何可见搜索标签；
+ *   3) 一轮提问结束最终只多出目标页这一个标签。
  *
  * 用法：env -u ELECTRON_RUN_AS_NODE electron diag-agent-tabs.js
  * 结果写到 %TEMP%/mb-agent-tabs-<pid>/result.json
@@ -105,13 +105,12 @@ async function main() {
 
   const before = await js('document.querySelectorAll("#tab-bar .tab").length');
   await js("window.__agentEvents=[]; window.electronAPI.onAgentEvent(e=>window.__agentEvents.push(e)); true");
-  // 从智能体面板发送（和真实用户一致）：面板会负责收尾（回收搜索工作标签页）。
+  // 从智能体面板发送（和真实用户一致）。
   await js(`(() => {
     const ta = document.querySelector('#sidebar-body .ag-composer textarea');
     ta.value = '点进皇城根下刀笔吏的主页';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
-    const btn = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
-      .find((b) => b.textContent.trim() === '发送');
+    const btn = document.querySelector('#sidebar-body .ag-send-btn');
     if (!btn) throw new Error('找不到发送按钮');
     btn.click();
     return true;
@@ -132,7 +131,7 @@ async function main() {
     }
     if (events.some((e) => e.type === 'done' || e.type === 'error')) break;
   }
-  await wait(1200); // 等面板收掉工作标签页
+  await wait(1200); // 等后台搜索读取回传稳定
 
   const after = await js(`(() => {
     const els = Array.from(document.querySelectorAll('#tab-bar .tab'));
@@ -151,7 +150,7 @@ async function main() {
   const targetTabs = (after.urls || []).filter((u) => String(u).indexOf('example.com/diag-target') >= 0);
   exp(targetTabs.length === 1, '同一地址应只开一个标签，实际 ' + targetTabs.length + ' 个：' + JSON.stringify(after.urls));
   const searchTabs = (after.urls || []).filter((u) => /bing\.com\/search/.test(String(u)));
-  exp(searchTabs.length === 0, '提问结束后应回收搜索工作标签页，实际仍有 ' + searchTabs.length + ' 个');
+  exp(searchTabs.length === 0, '搜索不应打开任何可见标签页，实际出现 ' + searchTabs.length + ' 个');
   exp(after.count === before + 1, '本次提问应只新增 1 个标签页，实际新增 ' + (after.count - before) + ' 个：' + JSON.stringify(after.urls));
 
   finish({ pass: fails.length === 0, fails, types, before, after });

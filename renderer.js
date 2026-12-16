@@ -5607,10 +5607,6 @@ function readUrlViaHiddenWebview(rawUrl) {
   });
 }
 
-// 智能体打开页面时的标签页策略：
-// 一次提问不该炸出一排标签页 —— 同一个地址不重复开，搜索反复复用同一个「工作标签页」。
-let agentWorkTabId = 0;
-
 /** 两个地址是否指向同一个页面（忽略协议大小写、末尾斜杠与 # 片段）。 */
 function samePageUrl(a, b) {
   const norm = (s) => {
@@ -5627,13 +5623,6 @@ function samePageUrl(a, b) {
   const x = norm(a);
   const y = norm(b);
   return !!x && !!y && x === y;
-}
-
-/** 是否是搜索引擎结果页（智能体的临时工作标签页）。 */
-function isSearchUrl(url) {
-  const s = String(url || '').toLowerCase();
-  if (!s) return false;
-  return /bing\.com\/search|google\.[a-z.]+\/search|baidu\.com\/s|sogou\.com\/web|so\.com\/s|s\.weibo\.com/.test(s);
 }
 
 window.mbAgentHost = {
@@ -5713,43 +5702,17 @@ window.mbAgentHost = {
     return ctx;
   },
   readUrl: (url) => readUrlViaHiddenWebview(url),
-  openTab: (url, opts) => {
+  openTab: (url) => {
     const safe = String(url || '');
     if (!/^https?:\/\//i.test(safe)) return null;
-    const mode = (opts && opts.mode) === 'search' ? 'search' : 'page';
     // 同一个地址已经开着：切过去，不再重复开一个。
     const exist = tabs.find((t) => samePageUrl(t.url, safe));
     if (exist) {
       setActiveTab(exist.id);
       return { action: 'switch', tabId: exist.id, url: safe };
     }
-    // 搜索类请求复用同一个「工作标签页」：反复搜索只占一个标签。
-    if (mode === 'search') {
-      const work = tabs.find((t) => t.id === agentWorkTabId);
-      if (work && work.webview) {
-        work.webview.src = safe;
-        work.url = safe;
-        work.title = '新标签页';
-        setActiveTab(work.id);
-        return { action: 'reuse', tabId: work.id, url: safe };
-      }
-      const tab = createTab(safe);
-      agentWorkTabId = tab.id;
-      return { action: 'new', tabId: tab.id, url: safe };
-    }
-    // 打开具体页面：新开一个标签（同地址已开着的情况在上面已经处理掉）。
+    // 打开具体页面：新开一个标签。搜索已改为隐藏 webview 后台读取，不再占用可见标签。
     const tab = createTab(safe);
     return { action: 'new', tabId: tab.id, url: safe };
-  },
-  // 一轮提问结束：收掉智能体的搜索工作标签页，别给用户留一堆搜索结果标签。
-  closeAgentWorkTab: () => {
-    const work = tabs.find((t) => t.id === agentWorkTabId);
-    agentWorkTabId = 0;
-    if (!work || !work.webview) return false;
-    if (!isSearchUrl(work.url)) return false;  // 只清理仍停在搜索结果页的
-    // 即使它当前是激活标签也收掉：收掉后 activeTab 会落到目标页上，
-    // 用户看到的是「智能体点进去的那个页面」，而不是一堆搜索结果。
-    closeTab(work.id);
-    return true;
   }
 };

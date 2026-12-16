@@ -53,9 +53,11 @@ const TOOL_APPROVAL_TIMEOUT_MS = 60000; // 等待用户确认的上限；超时�
 
 const SYSTEM_PROMPT = [
   '你是 MiniBrowser 浏览器侧边栏里的网页助手，使用简体中文回答，力求简洁、准确、结构化。',
-  '可用工具：read_current_page（读取当前网页正文）、search_web（用必应搜索并打开新标签）、',
+  '可用工具：read_current_page（读取当前网页正文）、search_web（后台用必应搜索并读取结果正文，不打开新标签）、',
   'open_tab（打开指定网址）、save_text_clip（把一段文字存入浏览器的文字收藏）。',
   '需要引用当前网页内容时，先调用 read_current_page；不要凭空编造网页里没有的内容。',
+  '调用 search_web 后以返回的 searchText（搜索结果正文）为依据回答；若返回 searchError，',
+  '说明搜索结果读取失败，要如实告知用户，不要只凭自身记忆下结论。',
   '当前页面是本地 PDF 时，read_current_page 与上下文里给出的是阅读器正在显示的那一页文字（会标明页码），',
   '并附带相邻几页的正文（标着页码）；用户问“这一段前后怎么说”时优先看相邻页。',
   '回答时以当前页内容为准，不要臆造其它页的内容。',
@@ -109,7 +111,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'search_web',
-      description: '用必应搜索关键词，并在浏览器里打开搜索结果标签页。',
+      description: '用必应搜索关键词，并在后台读取搜索结果正文；不会打开可见标签页，返回结果中的 searchText 可据此回答。',
       parameters: {
         type: 'object',
         properties: { query: { type: 'string', description: '搜索关键词' } },

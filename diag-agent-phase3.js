@@ -196,7 +196,7 @@ async function main() {
 
   async function ask(text) {
     for (let i = 0; i < 60; i++) {
-      const idle = await js("(() => { const b = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button')).find(x => x.textContent.trim() === '发送'); return !!b && !b.classList.contains('hidden'); })()");
+      const idle = await js("(() => { const b = document.querySelector('#sidebar-body .ag-send-btn'); return !!b && !b.classList.contains('hidden'); })()");
       if (idle) break;
       await wait(100);
     }
@@ -206,8 +206,7 @@ async function main() {
       if (!ta) return false;
       ta.value = ${JSON.stringify(text)};
       ta.dispatchEvent(new Event('input', { bubbles: true }));
-      const btn = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
-        .find((b) => b.textContent.trim() === '发送');
+      const btn = document.querySelector('#sidebar-body .ag-send-btn');
       if (!btn) return false;
       btn.click();
       return true;

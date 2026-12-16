@@ -208,8 +208,7 @@ async function main() {
     const ta = document.querySelector('#sidebar-body .ag-composer textarea');
     ta.value = '当前窗口显示的文字内容是什么';
     ta.dispatchEvent(new Event('input', { bubbles: true }));
-    const btn = Array.from(document.querySelectorAll('#sidebar-body .ag-composer-actions button'))
-      .find((b) => b.textContent.trim() === '发送');
+    const btn = document.querySelector('#sidebar-body .ag-send-btn');
     if (!btn) throw new Error('找不到发送按钮');
     btn.click();
     return true;

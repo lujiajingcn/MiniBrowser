@@ -167,5 +167,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const listener = (_e, payload) => cb(payload);
     ipcRenderer.on('mb-agent-open-tab', listener);
     return () => ipcRenderer.removeListener('mb-agent-open-tab', listener);
-  }
+  },
+  // 主进程请求后台读取搜索结果：渲染层用隐藏 webview 取正文后回传，不开可见标签。
+  onAgentSearchRequest: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-agent-search-request', listener);
+    return () => ipcRenderer.removeListener('mb-agent-search-request', listener);
+  },
+  agentSearchResponse: (token, payload) =>
+    ipcRenderer.send('mb-agent-search-response', { token, payload })
 });
