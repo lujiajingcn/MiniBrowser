@@ -119,6 +119,9 @@ function getPublicConfig() {
     keyPreview: P.maskApiKey(cfg.apiKey),
     keyPlain: !!raw.apiKeyPlain,
     includePage: !!cfg.includePage,
+    // 登录方式与网页端服务商：网页端登录模式下不走模型接口。
+    authMode: cfg.authMode === 'web' ? 'web' : 'apikey',
+    webProvider: cfg.webProvider || 'deepseek',
     maxTokens: cfg.maxTokens,
     temperature: cfg.temperature,
     autoTitle: cfg.autoTitle !== false,
@@ -211,6 +214,35 @@ function listSessions() {
   setImmediate(backfillSessionSources);
   setImmediate(backfillSessionTitles);
   return out;
+}
+
+/**
+ * 直接落盘一个会话（网页端登录模式专用）。
+ * 网页端对话不经过模型接口，因此这里把渲染层攒好的消息直接写成会话文件，
+ * 让它同样出现在「历史对话」里；id 为空时新建一个会话。
+ */
+function saveRawSession(payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const now = Date.now();
+  const id = isValidSessionId(p.id) ? p.id : createSession().id;
+  const msgs = Array.isArray(p.messages) ? p.messages : [];
+  const title = String(p.title || '').trim().slice(0, 60) || '网页端对话';
+  const session = {
+    id,
+    title,
+    titleSource: 'manual',
+    sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
+    createdAt: now,
+    updatedAt: now,
+    messages: msgs.map((m) => ({
+      role: m && m.role === 'assistant' ? 'assistant' : 'user',
+      content: String((m && m.content) || '').slice(0, 40000),
+      displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
+      ts: now
+    }))
+  };
+  const r = saveSession(session);
+  return r.ok ? { ok: true, sessionId: id, title } : r;
 }
 
 async function deleteSession(id) {
@@ -807,6 +839,70 @@ async function backfillSessionTitles() {
   }
 }
 
+// ---------- 网页端登录（web 模式） ----------
+
+/**
+ * 网页端的一轮：把网页端回复交给主进程。
+ *
+ * 网页端拿不到 OpenAI 的 tool_calls —— 模型按约定输出 minibrowser_tool 代码块，
+ * 这里解析出来当工具调用处理，复用 API 模式同一套：工具白名单 / 参数校验 /
+ * 风险分级 / 用户确认 / 工具执行。执行结果再回填给网页端，形成 Agent 循环。
+ */
+async function handleWebTurn(win, payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const reply = String(p.text || '');
+  const requestId = String(p.requestId || '');
+  const calls = P.extractWebToolCalls(reply);
+  // 没有工具调用 → 这就是最终回答。
+  if (!calls.length) return { ok: true, final: true, text: reply };
+
+  const ctrl = {
+    win,
+    aborted: false,
+    timer: null,
+    delegateCount: 0,
+    approvals: new Map(),
+    abortHooks: new Set()
+  };
+  const results = [];
+  for (const call of calls) {
+    const checked = P.parseToolArguments(call.name, JSON.stringify(call.args || {}));
+    let toolResult;
+    if (!checked.ok) {
+      toolResult = { ok: false, error: checked.error };
+    } else {
+      let approval = { approved: true };
+      if (P.toolNeedsApproval(call.name)) {
+        const request = P.makeApprovalRequest(requestId, 'web_' + Date.now().toString(36), call.name, checked.args);
+        approval = await requestApproval(ctrl, request, requestId);
+        emit(ctrl, {
+          type: 'approval-result', requestId, token: request.token,
+          approved: !!approval.approved, reason: approval.reason || ''
+        });
+      }
+      if (!approval.approved) {
+        const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
+          : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
+        toolResult = { ok: false, error: why };
+      } else {
+        try {
+          toolResult = await executeTool(call.name, checked.args, ctrl);
+        } catch (e) {
+          toolResult = { ok: false, error: (e && e.message) || String(e) };
+        }
+      }
+    }
+    const detail = toolResult.ok
+      ? (call.name === 'read_current_page'
+        ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
+        : '已执行')
+      : (toolResult.error || '执行失败');
+    emit(ctrl, { type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail });
+    results.push({ name: call.name, ok: !!toolResult.ok, content: toolResult });
+  }
+  return { ok: true, final: false, results, text: P.formatWebToolResults(results) };
+}
+
 // ---------- 工具白名单执行 ----------
 
 async function executeTool(name, args, ctrl) {
@@ -1334,6 +1430,27 @@ function setupAgent() {
   installed = true;
 
   ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
+  // 网页端对话落盘（网页端登录模式不走模型接口，没有 startChat 那条链路）。
+  ipcMain.handle('mb-agent-session-save-raw', (_e, payload) => saveRawSession(payload));
+  // 网页端登录模式的一轮：解析工具调用 → 执行 → 返回结果。
+  // 网页端模式的工具提示词：网页版聊天没有 system 提示位，只能拼进第一条消息。
+  ipcMain.handle('mb-agent-web-prompt', () => {
+    try {
+      const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
+      return { ok: true, prompt: P.buildWebToolPrompt(tools) };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+  ipcMain.handle('mb-agent-web-turn', async (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win) return { ok: false, error: '窗口已关闭' };
+    try {
+      return await handleWebTurn(win, payload);
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
   ipcMain.handle('mb-agent-config-set', async (_e, patch) => {
     // 渲染层回传的 MCP server 数组不含 env/cwd（公开配置刻意不暴露它们），
     // 直接整体覆盖会在用户保存任何设置时抹掉已存的环境变量与工作目录，

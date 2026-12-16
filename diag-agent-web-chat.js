@@ -1,0 +1,184 @@
+'use strict';
+/**
+ * 回归诊断：网页端登录模式的完整链路（隐藏 webview → 填问题 → 点发送 → 轮询回答）。
+ *
+ * 用本地 HTTP 服务伪造一个「像 DeepSeek 的聊天页」，再把 provider 地址指过去。
+ * 结果写入 %TEMP%\mb-diag-agent-web-chat.json
+ */
+const { app, BrowserWindow } = require('electron');
+const APP = 'E:\\study_lujiajing\\WorkSpace_MiniBrowser\\MiniBrowser';
+const { setupAgent } = require(APP + '\\agent-core');
+setupAgent();
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const http = require('node:http');
+
+const UD = path.join(os.tmpdir(), 'mb-diag-agentwebchat-' + process.pid);
+const OUT = path.join(os.tmpdir(), 'mb-diag-agent-web-chat.json');
+const LOG = path.join(os.tmpdir(), 'mb-diag-agent-web-chat.log');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function log(msg) {
+  try { fs.appendFileSync(LOG, msg + '\n', 'utf8'); } catch (_) { /* ignore */ }
+}
+function finish(o) {
+  try { fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) { /* ignore */ }
+  log('finish ' + JSON.stringify(o.fails));
+  setTimeout(() => app.exit(0), 300);
+}
+log('script loaded ' + new Date().toISOString());
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 150000);
+
+const CHAT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock DeepSeek</title></head>
+<body>
+  <div id="log"></div>
+  <div class="composer">
+    <textarea placeholder="给 DeepSeek 发消息" style="width:600px;height:60px"></textarea>
+    <button aria-label="发送" onclick="send()">发送</button>
+  </div>
+  <script>
+    function send() {
+      var q = document.querySelector('textarea').value;
+      var box = document.createElement('div');
+      box.className = 'ds-markdown';
+      box.textContent = '收到：' + q;
+      document.getElementById('log').appendChild(box);
+    }
+  <\/script>
+</body></html>`;
+
+const LOGIN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 登录页</title></head>
+<body><button title="登录">登录</button></body></html>`;
+
+function startServer() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
+      else res.end(CHAT_PAGE);
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+}
+
+async function main() {
+  app.setPath('userData', UD);
+  const { server, port } = await startServer();
+  const base = 'http://127.0.0.1:' + port;
+  log('server ' + base);
+
+  const win = new BrowserWindow({
+    width: 1280, height: 860, show: true,
+    webPreferences: {
+      webviewTag: true,
+      preload: APP + '\\preload.js',
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  win.webContents.on('console-message', (_e, level, message, line, source) => {
+    log('renderer console[' + level + '] ' + message + ' @' + source + ':' + line);
+  });
+  win.webContents.on('render-process-gone', (_e, d) => log('render-process-gone ' + JSON.stringify(d)));
+  win.webContents.on('did-fail-load', (_e, code, desc) => log('host did-fail-load ' + code + ' ' + desc));
+  await win.webContents.loadFile(APP + '\\index.html');
+  log('step: index.html 已加载');
+  await wait(2500);
+  log('step: 等待结束');
+
+  const out = { cases: [], fails: [] };
+  const js = (code) => win.webContents.executeJavaScript(code);
+  // 带超时的执行：脚本挂住时要能报出卡在哪一步，而不是整脚本无声挂死。
+  const jsT = (code, ms, tag) => Promise.race([
+    js(code),
+    new Promise((resolve) => setTimeout(() => resolve({ __timeout: true }), ms || 15000))
+  ]).then((r) => { if (r && r.__timeout) log('  !! 超时: ' + tag); return r; });
+  const check = (name, ok, detail) => {
+    out.cases.push({ name, ok: !!ok, detail: detail === undefined ? '' : String(detail).slice(0, 300) });
+    if (!ok) out.fails.push(name);
+  };
+
+  const point = (url) => js("(function(){" +
+    "const list = window.MBWebProviders.listProviders();" +
+    "const p = list.find(x=>x.id==='deepseek');" +
+    "p.url = " + JSON.stringify(url) + ";" +
+    "p.guest.inputSelectors = ['textarea'];" +
+    "p.guest.answerSelectors = ['.ds-markdown'];" +
+    "return true;})()");
+
+  await jsT("(function(){return typeof window.MBWebProviders;})()", 8000, 'provider 模块');
+  await point(base + '/chat.html');
+  log('step: 已指向 mock 聊天页');
+
+  // A0. 直接在 guest 里跑注入脚本，定位「发送 / 读回答」到底哪一步没生效
+  const snippet = fs.readFileSync(path.join(__dirname, 'diag-agent-web-guest.js'), 'utf8')
+    .replace(/__URL__/g, JSON.stringify(base + '/chat.html'));
+  const guestTest = await js(snippet);
+  log('step: guest 直测 ' + JSON.stringify(guestTest));
+  check('guest 脚本能发出问题', guestTest && guestTest.sendRes && guestTest.sendRes.ok === true, JSON.stringify(guestTest && guestTest.sendRes));
+  check('guest 脚本能读回回答', guestTest && guestTest.readRes && String(guestTest.readRes.text || '').indexOf('收到：直接调用') >= 0, JSON.stringify(guestTest && guestTest.readRes));
+
+  // A. 登录态探测
+  const probe = await js("window.mbAgentHost.webChat.probe('deepseek')");
+  log('step: 探测 ' + JSON.stringify(probe));
+  check('已登录页面探测为已登录', probe && probe.ok && probe.loggedIn === true, JSON.stringify(probe));
+
+  // B/C. 面板完整链路
+  await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +
+    "s.value='web'; s.dispatchEvent(new Event('change')); return true;})()");
+  await wait(600);
+  await js("(function(){const t=document.querySelector('#sidebar-body textarea.ag-input[placeholder^=\"提问\"]');" +
+    "const setter=Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set;" +
+    "setter.call(t,'你好'); t.dispatchEvent(new Event('input',{bubbles:true})); return true;})()");
+  await wait(200);
+  const clicked = await js("(function(){const b=document.querySelector('#sidebar-body .ag-send-btn');" +
+    "if(b) b.click(); return b ? b.disabled : null;})()");
+  log('step: 已点击发送 disabled=' + clicked);
+
+  let answer = '';
+  for (let i = 0; i < 20; i++) {
+    await wait(600);
+    answer = await js("(function(){const msgs=[...document.querySelectorAll('#sidebar-body .ag-msg.assistant .ag-msg-body')];" +
+      "const last=msgs.length?msgs[msgs.length-1]:null;" +
+      "return last ? last.textContent : '';})()");
+    log('  poll ' + i + ': ' + JSON.stringify(answer));
+    if (answer && answer.indexOf('你好') >= 0) break;
+  }
+  check('面板发问后收到网页端回答', answer.indexOf('你好') >= 0, JSON.stringify(answer).slice(0, 120));
+  check('回答不是错误提示', answer.indexOf('失败') < 0 && answer.indexOf('未登录') < 0, JSON.stringify(answer));
+
+
+  // C2. 回答收尾后会落盘到「历史对话」：等 onDone 跑完再检查
+  await wait(5000);
+  const sessDir = path.join(UD, 'AgentSessions');
+  const sessFiles = fs.existsSync(sessDir) ? fs.readdirSync(sessDir).filter((f) => f.endsWith('.json')) : [];
+  let sessBody = '';
+  for (const f of sessFiles) {
+    try {
+      const body = fs.readFileSync(path.join(sessDir, f), 'utf8');
+      if (body.indexOf('收到') >= 0) { sessBody = body; break; }
+      if (!sessBody) sessBody = body;
+    } catch (e) { /* 忽略 */ }
+  }
+  check('网页端对话落盘到历史对话', sessFiles.length > 0, JSON.stringify(sessFiles));
+  check('落盘内容含本轮问答', sessBody.indexOf('你好') >= 0 && sessBody.indexOf('收到') >= 0, sessBody.slice(0, 200));
+
+  // D. 未登录页面
+  await point(base + '/login.html');
+  log('step: 指向未登录页');
+  const probe2 = await js("window.mbAgentHost.webChat.probe('deepseek')");
+  log('step: 第二次探测 ' + JSON.stringify(probe2));
+  check('未登录页面探测为未登录', probe2 && probe2.ok && probe2.loggedIn === false, JSON.stringify(probe2));
+  const rejected = await js("window.mbAgentHost.webChat.send('deepseek','测试',{})" +
+    ".then(()=>'', e=>String(e&&e.message||e))");
+  log('step: 未登录发送结果 ' + JSON.stringify(rejected));
+  check('未登录时发送被明确拒绝', String(rejected).indexOf('未登录') >= 0, JSON.stringify(rejected));
+
+  try { server.close(); } catch (_) { /* ignore */ }
+  finish(out);
+}
+
+app.whenReady().then(() => main())
+  .catch((e) => finish({ error: String((e && e.stack) || e), fails: ['fatal'] }));

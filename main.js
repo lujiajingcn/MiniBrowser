@@ -82,7 +82,7 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1') {
 }
 
 // 到这里才安全地 require electron
-const { app, BrowserWindow, webContents, ipcMain, dialog, protocol } = require('electron');
+const { app, BrowserWindow, webContents, ipcMain, dialog, protocol, session, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
@@ -602,6 +602,50 @@ app.whenReady().then(() => {
     }
     return { ok: true, mode: 'tab', url: pathToFileURL(filePath).href, name, kind: kind.kind };
   }
+  // 清除某个站点的登录态（网页端登录的「退出登录」用）。
+  // 只允许 http(s) 域名，避免误删本机其它存储。
+  ipcMain.handle('mb-clear-site-data', async (_e, rawDomain) => {
+    const d = String(rawDomain || '').trim().toLowerCase();
+    if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(d)) return { ok: false, error: '域名不合法' };
+    try {
+      const ses = session.defaultSession;
+      const cookies = await ses.cookies.get({});
+      for (const c of cookies) {
+        const cd = String(c.domain || '').replace(/^\./, '');
+        if (cd !== d && !cd.endsWith('.' + d)) continue;
+        try { await ses.cookies.remove(c.domain, c.path, c.name); } catch (_) { /* 忽略单个失败 */ }
+      }
+      try {
+        await ses.clearStorageData({ origin: 'https://' + d, storages: ['cookies', 'localstorage'] });
+      } catch (_) { /* 部分站点没有 localStorage，忽略 */ }
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+
+  // 往网页端输入框「真实粘贴」一段文字。
+  // 网页版聊天多是 React 受控组件，合成 input 事件常被忽略；
+  // 走系统剪贴板 + 真实 Ctrl+V 按键事件（isTrusted=true）才稳。
+  ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text) => {
+    const id = Number(webContentsId) || 0;
+    const wc = webContents.fromId(id);
+    if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
+    const value = String(text == null ? '' : text);
+    if (!value) return { ok: false, error: '内容为空' };
+    try {
+      clipboard.writeText(value);
+      wc.focus();
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control' });
+      wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
+      wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control' });
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
+
   ipcMain.handle('mb-open-local-file', openLocalFile);
   // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
   ipcMain.handle('mb-open-local-pdf', openLocalFile);

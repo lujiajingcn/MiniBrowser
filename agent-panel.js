@@ -29,9 +29,16 @@
   let renamingId = '';
   let openMenu = null;
 
+  // 网页端登录模式的对话内容：网页端不走模型接口，这里自己攒一份，
+  // 好在结束后落到「历史对话」里（否则网页端聊完就没了）。
+  let webMessages = [];
+
   // 历史对话列表的收起/展开状态：记住在 localStorage，下次启动保持上次的形态。
   const HISTORY_COLLAPSE_KEY = 'mb_agent_history_collapsed';
   let historyCollapsed = false;
+
+  // 网页端模式的工具调用轮数上限（与 API 模式的工具轮次上限对齐）。
+  const WEB_MAX_ROUNDS = 5;
 
   // 输入框上方的快捷提问下拉项；选择后把文案写入输入框，由用户确认后再发送。
   const QUICK_PROMPTS = [
@@ -91,6 +98,16 @@
     root.appendChild(batchBar);
 
     const config = h('div', 'ag-config hidden');
+    // 登录方式：1) API Key（默认）  2) 网页端登录
+    const modeRow = h('label', 'ag-row ag-mode-row');
+    modeRow.append(h('span', 'ag-label', '登录方式'));
+    const modeSel = h('select', 'ag-input ag-mode-select');
+    modeSel.title = '智能体接入方式：API Key 或网页端登录';
+    modeSel.setAttribute('aria-label', '登录方式');
+    modeSel.appendChild(new Option('1. API Key（默认）', 'apikey'));
+    modeSel.appendChild(new Option('2. 网页端登录', 'web'));
+    modeRow.appendChild(modeSel);
+    config.appendChild(modeRow);
     const presetRow = h('label', 'ag-row');
     presetRow.append(h('span', 'ag-label', '预设'));
     const presetSel = h('select', 'ag-input');
@@ -181,8 +198,38 @@
     advanced.append(roleRow, roleNameRow, rolePromptInput, roleBtns, skillHead, skillList,
       delegateRow, mcpHead, mcpInput, mcpStatus, mcpSyncBtn, workspaceHead, workspacePath);
 
-    config.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions,
+    // API Key 模式：内容与原来完全一致。
+    const apiPane = h('div', 'ag-pane');
+    apiPane.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions,
       advancedToggle, advanced);
+    config.appendChild(apiPane);
+
+    // 网页端登录模式：选择服务商 → 打开网页登录 → 检测登录状态。
+    const webPane = h('div', 'ag-pane hidden');
+    const providerRow = h('label', 'ag-row');
+    providerRow.append(h('span', 'ag-label', '服务商'));
+    const providerSel = h('select', 'ag-input');
+    providerSel.title = '选择网页端登录的服务商';
+    providerSel.setAttribute('aria-label', '服务商');
+    const webProviders = (window.MBWebProviders && window.MBWebProviders.listProviders) 
+      ? window.MBWebProviders.listProviders() : [];
+    for (const p of webProviders) providerSel.appendChild(new Option(p.label, p.id));
+    providerRow.appendChild(providerSel);
+    const webPageRow = h('label', 'ag-check');
+    const webPageChk = h('input');
+    webPageChk.type = 'checkbox';
+    webPageRow.append(webPageChk, h('span', '', '附带当前页正文（内容会发给网页端）'));
+    const webStatus = h('div', 'ag-config-status', '');
+    const webActions = h('div', 'ag-config-actions');
+    const webLoginBtn = h('button', 'ag-btn primary', '打开网页登录');
+    const webProbeBtn = h('button', 'ag-btn', '检测登录状态');
+    const webLogoutBtn = h('button', 'ag-btn', '退出登录');
+    webActions.append(webLoginBtn, webProbeBtn, webLogoutBtn);
+    const webHint = h('div', 'ag-note muted',
+      '网页端登录：先用浏览器登录该服务商的网页版，智能体直接复用这个登录态对话，不用 API key。' +
+      '网页端模式由网页自身回答，不使用本地的角色 / 技能 / MCP 设置。');
+    webPane.append(providerRow, webPageRow, webActions, webStatus, webHint);
+    config.appendChild(webPane);
     root.appendChild(config);
 
     const context = h('div', 'ag-context hidden');
@@ -232,7 +279,9 @@
     Object.assign(el, {
       toolbar, newBtn, setBtn, history, historyCount, historyList,
       historyToggle, historyHeadRight,
-      config, presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
+      config, modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
+      webLoginBtn, webProbeBtn, webLogoutBtn,
+      presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
       advancedToggle, advanced, roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
@@ -563,6 +612,10 @@
       const s = await api.agentSessionLoad(id);
       if (!s) return;
       currentId = s.id;
+      // 网页端模式的对话也接上：继续提问时沿用同一份内容。
+      webMessages = (s.messages || [])
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+        .map((m) => ({ role: m.role, content: String(m.content || '') }));
       el.messages.innerHTML = '';
       for (const m of s.messages || []) {
         if (m.role === 'user') bubble('user', m.displayText || m.content || '');
@@ -662,6 +715,11 @@
     if (streamingId || preparing) return;
     const text = el.input.value.trim();
     if (!text) return;
+    // 网页端登录模式：不走模型接口，直接在网页版会话里提问。
+    if (currentAuthMode() === 'web') {
+      await sendViaWeb(text);
+      return;
+    }
     if (!api.agentChat) {
       note('当前环境不支持智能体接口（preload 未就绪）', 'error');
       return;
@@ -860,6 +918,11 @@
   function fillConfig(c) {
     if (!c) return;
     cfg = c;
+    // 登录方式：API Key（默认）/ 网页端登录；服务商取配置里的值。
+    const known = Array.from(el.providerSel.options).map((o) => o.value);
+    el.providerSel.value = known.indexOf(c.webProvider) >= 0 ? c.webProvider : (known[0] || '');
+    el.webPageChk.checked = !!c.includePage;
+    applyAuthMode(c.authMode === 'web' ? 'web' : 'apikey', false);
     el.baseInput.value = c.baseUrl || '';
     el.modelInput.value = c.model || '';
     el.keyInput.value = '';
@@ -885,9 +948,194 @@
     }
   }
 
+  /** 当前登录方式：'apikey'（默认）或 'web'。 */
+  function currentAuthMode() {
+    return el.modeSel && el.modeSel.value === 'web' ? 'web' : 'apikey';
+  }
+
+  /** 切换登录方式面板；persist=true 时把选择写进配置文件。 */
+  function applyAuthMode(mode, persist) {
+    const isWeb = mode === 'web';
+    el.modeSel.value = isWeb ? 'web' : 'apikey';
+    el.apiPane.classList.toggle('hidden', isWeb);
+    el.webPane.classList.toggle('hidden', !isWeb);
+    if (persist && api.agentConfigSet) {
+      api.agentConfigSet({ authMode: isWeb ? 'web' : 'apikey' }).catch(() => {});
+    }
+  }
+
+  /** 检测网页端登录状态。 */
+  async function refreshWebStatus() {
+    const host = window.mbAgentHost;
+    if (!host || !host.webChat) {
+      el.webStatus.textContent = '网页端登录不可用';
+      el.webStatus.className = 'ag-config-status warn';
+      return;
+    }
+    el.webStatus.textContent = '正在检测登录状态…';
+    el.webStatus.className = 'ag-config-status';
+    let r = null;
+    try {
+      r = await host.webChat.probe(el.providerSel.value);
+    } catch (e) {
+      r = { ok: false, error: (e && e.message) || String(e) };
+    }
+    if (!r || !r.ok) {
+      el.webStatus.textContent = '检测失败：' + ((r && r.error) || '未知错误');
+      el.webStatus.className = 'ag-config-status warn';
+      return;
+    }
+    if (r.loggedIn) {
+      el.webStatus.textContent = '已登录：' + (r.title || el.providerSel.value);
+      el.webStatus.className = 'ag-config-status ok';
+    } else {
+      el.webStatus.textContent = '未登录：点「打开网页登录」完成登录后，再点「检测登录状态」。';
+      el.webStatus.className = 'ag-config-status warn';
+    }
+  }
+
+  /** 把当前页上下文拼进网页端问题里（网页端没有工具调用，只能靠提问带上）。 */
+  function buildWebQuestion(text, ctx) {
+    const c = ctx || {};
+    const parts = [];
+    if (c.url) parts.push('当前网页：' + (c.title || '') + '（' + c.url + '）');
+    if (c.pageText) parts.push('当前网页正文（已截断）：\n' + String(c.pageText).slice(0, 6000));
+    if (c.selection) parts.push('我选中的文字：\n' + String(c.selection).slice(0, 2000));
+    if (!parts.length) return text;
+    return parts.join('\n\n') + '\n\n【我的问题】\n' + text;
+  }
+
+  /** 网页端回答收尾：渲染 Markdown、结束流式状态、落盘到历史对话。 */
+  function finishWebAnswer(text, timedOut) {
+    const body = String(text || '');
+    webMessages.push({ role: 'assistant', content: body });
+    htmlOf(body).then((html) => {
+      if (answerEl) {
+        if (html) answerEl.innerHTML = html;
+        else answerEl.textContent = body || (timedOut ? '(网页端超时，没有拿到回答)' : '(空回答)');
+      }
+      finishStream();
+      saveWebSession();
+    });
+  }
+
+  /** 网页端对话落盘：网页端不走模型接口，这里直接写会话文件，历史对话里能查到。 */
+  async function saveWebSession() {
+    if (!api.agentSessionSaveRaw || !webMessages.length) return;
+    try {
+      const firstUser = webMessages.find((m) => m.role === 'user');
+      const title = firstUser
+        ? String(firstUser.content).replace(/\s+/g, ' ').slice(0, 24)
+        : '网页端对话';
+      const r = await api.agentSessionSaveRaw({
+        id: currentId || '',
+        title,
+        messages: webMessages
+      });
+      if (r && r.ok) {
+        if (r.sessionId && r.sessionId !== currentId) currentId = r.sessionId;
+        refreshSessions();
+      }
+    } catch (e) {
+      // 落盘失败不影响对话本身，但必须留下痕迹，否则「历史对话里没有网页端对话」无从排查。
+      console.log('[mb] 网页端对话落盘失败', (e && e.message) || String(e));
+    }
+  }
+
+  /** 网页端登录模式：直接在网页版会话里提问；模型要调工具时走主进程那套工具执行。 */
+  async function sendViaWeb(text) {
+    const host = window.mbAgentHost;
+    const providerId = el.providerSel.value || 'deepseek';
+    if (!host || !host.webChat) {
+      note('网页端登录不可用（渲染层未就绪）', 'error');
+      return;
+    }
+    const requestId = 'web-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    bubble('user', text);
+    el.input.value = '';
+    syncSendState();
+    updateContextChip('');
+    window.mbAgentPendingMeta = null;
+    window.mbAgentPendingSelection = '';
+    setStreaming(requestId);
+    answerEl = bubble('assistant', '正在通过网页端思考…');
+    webMessages.push({ role: 'user', content: text });
+
+    let question = text;
+    if (el.webPageChk.checked) {
+      try {
+        const ctx = await gatherContext();
+        question = buildWebQuestion(text, ctx);
+      } catch (_) { /* 上下文失败不阻断提问 */ }
+    }
+
+    // 工具提示词：网页版聊天没有 system 提示位，只能拼在本次会话的第一条消息前面。
+    let prompt = '';
+    if (api.agentWebPrompt) {
+      try {
+        const pr = await api.agentWebPrompt();
+        if (pr && pr.ok) prompt = String(pr.prompt || '');
+      } catch (_) { prompt = ''; }
+    }
+
+    for (let round = 0; round < WEB_MAX_ROUNDS; round++) {
+      let full = '';
+      let reply = '';
+      const payload = (round === 0 && prompt) ? (prompt + '\n\n' + question) : question;
+      try {
+        reply = await host.webChat.send(providerId, payload, {
+          onDelta: (d, fullText) => {
+            // 整段覆盖而不是追加：网页端回答可能是整体重写，追加会叠出重复文本。
+            full = typeof fullText === 'string' ? fullText : (full + d);
+            if (answerEl) {
+              if (answerEl.textContent === '正在通过网页端思考…') answerEl.textContent = '';
+              answerEl.textContent = full;
+              el.messages.scrollTop = el.messages.scrollHeight;
+            }
+          },
+          onAborted: () => {
+            if (answerEl) answerEl.textContent = '已取消。';
+            finishStream();
+          }
+        });
+      } catch (e) {
+        if (answerEl) answerEl.textContent = '网页端对话失败：' + ((e && e.message) || String(e));
+        finishStream();
+        return;
+      }
+      reply = String(reply || full || '');
+
+      // 交给主进程：解析工具调用 → 执行（含用户确认）→ 返回要回填的结果。
+      // 与 API Key 模式共用同一套工具实现，所以网页端也能读当前页 / 搜索 / 开标签 / 存收藏。
+      let turn = null;
+      try {
+        turn = await api.agentWebTurn({ requestId, text: reply });
+      } catch (e) {
+        turn = { ok: false, error: (e && e.message) || String(e) };
+      }
+      if (!turn || !turn.ok) {
+        if (answerEl) answerEl.textContent = '网页端对话失败：' + ((turn && turn.error) || '未知错误');
+        finishStream();
+        return;
+      }
+      if (turn.final) {
+        finishWebAnswer(reply);
+        return;
+      }
+      // 有工具调用：主进程已通过事件发出工具记录与确认卡片；
+      // 这里把工具结果回填给网页端，进入下一轮。
+      if (answerEl) answerEl.textContent = '';
+      question = String(turn.text || '');
+      note('已回传工具结果，等待网页端继续回答…', 'muted');
+    }
+    if (answerEl) answerEl.textContent = '网页端工具调用轮次用尽。';
+    finishStream();
+  }
+
   function wire() {
     el.newBtn.addEventListener('click', () => {
       currentId = '';
+      webMessages = [];
       renderSessions();
       renderWelcome();
     });
@@ -1004,6 +1252,52 @@
       }
     });
     el.setBtn.addEventListener('click', () => el.config.classList.toggle('hidden'));
+    // 登录方式切换：API Key（默认）/ 网页端登录
+    el.modeSel.addEventListener('change', () => {
+      applyAuthMode(el.modeSel.value, true);
+      if (currentAuthMode() === 'web') refreshWebStatus();
+    });
+    el.providerSel.addEventListener('change', () => {
+      el.webStatus.textContent = '';
+      el.webStatus.className = 'ag-config-status';
+      if (api.agentConfigSet) api.agentConfigSet({ webProvider: el.providerSel.value }).catch(() => {});
+      refreshWebStatus();
+    });
+    el.webLoginBtn.addEventListener('click', () => {
+      const host = window.mbAgentHost;
+      if (!host || !host.webChat) {
+        el.webStatus.textContent = '网页端登录不可用';
+        el.webStatus.className = 'ag-config-status warn';
+        return;
+      }
+      const r = host.webChat.openLogin(el.providerSel.value);
+      if (r && r.ok) {
+        el.webStatus.textContent = '已打开网页登录页：在那个标签页完成登录，回来点「检测登录状态」。';
+        el.webStatus.className = 'ag-config-status';
+      } else {
+        el.webStatus.textContent = '打开失败：' + ((r && r.error) || '未知错误');
+        el.webStatus.className = 'ag-config-status warn';
+      }
+    });
+    el.webProbeBtn.addEventListener('click', () => { refreshWebStatus(); });
+    el.webLogoutBtn.addEventListener('click', async () => {
+      const host = window.mbAgentHost;
+      if (!host || !host.webChat) return;
+      el.webStatus.textContent = '正在退出登录…';
+      const r = await host.webChat.logout(el.providerSel.value);
+      el.webStatus.textContent = r && r.cleared
+        ? '已退出登录（该站点的登录态已清除）。'
+        : '已关闭网页端会话（站点 cookie 可能仍保留）。';
+      el.webStatus.className = 'ag-config-status';
+    });
+    // 「附带当前页正文」两个模式共用同一项配置，改一处同步另一处。
+    el.webPageChk.addEventListener('change', () => {
+      el.pageChk.checked = el.webPageChk.checked;
+      if (api.agentConfigSet) api.agentConfigSet({ includePage: el.webPageChk.checked }).catch(() => {});
+    });
+    el.pageChk.addEventListener('change', () => {
+      el.webPageChk.checked = el.pageChk.checked;
+    });
     // 三期：高级区折叠 / 角色增删改 / MCP 手动重连
     el.advancedToggle.addEventListener('click', () => {
       el.advanced.classList.toggle('hidden');
@@ -1122,7 +1416,14 @@
     el.input.addEventListener('input', syncSendState);
     el.sendBtn.addEventListener('click', send);
     el.stopBtn.addEventListener('click', () => {
-      if (!streamingId || !api.agentStop) return;
+      if (!streamingId) return;
+      // 网页端模式没有主进程请求，改为中断网页端轮询。
+      if (currentAuthMode() === 'web') {
+        const host = window.mbAgentHost;
+        if (host && host.webChat) host.webChat.abort(el.providerSel.value);
+        return;
+      }
+      if (!api.agentStop) return;
       api.agentStop(streamingId);
     });
     el.input.addEventListener('keydown', (e) => {
@@ -1196,7 +1497,11 @@
   syncHistoryUi();
   renderWelcome();
   if (api.agentConfigGet) {
-    api.agentConfigGet().then(fillConfig).catch(() => {});
+    api.agentConfigGet().then((c) => {
+      fillConfig(c);
+      // 网页端登录模式：启动时顺手检测一次登录状态。
+      if (currentAuthMode() === 'web') refreshWebStatus();
+    }).catch(() => {});
   }
   refreshSessions();
 })();

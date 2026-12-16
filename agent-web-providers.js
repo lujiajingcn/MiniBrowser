@@ -1,0 +1,662 @@
+'use strict';
+
+/**
+ * 网页端登录（DeepSeek / 千问 / Kimi）的纯逻辑模块。
+ *
+ * 为什么不走 API key：网页端登录态拿不到官方 API 凭据，
+ * 所以「网页端登录」= 直接复用浏览器里已登录的网页版会话，
+ * 在一个常驻的隐藏 webview 里发送问题、读取回答。
+ *
+ * 本文件只放「可确定性地测试」的部分：
+ *  - 各服务商的门面地址与页面特征选择器
+ *  - 注入到 guest 页面执行的脚本（发送 / 读回答 / 探测登录态）
+ *  - 增量文本差分
+ *
+ * 依赖：UMD 包装，Node 里 require 单测，浏览器里 <script> 直接用
+ *       window.MBWebProviders。
+ */
+
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.MBWebProviders = factory();
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+  // 选择器只描述「页面特征」，命中不了时由 guest 脚本里的通用兜底逻辑接管，
+  // 所以站点改版时通常只需要调整这里的顺序，而不是重写脚本。
+  const PROVIDERS = [
+    {
+      id: 'deepseek',
+      label: 'DeepSeek',
+      url: 'https://chat.deepseek.com/',
+      domain: 'chat.deepseek.com',
+      guest: {
+        inputSelectors: [
+          'textarea',
+          'div[contenteditable="true"]'
+        ],
+        answerSelectors: [
+          '.ds-markdown',
+          '[class*="ds-markdown"]',
+          '.markdown',
+          '[class*="markdown"]'
+        ]
+      }
+    },
+    {
+      id: 'qwen',
+      label: '千问（Qwen）',
+      url: 'https://tongyi.aliyun.com/qianwen/',
+      domain: 'tongyi.aliyun.com',
+      guest: {
+        inputSelectors: [
+          'textarea',
+          'div[contenteditable="true"]'
+        ],
+        answerSelectors: [
+          '.qk-markdown',
+          '.markdown',
+          '[class*="markdown"]'
+        ]
+      }
+    },
+    {
+      id: 'kimi',
+      label: 'Kimi',
+      url: 'https://kimi.moonshot.cn/',
+      domain: 'kimi.moonshot.cn',
+      guest: {
+        inputSelectors: [
+          'textarea',
+          'div[contenteditable="true"]'
+        ],
+        answerSelectors: [
+          '.markdown',
+          '[class*="markdown"]',
+          '[data-testid*="message"]'
+        ]
+      }
+    }
+  ];
+
+  function getProvider(id) {
+    const key = String(id || '');
+    for (const p of PROVIDERS) {
+      if (p.id === key) return p;
+    }
+    return null;
+  }
+
+  function listProviders() {
+    return PROVIDERS.slice();
+  }
+
+  /**
+   * guest 页面里跑的主函数。
+   * 三个模式：
+   *   send  —— 找到输入框 → 填问题 → 点发送（失败则回退 Enter）
+   *   read  —— 读最后一条回答正文，并判断是否还在生成
+   *   probe —— 探测是否处于已登录状态
+   *
+   * 所有辅助函数都定义在这一个函数内部：脚本被 toString() 后注入 guest，
+   * 拿不到本模块作用域，必须自包含。
+   */
+  function guestRun(cfg, mode, arg) {
+    function isVisible(n) {
+      let r = null;
+      try { r = n.getBoundingClientRect(); } catch (e) { return false; }
+      if (!r || r.width < 24 || r.height < 12) return false;
+      let st = null;
+      try { st = window.getComputedStyle(n); } catch (e) { st = null; }
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      return true;
+    }
+
+    function labelOf(n) {
+      const parts = [];
+      if (n.getAttribute) {
+        parts.push(n.getAttribute('aria-label') || '');
+        parts.push(n.getAttribute('title') || '');
+        parts.push(n.getAttribute('placeholder') || '');
+        parts.push(n.getAttribute('data-placeholder') || '');
+      }
+      parts.push(n.textContent || '');
+      const cls = n.className;
+      if (typeof cls === 'string') parts.push(cls);
+      else if (cls && typeof cls.baseVal === 'string') parts.push(cls.baseVal);
+      return parts.join(' ');
+    }
+
+    // 找输入框：可见 + 靠页面下方 + 占位提示像「发消息」的那种。
+    function findInput() {
+      const sels = (cfg.inputSelectors || []).slice();
+      sels.push('textarea', 'div[contenteditable="true"]');
+      const nodes = [];
+      for (let i = 0; i < sels.length; i++) {
+        let list = [];
+        try { list = Array.prototype.slice.call(document.querySelectorAll(sels[i])); } catch (e) { continue; }
+        for (const n of list) if (nodes.indexOf(n) < 0) nodes.push(n);
+      }
+      const vh = window.innerHeight || 800;
+      let best = null;
+      let bestScore = -1;
+      for (const n of nodes) {
+        if (n.disabled || n.readOnly) continue;
+        if (!isVisible(n)) continue;
+        const label = labelOf(n);
+        let score = 0;
+        if (/消息|提问|发送|对话|告诉|写下|ask|message|send|chat|anything/i.test(label)) score += 50;
+        if (n.tagName === 'TEXTAREA') score += 12;
+        if (n.isContentEditable) score += 10;
+        let r = null;
+        try { r = n.getBoundingClientRect(); } catch (e) { continue; }
+        const bottom = r.bottom + (window.scrollY || 0);
+        if (bottom > vh * 0.4) score += 20;
+        score += Math.min(15, (bottom / Math.max(1, vh)) * 15);
+        if (score > bestScore) { bestScore = score; best = n; }
+      }
+      return best;
+    }
+
+    // React 受控组件必须用原型上的 setter 写值，否则 state 不更新。
+    function setValue(el, text) {
+      try { el.focus(); } catch (e) { /* 忽略 */ }
+      if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+        const proto = el.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        let setter = null;
+        try { setter = Object.getOwnPropertyDescriptor(proto, 'value').set; } catch (e) { setter = null; }
+        if (setter) setter.call(el, text);
+        else el.value = text;
+        try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) { /* 忽略 */ }
+        try { el.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) { /* 忽略 */ }
+      } else {
+        el.textContent = text;
+        try {
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+        } catch (e) {
+          try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) { /* 忽略 */ }
+        }
+      }
+    }
+
+    function findSendButton(input) {
+      let scope = null;
+      try { scope = input.closest ? input.closest('form') : null; } catch (e) { scope = null; }
+      if (!scope) {
+        let p = input.parentElement;
+        for (let i = 0; i < 5 && p; i++) p = p.parentElement;
+        scope = p || document;
+      }
+      let nodes = [];
+      try {
+        nodes = Array.prototype.slice.call(scope.querySelectorAll('button,[role="button"]'));
+      } catch (e) {
+        nodes = [];
+      }
+      let best = null;
+      let bestScore = 0;
+      let ir = null;
+      try { ir = input.getBoundingClientRect(); } catch (e) { ir = null; }
+      for (const b of nodes) {
+        if (b.disabled) continue;
+        if (!isVisible(b)) continue;
+        const label = labelOf(b);
+        let score = 0;
+        if (/发送|提交|提问|send|submit/i.test(label)) score += 60;
+        if (score === 0) continue;
+        if (ir) {
+          try {
+            const r = b.getBoundingClientRect();
+            const d = Math.abs((r.top + r.height / 2) - (ir.top + ir.height / 2))
+              + Math.abs((r.left + r.width / 2) - (ir.left + ir.width / 2));
+            score += Math.max(0, 30 - d / 20);
+          } catch (e) { /* 忽略 */ }
+        }
+        if (score > bestScore) { bestScore = score; best = b; }
+      }
+      return bestScore > 0 ? best : null;
+    }
+
+    // 取元素的可读正文：剔除脚本、样式与「深度思考」折叠块。
+    function extractText(node) {
+      let clone = null;
+      try { clone = node.cloneNode(true); } catch (e) { clone = null; }
+      if (!clone) return String(node.innerText || node.textContent || '').trim();
+      let bad = [];
+      try {
+        bad = Array.prototype.slice.call(
+          clone.querySelectorAll('script,style,noscript,template,[class*="thinking"],[class*="reasoning"],[class*="思考"]')
+        );
+      } catch (e) { bad = []; }
+      for (let i = 0; i < bad.length; i++) {
+        try { if (bad[i].parentNode) bad[i].parentNode.removeChild(bad[i]); } catch (e) { /* 忽略 */ }
+      }
+      const out = [];
+      (function walk(n) {
+        if (n.nodeType === 3) { out.push(n.nodeValue); return; }
+        if (n.nodeType !== 1) return;
+        const tag = n.tagName;
+        const block = /^(P|DIV|LI|H1|H2|H3|H4|H5|H6|TR|UL|OL|BLOCKQUOTE|PRE|SECTION|ARTICLE|HEADER)$/.test(tag);
+        if (block && out.length) out.push('\n');
+        for (let i = 0; i < n.childNodes.length; i++) walk(n.childNodes[i]);
+        if (block) out.push('\n');
+      })(clone);
+      return out.join('').replace(/\n{3,}/g, '\n\n').trim();
+    }
+
+    function collectAnswers() {
+      const sels = (cfg.answerSelectors || []).slice();
+      const nodes = [];
+      for (let i = 0; i < sels.length; i++) {
+        let list = [];
+        try { list = Array.prototype.slice.call(document.querySelectorAll(sels[i])); } catch (e) { continue; }
+        for (const n of list) if (nodes.indexOf(n) < 0) nodes.push(n);
+      }
+      return nodes;
+    }
+
+    // 排除「用户自己那条提问」：只有整条文本和问题完全一致才算。
+    // 早先用「包含问题就算提问」来排除，结果把「收到：你的问题」这种
+    // 引用了问题的正常回答也一起丢掉了 —— 网页端回答经常复述问题。
+    function isEcho(text, question) {
+      const q = String(question == null ? '' : question).replace(/\s+/g, ' ').trim();
+      const t = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+      return !!q && t === q;
+    }
+
+    // 通用兜底：所有像「消息 / markdown / 回复」的块，取最后一个非用户提问的。
+    function fallbackAnswer(question) {
+      let nodes = [];
+      try {
+        nodes = Array.prototype.slice.call(
+          document.querySelectorAll('[class*="markdown"],[class*="message"],[class*="Message"],[class*="response"],[data-testid*="message"]')
+        );
+      } catch (e) {
+        nodes = [];
+      }
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i];
+        if (!isVisible(n)) continue;
+        const t = extractText(n);
+        if (!t) continue;
+        if (isEcho(t, question)) continue;
+        return t;
+      }
+      return '';
+    }
+
+    function readAnswer(question) {
+      const nodes = collectAnswers();
+      const q = String(question == null ? '' : question).replace(/\s+/g, ' ').trim();
+      let fallback = '';
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i];
+        if (!isVisible(n)) continue;
+        const t = extractText(n);
+        if (!t) continue;
+        if (isEcho(t, question)) continue;
+        // 优先返回「没有复述问题」的那条：回答里引用问题不算复述。
+        if (!q || t.replace(/\s+/g, ' ').trim().indexOf(q) < 0) return t;
+        if (!fallback) fallback = t;
+      }
+      return fallback || fallbackAnswer(question);
+    }
+
+    function isGenerating() {
+      let btns = [];
+      try {
+        btns = Array.prototype.slice.call(document.querySelectorAll('button,[role="button"]'));
+      } catch (e) {
+        btns = [];
+      }
+      for (const b of btns) {
+        if (!isVisible(b)) continue;
+        const label = labelOf(b);
+        if (/停止生成|停止回答|中止生成|stop generating|stop response/i.test(label)) return true;
+      }
+      return false;
+    }
+
+    function hasLoginEntry() {
+      let nodes = [];
+      try {
+        nodes = Array.prototype.slice.call(document.querySelectorAll('button,a,[role="button"]'));
+      } catch (e) {
+        nodes = [];
+      }
+      // 逐个来源单独判断：把 aria-label / title / 文案拼成一个字符串再锚定匹配，
+      // 只要按钮里还带 class 名就永远匹配不上。
+      const exact = /^(登录|登入|登录\/注册|注册|立即登录|免费登录|login|sign in|log in)$/i;
+      for (const b of nodes) {
+        if (!isVisible(b)) continue;
+        const texts = [];
+        if (b.getAttribute) {
+          texts.push(b.getAttribute('aria-label') || '');
+          texts.push(b.getAttribute('title') || '');
+        }
+        texts.push(String(b.textContent || ''));
+        for (const t of texts) {
+          const s = String(t || '').trim();
+          if (s && exact.test(s)) return true;
+        }
+        // 纯图标按钮：类名里带 login / signin
+        const cls = typeof b.className === 'string' ? b.className : '';
+        if (/login|signin|sign-in/i.test(cls)) return true;
+      }
+      return false;
+    }
+
+    // 输入框里的文字（textarea 取 value，contenteditable 取 textContent）。
+    function inputText(input) {
+      if (!input) return '';
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') return String(input.value || '');
+      return String(input.textContent || '');
+    }
+
+    if (mode === 'prepare') {
+      // 找到输入框并聚焦：粘贴要用真实按键事件，必须先有焦点。
+      const input = findInput();
+      if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
+      try { input.focus(); } catch (e) { /* 忽略 */ }
+      return { ok: true, value: inputText(input) };
+    }
+
+    if (mode === 'fill') {
+      // 兜底填值：网页不认「真实粘贴」时用原生 setter + input 事件。
+      const input = findInput();
+      if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
+      setValue(input, String(arg == null ? '' : arg));
+      return { ok: true, value: inputText(input) };
+    }
+
+    if (mode === 'inputValue') {
+      const input = findInput();
+      return { ok: true, value: inputText(input) };
+    }
+
+    if (mode === 'send') {
+      const question = String(arg == null ? '' : arg);
+      const input = findInput();
+      if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
+      try { input.focus(); } catch (e) { /* 忽略 */ }
+      // 正常路径是「先粘贴、再发送」，这里只在输入框还是空时补写一次。
+      if (!inputText(input) && question) setValue(input, question);
+      const btn = findSendButton(input);
+      if (btn) {
+        try {
+          btn.click();
+          return { ok: true, via: 'button' };
+        } catch (e) { /* 回退 Enter */ }
+      }
+      try {
+        for (const type of ['keydown', 'keypress', 'keyup']) {
+          input.dispatchEvent(new KeyboardEvent(type, {
+            key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+          }));
+        }
+      } catch (e) { /* 忽略 */ }
+      return { ok: true, via: 'enter' };
+    }
+
+    if (mode === 'read') {
+      const question = String(arg == null ? '' : arg);
+      const text = readAnswer(question);
+      return { ok: true, text: text, generating: isGenerating(), found: !!text };
+    }
+
+    if (mode === 'probe') {
+      const input = findInput();
+      return {
+        ok: true,
+        hasInput: !!input,
+        hasLoginButton: hasLoginEntry(),
+        url: String(location.href || ''),
+        title: String(document.title || '')
+      };
+    }
+
+    return { ok: false, error: '未知模式：' + String(mode) };
+  }
+
+/**
+ * 从一条响应负载里找助手文本。
+ * mode=delta 表示这是增量片段（要追加），mode=full 表示这是整段（要替换）。
+ * 各家网页版的字段名不一样，这里按常见路径逐个试。
+ */
+function pickPayloadText(obj) {
+  if (!obj || typeof obj !== 'object') return { text: '', mode: '' };
+  const deltaPaths = [
+    ['choices', 0, 'delta', 'content'],
+    ['delta', 'content'],
+    ['choices', 0, 'delta', 'reasoning_content']
+  ];
+  const fullPaths = [
+    ['choices', 0, 'message', 'content'],
+    ['message', 'content'],
+    ['choices', 0, 'text'],
+    ['output', 'text'],
+    ['output', 'choices', 0, 'message', 'content'],
+    ['content'],
+    ['text'],
+    ['answer'],
+    ['data', 'content']
+  ];
+  const at = (paths) => {
+    for (const p of paths) {
+      let cur = obj;
+      let ok = true;
+      for (const seg of p) {
+        if (cur == null) { ok = false; break; }
+        cur = cur[seg];
+      }
+      if (ok && typeof cur === 'string' && cur) return cur;
+    }
+    return '';
+  };
+  const d = at(deltaPaths);
+  if (d) return { text: d, mode: 'delta' };
+  const f = at(fullPaths);
+  if (f) return { text: f, mode: 'full' };
+  return { text: '', mode: '' };
+}
+
+/** 解析一段响应体（SSE 或整段 JSON），返回助手文本。 */
+function parseReplyBody(body, pick) {
+  const s = String(body || '');
+  let full = '';
+  let sawData = false;
+  const lines = s.split('\n');
+  for (const raw of lines) {
+    const line = String(raw || '').replace(/\r$/, '').trim();
+    if (line.indexOf('data:') !== 0) continue;
+    sawData = true;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    let obj = null;
+    try { obj = JSON.parse(payload); } catch (_) { obj = null; }
+    if (!obj) continue;
+    const r = pick(obj);
+    if (!r || !r.text) continue;
+    full = r.mode === 'delta' ? (full + r.text) : r.text;
+  }
+  if (!sawData) {
+    let obj = null;
+    try { obj = JSON.parse(s); } catch (_) { obj = null; }
+    if (obj) {
+      const r = pick(obj);
+      if (r && r.text) full = r.mode === 'delta' ? (full + r.text) : r.text;
+    }
+  }
+  return { text: full, done: sawData ? /\[DONE\]/.test(s) : true };
+}
+
+/**
+ * 注入网页的「网络拦截 hook」：
+ * 网页版聊天是通过 fetch/XHR 发请求的，hook 住响应就能拿到完整回复文本，
+ * 比从 DOM 里扒文字可靠得多（DOM 只有渲染后的 markdown，还可能带「深度思考」块）。
+ * 参数 pick / parse 由 buildHookSource 注入，避免本页依赖外层作用域。
+ */
+function webHook(pick, parse) {
+  if (window.__mbWebChat) return;
+  const state = { last: { text: '', finished: false, at: 0 }, bufs: {} };
+  state.reset = function () {
+    state.last = { text: '', finished: false, at: Date.now() };
+    state.bufs = {};
+  };
+  window.__mbWebChat = state;
+
+  function publish(text, finished) {
+    state.last = { text: String(text || ''), finished: !!finished, at: Date.now() };
+    try {
+      window.dispatchEvent(new CustomEvent('mb-web-reply', { detail: state.last }));
+    } catch (_) { /* 忽略 */ }
+  }
+
+  function isChatUrl(url, method) {
+    const u = String(url || '');
+    if (!/^https?:/i.test(u)) return false;
+    if (method && String(method).toUpperCase() !== 'POST') return false;
+    if (!/chat|completion|conversation|message|reply|generate/i.test(u)) return false;
+    if (/share|history|title|avatar|upload|config|setting|model\/list/i.test(u)) return false;
+    return true;
+  }
+
+  function consume(url, chunkText) {
+    const next = (state.bufs[url] || '') + chunkText;
+    state.bufs[url] = next;
+    const r = parse(next, pick);
+    if (r && r.text) publish(r.text, false);
+  }
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function () {
+      const p = origFetch.apply(this, arguments);
+      try {
+        const input = arguments[0];
+        const init = arguments[1] || {};
+        const url = (typeof input === 'string') ? input : ((input && input.url) || '');
+        const method = init.method || (input && input.method) || 'GET';
+        if (isChatUrl(url, method)) {
+          state.bufs[url] = ''; // 新一轮：丢掉上一轮的残留
+          p.then((res) => {
+            try {
+              const clone = res.clone();
+              const reader = clone.body && clone.body.getReader ? clone.body.getReader() : null;
+              if (!reader) {
+                clone.text().then((t) => { consume(url, t); publish(state.last.text, true); }).catch(() => {});
+                return;
+              }
+              const decoder = new TextDecoder();
+              (function pump() {
+                reader.read().then((chunk) => {
+                  if (chunk.done) { publish(state.last.text, true); return; }
+                  consume(url, decoder.decode(chunk.value, { stream: true }));
+                  pump();
+                }).catch(() => {});
+              })();
+            } catch (_) { /* 忽略 */ }
+          }).catch(() => {});
+        }
+      } catch (_) { /* 忽略 */ }
+      return p;
+    };
+  }
+
+  try {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__mbUrl = url;
+      this.__mbMethod = method;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      try {
+        const url = this.__mbUrl;
+        if (isChatUrl(url, this.__mbMethod)) {
+          state.bufs[url] = '';
+          this.addEventListener('load', () => {
+            try {
+              const r = parse(String(this.responseText || ''), pick);
+              if (r && r.text) publish(r.text, true);
+            } catch (_) { /* 忽略 */ }
+          });
+        }
+      } catch (_) { /* 忽略 */ }
+      return origSend.apply(this, arguments);
+    };
+  } catch (_) { /* 忽略 */ }
+}
+
+/** 生成 hook 源码（注入网页主世界）。 */
+function buildHookSource() {
+  return '(' + webHook.toString() + ')(' + pickPayloadText.toString() + ',' + parseReplyBody.toString() + ');';
+}
+  /** 生成注入 guest 的表达式：'(' + fn + ')(' + cfg + ',' + mode + ',' + arg + ')' */
+  function buildScript(providerId, mode, arg) {
+    const p = getProvider(providerId);
+    if (!p) throw new Error('未知的服务商：' + String(providerId));
+    const cfgJson = JSON.stringify(p.guest || {});
+    const modeJson = JSON.stringify(mode);
+    const argJson = JSON.stringify(arg == null ? '' : arg);
+    return '(' + guestRun.toString() + ')(' + cfgJson + ',' + modeJson + ',' + argJson + ')';
+  }
+
+  function buildSendScript(providerId, question) {
+    return buildScript(providerId, 'send', question);
+  }
+
+  function buildReadScript(providerId, question) {
+    return buildScript(providerId, 'read', question);
+  }
+
+  function buildProbeScript(providerId) {
+    return buildScript(providerId, 'probe', '');
+  }
+
+  function buildPrepareScript(providerId) {
+    return buildScript(providerId, 'prepare', '');
+  }
+
+  function buildFillScript(providerId, text) {
+    return buildScript(providerId, 'fill', text);
+  }
+
+  function buildInputValueScript(providerId) {
+    return buildScript(providerId, 'inputValue', '');
+  }
+
+  /** 增量差分：网页端回答是整段刷新的，这里算出「新增的那一段」。 */
+  function diffText(prev, next) {
+    const a = String(prev == null ? '' : prev);
+    const b = String(next == null ? '' : next);
+    if (!a) return { delta: b, full: b };
+    if (b === a) return { delta: '', full: b };
+    if (b.indexOf(a) === 0) return { delta: b.slice(a.length), full: b };
+    // 文本被整体改写（重新生成）：整段替换。
+    return { delta: b, full: b };
+  }
+
+  /** Node 侧解析入口（单测用）。 */
+  function extractReplyFromBody(body) {
+    return parseReplyBody(body, pickPayloadText);
+  }
+
+  return {
+    PROVIDERS,
+    listProviders,
+    getProvider,
+    buildSendScript,
+    buildReadScript,
+    buildProbeScript,
+    buildPrepareScript,
+    buildFillScript,
+    buildInputValueScript,
+    buildHookSource,
+    pickPayloadText,
+    parseReplyBody,
+    extractReplyFromBody,
+    diffText
+  };
+});

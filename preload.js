@@ -142,6 +142,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentSessionPinBatch: (ids, pinned) => ipcRenderer.invoke('mb-agent-session-pin-batch', ids, pinned),
   agentSessionDeleteBatch: (ids) => ipcRenderer.invoke('mb-agent-session-delete-batch', ids),
   agentSessionExport: (id) => ipcRenderer.invoke('mb-agent-session-export', id),
+  // 网页端登录模式：直接落盘一段对话（不经过模型接口）
+  agentSessionSaveRaw: (payload) => ipcRenderer.invoke('mb-agent-session-save-raw', payload),
+  // 网页端登录模式：把网页端回复交给主进程执行工具，返回要回填的结果
+  agentWebTurn: (payload) => ipcRenderer.invoke('mb-agent-web-turn', payload),
+  // 网页端模式的工具提示词（含可用工具清单）
+  agentWebPrompt: () => ipcRenderer.invoke('mb-agent-web-prompt'),
+  // 往网页端输入框「真实粘贴」一段文字（合成事件可能被网页忽略）
+  webviewPaste: (webContentsId, text) => ipcRenderer.invoke('mb-webview-paste', webContentsId, text),
+  // 清除某个站点的登录态（退出网页端登录用）
+  clearSiteData: (domain) => ipcRenderer.invoke('mb-clear-site-data', domain),
   // 主进程需要当前网页正文时向渲染层发请求（webview 在 guest 进程）
   onAgentContextRequest: (cb) => {
     const listener = (_e, payload) => cb(payload);

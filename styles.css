@@ -1134,6 +1134,14 @@ body.sidebar-resizing .sidebar-resizer-grip {
   border-radius: 8px;
   background: var(--btn-ghost-bg);
 }
+/* 登录方式下拉（1. API Key / 2. 网页端登录）：与下面两个模式区分隔 */
+.ag-mode-row {
+  padding-bottom: 5px;
+  border-bottom: 1px dashed var(--surface-border);
+}
+.ag-mode-select { font-weight: 600; }
+/* 两个模式各自的内容区（.ag-root .hidden 已能整体隐藏） */
+.ag-pane { display: flex; flex-direction: column; gap: 5px; }
 .ag-row { display: flex; flex-direction: column; gap: 2px; }
 .ag-label { font-size: 11px; color: var(--fg-secondary); }
 .ag-input {

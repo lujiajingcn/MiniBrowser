@@ -28,6 +28,9 @@ const DEFAULT_CONFIG = {
   autoTitle: true,
   // 三期：本地文件工作区（绝对路径，主进程会填默认为 <userData>/AgentWorkspace）。
   workspaceRoot: '',
+  // 登录方式：apikey（默认，走 OpenAI 兼容接口）/ web（网页端登录，复用网页版会话）
+  authMode: 'apikey',
+  webProvider: 'deepseek',
   // 三期：角色 / 技能 / MCP server / delegate 子智能体
   activeRole: 'default',
   roles: [],
@@ -514,6 +517,16 @@ function validateConfigPatch(patch, current) {
   }
   if ('includePage' in patch) next.includePage = !!patch.includePage;
   if ('autoTitle' in patch) next.autoTitle = !!patch.autoTitle;
+  if ('authMode' in patch) {
+    const am = String(patch.authMode || '').trim();
+    if (am !== 'apikey' && am !== 'web') return { ok: false, error: '登录方式只能是 apikey 或 web' };
+    next.authMode = am;
+  }
+  if ('webProvider' in patch) {
+    const wp = String(patch.webProvider || '').trim();
+    if (!/^[a-z0-9_-]{1,32}$/i.test(wp)) return { ok: false, error: '服务商 id 不合法' };
+    next.webProvider = wp;
+  }
   if ('allowDelegation' in patch) next.allowDelegation = !!patch.allowDelegation;
   if ('workspaceRoot' in patch) {
     const root = FS.normalizeRoot(patch.workspaceRoot);
@@ -583,6 +596,89 @@ function validateConfigPatch(patch, current) {
     next.temperature = n;
   }
   return { ok: true, config: next };
+}
+
+// ---------- 网页端登录（web 模式）的工具协议 ----------
+
+// 网页端没有 system 提示位，工具协议只能塞进对话里（见 buildWebToolPrompt）。
+// 模型按约定输出 minibrowser_tool 代码块，主进程解析后走同一套工具白名单。
+const WEB_TOOL_BLOCK_LANG = 'minibrowser_tool';
+
+/**
+ * 从网页端回复里抽取工具调用块。
+ * 格式：三个反引号 + minibrowser_tool + 一行 JSON。
+ * 解析不出来就当普通文本 —— 模型没调用工具时本来就不该有这些块。
+ */
+function extractWebToolCalls(text) {
+  const out = [];
+  const s = String(text || '');
+  const fence = new RegExp('```' + WEB_TOOL_BLOCK_LANG + '[ \\t]*\\r?\\n?([\\s\\S]*?)```', 'g');
+  let m;
+  while ((m = fence.exec(s)) !== null) {
+    const body = String(m[1] || '').trim();
+    if (!body) continue;
+    let obj = null;
+    try { obj = JSON.parse(body); } catch (_) { obj = null; }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
+    const name = String(obj.name || obj.tool || '').trim();
+    if (!name) continue;
+    // 只认白名单里的工具名：提示词里带着工具块格式示例，模型把提示词复述回来时，
+    // 里面的 {"name":"工具名"} 会被误当成真调用。
+    if (!ALLOWED_TOOLS.has(name) && !MCP.parseMcpToolName(name)) continue;
+    let args = obj.arguments;
+    if (args == null) args = obj.args;
+    if (typeof args === 'string') {
+      try { args = JSON.parse(args); } catch (_) { args = {}; }
+    }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+    out.push({ name, args });
+  }
+  return out;
+}
+
+/**
+ * 网页端模式的提示词：把工具清单与调用协议讲清楚。
+ * 网页版聊天没有 system 提示位，所以这段会被拼在用户的第一条消息前面。
+ */
+function buildWebToolPrompt(toolDefs) {
+  const list = (toolDefs && toolDefs.length) ? toolDefs : TOOL_DEFINITIONS;
+  const lines = [];
+  lines.push('你是 MiniBrowser 浏览器侧边栏里的网页助手，使用简体中文回答，力求简洁、准确、结构化。');
+  lines.push('');
+  lines.push('你可以调用本机工具来获取信息。需要工具时，只输出一个工具调用代码块并停下等待；不要凭空编造工具结果。');
+  lines.push('');
+  lines.push('工具调用代码块格式（必须独立成块，一次只调用一个工具）：');
+  lines.push('```' + WEB_TOOL_BLOCK_LANG);
+  lines.push('{"name": "工具名", "arguments": {}}');
+  lines.push('```');
+  lines.push('');
+  lines.push('可用工具：');
+  for (const t of list) {
+    const f = (t && t.function) || {};
+    if (!f.name) continue;
+    const props = (f.parameters && f.parameters.properties) ? Object.keys(f.parameters.properties) : [];
+    const argText = props.length ? ('（参数：' + props.join('、') + '）') : '';
+    lines.push('- ' + f.name + '：' + String(f.description || '') + argText);
+  }
+  lines.push('');
+  lines.push('规则：');
+  lines.push('- 需要当前网页正文、搜索网页、打开网页或保存文字时，先调用对应工具，再依据回传结果回答。');
+  lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就不要重试或换工具绕过。');
+  lines.push('- 工具结果会以「[工具结果]」开头的消息回传给你；拿到结果后继续回答，或再调用下一个工具。');
+  lines.push('- 工具最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮；不需要工具时直接给最终回答。');
+  return lines.join('\n');
+}
+
+/** 把工具执行结果格式化成回传给网页端的文本。 */
+function formatWebToolResults(results) {
+  const lines = ['[工具结果]'];
+  for (const r of results || []) {
+    if (!r) continue;
+    lines.push('工具：' + String(r.name || '') + '（' + (r.ok ? '成功' : '失败') + '）');
+    const c = r.content;
+    lines.push(typeof c === 'string' ? c : JSON.stringify(c == null ? {} : c));
+  }
+  return lines.join('\n');
 }
 
 /** 把选区 / 页面信息格式化为附加在 user message 前的上下文块。 */
@@ -660,6 +756,10 @@ module.exports = {
   ALLOWED_TOOLS,
   allToolDefinitions,
   buildSystemPrompt,
+  extractWebToolCalls,
+  buildWebToolPrompt,
+  formatWebToolResults,
+  WEB_TOOL_BLOCK_LANG,
   TOOL_RISK,
   TOOL_APPROVAL_TIMEOUT_MS,
   toolNeedsApproval,

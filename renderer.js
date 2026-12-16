@@ -5625,6 +5625,302 @@ function samePageUrl(a, b) {
   return !!x && !!y && x === y;
 }
 
+// ---------- 网页端登录（DeepSeek / 千问 / Kimi） ----------
+// 网页端登录模式不调用任何模型接口：直接复用浏览器里已登录的网页版会话。
+// 每个服务商一个常驻的隐藏 webview（共用默认 session，网页端登录态天然共享），
+// 在里面发问题、轮询回答，因此不需要 API key，也不碰官方接口鉴权。
+const WEB_CHAT_POLL_MS = 900;
+const WEB_CHAT_TIMEOUT_MS = 240000;   // 网页端思考可能很久，给 4 分钟
+const WEB_CHAT_STABLE_ROUNDS = 3;     // 连续 3 轮文本不变视为生成结束
+const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
+const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
+
+function webProviders() {
+  return (typeof window !== 'undefined' && window.MBWebProviders) ? window.MBWebProviders : null;
+}
+
+function webProviderById(id) {
+  const P = webProviders();
+  return P ? P.getProvider(id) : null;
+}
+
+function webSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function webWaitUntil(cond, timeoutMs, stepMs) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    let ok = false;
+    try { ok = !!cond(); } catch (e) { ok = false; }
+    if (ok) return true;
+    await webSleep(stepMs || 300);
+  }
+  return false;
+}
+
+/**
+ * webview 的 executeJavaScript 可能永远不 resolve（页面还没挂上 / 加载中 / 被拦截）。
+ * 统一加超时，避免智能体侧栏卡在「网页端思考中…」出不来。
+ */
+function webExec(wv, code, timeoutMs) {
+  const task = wv.executeJavaScript(code, true);
+  const ms = timeoutMs || 8000;
+  return Promise.race([
+    task,
+    new Promise((resolve) => { setTimeout(() => resolve({ __timeout: true }), ms); })
+  ]);
+}
+
+/** 取（或创建）某服务商的常驻隐藏 webview。 */
+function getWebChatSession(providerId) {
+  const provider = webProviderById(providerId);
+  if (!provider) return null;
+  const exist = webChatSessions.get(providerId);
+  if (exist) {
+    // 服务商地址变了（切换站点）：把已开的会话页导航到新地址，
+    // 否则探测到的还是旧页面。
+    if (exist.url && exist.url !== provider.url) {
+      exist.url = provider.url;
+      exist.ready = false;
+      exist.error = '';
+      try { exist.wv.src = provider.url; } catch (e) { /* 忽略 */ }
+    }
+    return exist;
+  }
+  const wv = document.createElement('webview');
+  wv.className = 'webview agent-hidden-webview';
+  wv.useragent = WEBVIEW_UA;
+  // 与读取正文同理：移出屏幕但保留尺寸，opacity:0 的页面在 SPA 下不渲染，
+  // 就读不到回答内容了。
+  wv.style.cssText =
+    'position:absolute!important;left:-10000px!important;top:0!important;' +
+    'width:1200px!important;height:900px!important;opacity:0!important;' +
+    'pointer-events:none!important;z-index:-1!important;';
+  const sess = { provider, wv, url: provider.url, ready: false, error: '', aborted: false };
+  webChatSessions.set(providerId, sess);
+  const markReady = () => { sess.ready = true; sess.error = ''; };
+  wv.addEventListener('dom-ready', markReady);
+  wv.addEventListener('did-finish-load', markReady);
+  wv.addEventListener('did-fail-load', (e) => {
+    sess.error = '网页加载失败（' + ((e && e.errorCode) || '未知') + '）';
+  });
+  document.body.appendChild(wv);
+  wv.src = provider.url;
+  return sess;
+}
+
+/** 打开网页登录页（可见标签），用户在那里完成扫码/账号登录。 */
+function webChatOpenLogin(providerId) {
+  const provider = webProviderById(providerId);
+  if (!provider) return { ok: false, error: '未知的服务商' };
+  let tab = null;
+  try {
+    tab = window.mbAgentHost && window.mbAgentHost.openTab ? window.mbAgentHost.openTab(provider.url) : null;
+  } catch (e) {
+    tab = null;
+  }
+  if (!tab) return { ok: false, error: '打开网页登录失败' };
+  return { ok: true, url: provider.url, tab };
+}
+
+/** 探测当前网页端是否处于已登录状态。 */
+async function webChatProbe(providerId) {
+  const P = webProviders();
+  const provider = webProviderById(providerId);
+  if (!P || !provider) return { ok: false, error: '网页端登录模块不可用', loggedIn: false };
+  const sess = getWebChatSession(providerId);
+  if (!sess) return { ok: false, error: '未知的服务商', loggedIn: false };
+  await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
+  if (sess.error) return { ok: false, error: sess.error, loggedIn: false };
+  // SPA 需要渲染时间：最多重试 4 次，等到输入框出现为止。
+  let last = null;
+  for (let i = 0; i < 4; i++) {
+    if (sess.error) break;
+    try {
+      last = await webExec(sess.wv, P.buildProbeScript(providerId), 8000);
+      if (last && last.__timeout) last = null;
+    } catch (e) {
+      last = null;
+    }
+    if (last && last.hasInput) break;
+    await webSleep(1200);
+  }
+  if (!last) return { ok: false, error: '读取网页状态失败', loggedIn: false };
+  return {
+    ok: true,
+    loggedIn: !!last.hasInput && !last.hasLoginButton,
+    hasInput: !!last.hasInput,
+    hasLoginButton: !!last.hasLoginButton,
+    url: last.url || '',
+    title: last.title || ''
+  };
+}
+
+/** 中断当前网页端对话（对应面板上的「停止」）。 */
+function webChatAbort(providerId) {
+  const sess = webChatSessions.get(providerId);
+  if (sess) sess.aborted = true;
+}
+
+/** 退出网页端登录：销毁隐藏会话页并清掉该站点的登录态。 */
+async function webChatLogout(providerId) {
+  const provider = webProviderById(providerId);
+  const sess = webChatSessions.get(providerId);
+  if (sess) {
+    try { if (sess.wv.parentNode) sess.wv.parentNode.removeChild(sess.wv); } catch (e) { /* 忽略 */ }
+    webChatSessions.delete(providerId);
+  }
+  let cleared = false;
+  if (provider && provider.domain && window.electronAPI && window.electronAPI.clearSiteData) {
+    try {
+      const r = await window.electronAPI.clearSiteData(provider.domain);
+      cleared = !!(r && r.ok);
+    } catch (e) {
+      cleared = false;
+    }
+  }
+  return { ok: true, cleared };
+}
+
+/**
+ * 往网页端输入框填一段文字。
+ * 优先「真实粘贴」（系统剪贴板 + Ctrl+V，isTrusted=true）：网页版聊天多是 React 受控组件，
+ * 合成 input 事件经常不被采纳；粘贴没生效再退回「原生 setter + input 事件」。
+ */
+async function webChatFill(sess, providerId, text) {
+  const P = webProviders();
+  const prep = await webExec(sess.wv, P.buildPrepareScript(providerId), 8000);
+  if (!prep || prep.__timeout || !prep.ok) {
+    throw new Error((prep && prep.error) || '网页端未找到输入框（页面结构可能已变化）');
+  }
+  let pasted = false;
+  if (window.electronAPI && window.electronAPI.webviewPaste && typeof sess.wv.getWebContentsId === 'function') {
+    try {
+      const r = await window.electronAPI.webviewPaste(sess.wv.getWebContentsId(), text);
+      pasted = !!(r && r.ok);
+    } catch (e) {
+      pasted = false;
+    }
+  }
+  if (pasted) {
+    await webSleep(350);
+    const check = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
+    const got = String((check && check.value) || '');
+    const head = String(text || '').slice(0, 24);
+    if (got && head && got.indexOf(head) >= 0) return { ok: true, via: 'paste' };
+  }
+  const filled = await webExec(sess.wv, P.buildFillScript(providerId, text), 8000);
+  if (!filled || filled.__timeout || !filled.ok) {
+    throw new Error('网页端输入框写入失败');
+  }
+  return { ok: true, via: 'fill' };
+}
+
+/** 注入网络拦截 hook：网页跳转会把它清掉，所以每次加载后都要重装。 */
+async function installWebHook(sess) {
+  if (sess.hooked) return true;
+  const P = webProviders();
+  if (!P) return false;
+  try {
+    await webExec(sess.wv, P.buildHookSource(), 8000);
+    sess.hooked = true;
+  } catch (e) {
+    sess.hooked = false;
+  }
+  return sess.hooked;
+}
+
+/**
+ * 在网页端会话里问一个问题，并把回答按增量回调吐出去。
+ * handlers: { onDelta(delta, fullText), onDone(fullText), onTimeout(fullText), onAborted() }
+ * 返回本轮的完整回复文本（供上层做工具调用解析）。
+ */
+async function webChatSend(providerId, question, handlers) {
+  const P = webProviders();
+  const provider = webProviderById(providerId);
+  if (!P || !provider) throw new Error('网页端登录模块不可用');
+  const sess = getWebChatSession(providerId);
+  if (!sess) throw new Error('未知的服务商');
+  sess.aborted = false;
+  const probe = await webChatProbe(providerId);
+  if (!probe.ok) throw new Error(probe.error || '网页端状态检测失败');
+  if (!probe.loggedIn) {
+    throw new Error(provider.label + ' 网页端未登录：请先点「打开网页登录」完成登录');
+  }
+  await installWebHook(sess);
+  // 复位捕获状态：只认本轮的新回复
+  try {
+    await webExec(sess.wv, '(window.__mbWebChat && window.__mbWebChat.reset && window.__mbWebChat.reset(), true)', 5000);
+  } catch (e) { /* 忽略 */ }
+  // 发送前先记下当前回答：常驻页面里上一轮回答还在，
+  // 不做基线对比会把旧答案当成本轮答案直接返回。
+  let baseline = '';
+  try {
+    const before = await webExec(sess.wv, P.buildReadScript(providerId, ''), 8000);
+    baseline = String((before && before.text) || '');
+  } catch (e) {
+    baseline = '';
+  }
+  await webChatFill(sess, providerId, question);
+  const sent = await webExec(sess.wv, P.buildSendScript(providerId, question), 12000);
+  if (!sent || sent.__timeout) throw new Error('网页端发送超时（页面可能未加载完成或被拦截）');
+  if (!sent.ok) throw new Error((sent && sent.error) || '网页端发送失败');
+  let last = '';
+  let stable = 0;
+  let hasNewAnswer = false; // 本轮是否已经出现过与基线不同的新回答
+  const started = Date.now();
+  while (Date.now() - started < WEB_CHAT_TIMEOUT_MS) {
+    await webSleep(WEB_CHAT_POLL_MS);
+    if (sess.aborted) {
+      if (handlers.onAborted) handlers.onAborted();
+      return '';
+    }
+    // 优先用 hook 抓到的原始回复：比 DOM 可靠（没有渲染噪音，也没有「深度思考」块）。
+    let text = '';
+    let finished = false;
+    try {
+      const cap = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.last) || null)', 5000);
+      if (cap && !cap.__timeout && cap.text) {
+        text = String(cap.text || '');
+        finished = !!cap.finished;
+      }
+    } catch (e) { /* 忽略 */ }
+    if (!text) {
+      // 兜底：从 DOM 读。
+      let r = null;
+      try {
+        r = await webExec(sess.wv, P.buildReadScript(providerId, question), 8000);
+        if (r && r.__timeout) r = null;
+      } catch (e) {
+        r = null;
+      }
+      text = String((r && r.text) || '');
+      finished = !!(r && !r.generating);
+    }
+    if (text && text !== last) {
+      // 文本变了：可能是新回答开始出现，也可能只是页面重新渲染了一遍。
+      // 判定「是不是本轮的新回答」要用发送前的基线，而不是上一轮的文本。
+      stable = 0;
+      const d = P.diffText(last, text);
+      if (text !== baseline) hasNewAnswer = true;
+      if (d.delta && handlers.onDelta) handlers.onDelta(d.delta, text);
+      last = text;
+    } else if (text) {
+      // 连续多轮文本不变 → 生成结束。
+      stable++;
+    }
+    // hook 明确说流结束了就收尾；它没说但文本很久没变，也按结束处理（流没关）。
+    const quiet = stable >= WEB_CHAT_STABLE_ROUNDS;
+    const longQuiet = stable >= WEB_CHAT_STABLE_ROUNDS * 3;
+    if (hasNewAnswer && text && quiet && (finished || longQuiet)) {
+      if (handlers.onDone) handlers.onDone(text);
+      return text;
+    }
+  }
+  if (handlers.onTimeout) handlers.onTimeout(last);
+  return last;
+}
 window.mbAgentHost = {
   getContext: async () => {
     const tab = activeTab();
@@ -5702,6 +5998,15 @@ window.mbAgentHost = {
     return ctx;
   },
   readUrl: (url) => readUrlViaHiddenWebview(url),
+  // 网页端登录：复用浏览器里已登录的网页版会话，无需 API key。
+  webChat: {
+    providers: () => (webProviders() ? webProviders().listProviders() : []),
+    openLogin: (id) => webChatOpenLogin(id),
+    probe: (id) => webChatProbe(id),
+    send: (id, question, handlers) => webChatSend(id, question, handlers || {}),
+    abort: (id) => webChatAbort(id),
+    logout: (id) => webChatLogout(id)
+  },
   openTab: (url) => {
     const safe = String(url || '');
     if (!/^https?:\/\//i.test(safe)) return null;

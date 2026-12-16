@@ -194,6 +194,57 @@ test('三期：allToolDefinitions / buildSystemPrompt', () => {
   assert.equal(P.buildSystemPrompt(null).includes('网页助手'), true);
 });
 
+test('网页端：extractWebToolCalls 解析工具调用块', () => {
+  const t1 = '好的，我先读页面。' + '\n' + '```minibrowser_tool' + '\n' + '{"name":"read_current_page","arguments":{}}' + '\n' + '```';
+  const calls = P.extractWebToolCalls(t1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'read_current_page');
+  assert.deepEqual(calls[0].args, {});
+
+  const t2 = '```minibrowser_tool' + '\n' + '{"name":"search_web","arguments":{"query":"天气"}}' + '\n' + '```';
+  assert.equal(P.extractWebToolCalls(t2)[0].args.query, '天气');
+
+  // 参数写成字符串也要能吃下
+  const t3 = '```minibrowser_tool' + '\n' + '{"name":"search_web","arguments":"{\\"query\\":\\"x\\"}"}' + '\n' + '```';
+  assert.equal(P.extractWebToolCalls(t3)[0].args.query, 'x');
+
+  // 普通回答里没有工具块 → 不产出调用
+  assert.equal(P.extractWebToolCalls('这是普通回答').length, 0);
+  assert.equal(P.extractWebToolCalls('```js' + '\n' + 'const a = 1;' + '\n' + '```').length, 0);
+  // 块里不是合法 JSON → 忽略
+  assert.equal(P.extractWebToolCalls('```minibrowser_tool' + '\n' + 'not json' + '\n' + '```').length, 0);
+});
+
+test('网页端：未知工具名的块不算调用（模型复述提示词时不误触发）', () => {
+  const echoed = '复述提示词：' + '\n```minibrowser_tool' + '\n{"name": "工具名", "arguments": {}}' + '\n```';
+  assert.equal(P.extractWebToolCalls(echoed).length, 0);
+  const bogus = '```minibrowser_tool' + '\n{"name":"rm_rf","arguments":{}}' + '\n```';
+  assert.equal(P.extractWebToolCalls(bogus).length, 0);
+  const real = '```minibrowser_tool' + '\n{"name":"read_current_page","arguments":{}}' + '\n```';
+  assert.equal(P.extractWebToolCalls(real).length, 1);
+});
+
+test('网页端：buildWebToolPrompt 带上工具清单与协议', () => {
+  const p = P.buildWebToolPrompt(P.TOOL_DEFINITIONS);
+  assert.ok(p.includes('minibrowser_tool'));
+  assert.ok(p.includes('read_current_page'));
+  assert.ok(p.includes('search_web'));
+  assert.ok(p.includes('save_text_clip'));
+  assert.ok(p.includes('[工具结果]'));
+});
+
+test('网页端：formatWebToolResults 拼出可回传的结果文本', () => {
+  const s = P.formatWebToolResults([
+    { name: 'read_current_page', ok: true, content: { url: 'https://x.test', pageText: '正文' } },
+    { name: 'open_tab', ok: false, content: { error: '用户已拒绝执行该工具' } }
+  ]);
+  assert.ok(s.includes('[工具结果]'));
+  assert.ok(s.includes('read_current_page'));
+  assert.ok(s.includes('成功'));
+  assert.ok(s.includes('失败'));
+  assert.ok(s.includes('用户已拒绝执行该工具'));
+});
+
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }
