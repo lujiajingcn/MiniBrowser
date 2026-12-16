@@ -63,8 +63,12 @@
     {
       id: 'kimi',
       label: 'Kimi',
-      url: 'https://kimi.moonshot.cn/',
-      domain: 'kimi.moonshot.cn',
+      // Kimi 网页版已迁到 www.kimi.com（旧地址 kimi.moonshot.cn 现在只会 302 过去）。
+      // domain 同时用于「退出登录」清站点数据，必须跟着改，否则清的是旧站。
+      // 注意：Kimi 的回复走 WebSocket + protobuf（notilo.kimi.com/im/v1/subscribe/ws），
+      // fetch/XHR 的网络 hook 抓不到，只能走 DOM 兜底通道（真机验证可用）。
+      url: 'https://www.kimi.com/',
+      domain: 'www.kimi.com',
       guest: {
         inputSelectors: [
           'textarea',
@@ -194,7 +198,14 @@
       }
       let nodes = [];
       try {
-        nodes = Array.prototype.slice.call(scope.querySelectorAll('button,[role="button"]'));
+        // 有的站点（Kimi）发送按钮是个纯图标 div：没有 role、没有 aria-label、没有文案，
+        // 只靠 class（send-button-container）区分。只搜 button/[role=button] 会漏掉它，
+        // 合成回车不生效时整条发送链就断了。这里按「类名明确是发送按钮」补充候选，
+        // 不用泛化的 [class*="send"]（会误命中 send-loading 这类装饰元素）。
+        nodes = Array.prototype.slice.call(scope.querySelectorAll(
+          'button,[role="button"],[class*="send-button"],[class*="sendButton"],' +
+          '[class*="submit-button"],[class*="submitButton"],[class*="icon-send"]'
+        ));
       } catch (e) {
         nodes = [];
       }
@@ -203,8 +214,14 @@
       let ir = null;
       try { ir = input.getBoundingClientRect(); } catch (e) { ir = null; }
       for (const b of nodes) {
-        if (b.disabled && !allowDisabled) continue;
+        // div 没有 disabled 属性，禁用态体现在 class（如 send-button-container disabled）。
+        const cls = typeof b.className === 'string' ? b.className : '';
+        const disabled = !!b.disabled
+          || (b.getAttribute && b.getAttribute('aria-disabled') === 'true')
+          || /(^|\s)disabled(\s|$)/i.test(cls);
+        if (disabled && !allowDisabled) continue;
         if (!isVisible(b)) continue;
+        // labelOf 会把 className 也拼进来：send-button-container 这类类名本身就带 send。
         const label = labelOf(b);
         let score = 0;
         if (/发送|提交|提问|send|submit/i.test(label)) score += 60;
@@ -360,6 +377,20 @@
         if (!isVisible(b)) continue;
         const label = labelOf(b);
         if (/停止生成|停止回答|中止生成|stop generating|stop response/i.test(label)) return true;
+      }
+      // 图标式停止按钮：Kimi 生成中发送按钮本身变成 class="send-button-container stop"，
+      // 没有文案也没有 aria，靠标签永远认不出来。只认独立 class token（[class~=stop]），
+      // 不做子串匹配，避免命中 stopped/stopwatch 这类无关类名。
+      let stops = [];
+      try {
+        stops = Array.prototype.slice.call(
+          document.querySelectorAll('[class~="stop"],[class*="stop-button"],[class*="stopButton"]')
+        );
+      } catch (e) {
+        stops = [];
+      }
+      for (const b of stops) {
+        if (isVisible(b)) return true;
       }
       return false;
     }

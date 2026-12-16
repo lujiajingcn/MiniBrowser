@@ -130,6 +130,52 @@ const NOSEND_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Moc
   <\/script>
 </body></html>`;
 
+// Kimi 新版输入区形态（照抄真机）：div.chat-input-editor 富文本输入框 + 一个
+// 「无 role、无 aria、无文案」的图标发送按钮 div.send-button-container。
+// 禁用/可用/生成中全在 class 上：disabled（空输入）→ 正常 → stop（生成中）。
+// 合成回车一律忽略（真机也这样），只认按钮点击或真实回车 —— 这样一旦发送按钮
+// 识别不到，用例会明确失败，而不是靠回车兜底掩盖问题。
+const KIMI_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock Kimi</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" class="chat-input-editor" contenteditable="true" role="textbox"
+         data-placeholder="给 Kimi 发消息" style="width:600px;height:40px"></div>
+    <div id="send" class="send-button-container disabled" style="width:36px;height:36px"><svg width="16" height="16"></svg></div>
+  </div>
+  <div id="log"></div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    function refresh() {
+      btn.className = 'send-button-container' + (String(ed.textContent || '').trim() ? '' : ' disabled');
+    }
+    function send() {
+      var q = String(ed.textContent || '').trim();
+      if (!q) return;
+      window.__sentVia = 'button';
+      // 生成中：同一个按钮变成停止按钮（class 变 stop，仍然没有文案）
+      btn.className = 'send-button-container stop';
+      var box = document.createElement('div');
+      box.className = 'markdown';
+      box.textContent = '收到：' + q;
+      setTimeout(function () {
+        document.getElementById('log').appendChild(box);
+        btn.className = 'send-button-container disabled';
+      }, 900);
+      ed.textContent = '';
+    }
+    ed.addEventListener('input', refresh);
+    ed.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      if (!e.isTrusted) return; // 真机忽略合成按键，这里也一样
+      window.__sentVia = 'enter';
+      send();
+    });
+    btn.addEventListener('click', function () { send(); });
+    refresh();
+  <\/script>
+</body></html>`;
+
 // 回车 / 点击会清空输入框，但不发任何请求、也不产生回答：
 // 验证「页面 45 秒内没有任何 POST」时提前报错。
 const SILENT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 静默</title></head>
@@ -163,6 +209,7 @@ function startServer() {
       if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
       else if (req.url.indexOf('stateful') >= 0) res.end(statefulLoggedIn ? CHAT_PAGE : STATEFUL_LOGGED_OUT);
       else if (req.url.indexOf('qwen') >= 0) res.end(QWEN_PAGE);
+      else if (req.url.indexOf('kimi') >= 0) res.end(KIMI_PAGE);
       else if (req.url.indexOf('nosend') >= 0) res.end(NOSEND_PAGE);
       else if (req.url.indexOf('silent') >= 0) res.end(SILENT_PAGE);
       else res.end(CHAT_PAGE);
@@ -329,6 +376,25 @@ async function main() {
   log('step: 千问形态发送 ' + JSON.stringify(sent2));
   check('千问形态：补真实回车后能发出并拿到回答',
     sent2 && sent2.ok && sent2.text.indexOf('千问形态测试') >= 0, JSON.stringify(sent2).slice(0, 240));
+
+  // F2. Kimi 形态：发送按钮是个无 role、无文案的图标 div（send-button-container）。
+  //     用 provider 自己的默认选择器（contenteditable + .markdown），只把地址指到 mock。
+  //     验证点：点得到图标按钮发出去（而不是靠真实回车兜底），并且能读回回答。
+  await js("(function(){const p=window.MBWebProviders.listProviders().find(x=>x.id==='kimi');" +
+    "p.url=" + JSON.stringify(base + '/kimi.html') + ";return !!p;})()");
+  const sentK = await jsT("window.mbAgentHost.webChat.send('kimi','Kimi形态测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 120000, 'Kimi 形态发送');
+  log('step: Kimi 形态发送 ' + JSON.stringify(sentK));
+  check('Kimi 形态：点图标发送按钮能发出并拿到回答',
+    sentK && sentK.ok && String(sentK.text || '').indexOf('Kimi形态测试') >= 0,
+    JSON.stringify(sentK).slice(0, 240));
+  const sentVias = await js("(async function(){const out=[];" +
+    "for(const wv of [...document.querySelectorAll('webview.agent-hidden-webview')]){" +
+    "try { out.push(await wv.executeJavaScript('window.__sentVia || \"\"', true)); }" +
+    "catch(e){ out.push('err'); }} return out;})()");
+  log('step: 发送通道记录 ' + JSON.stringify(sentVias));
+  check('Kimi 形态：走的是图标按钮点击（不是回车兜底）',
+    Array.isArray(sentVias) && sentVias.indexOf('button') >= 0, JSON.stringify(sentVias));
 
   // H. 发送按钮和回车都不做事（输入框一直留着文字）：必须报「没发出去」并且不等满 4 分钟。
   //    注意不能因为「输入框还留着文字」就立刻判死 —— 有的网页发出去后并不清空输入框，

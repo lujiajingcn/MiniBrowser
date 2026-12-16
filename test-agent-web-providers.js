@@ -251,6 +251,20 @@ test('服务商清单：DeepSeek / 千问 / Kimi 三项，字段齐全', () => {
   }
 });
 
+test('服务商地址与「退出登录」清的域名一致', () => {
+  // domain 用于退出登录时清站点数据，跟 url 主机名不一致就会清错站（千问迁移时踩过）。
+  for (const p of W.listProviders()) {
+    const host = new URL(p.url).hostname;
+    assert.equal(p.domain, host, p.id + ' 的 domain 必须等于 url 的主机名');
+  }
+});
+
+test('Kimi 使用迁移后的新域名 www.kimi.com（旧站只做 302）', () => {
+  const p = W.getProvider('kimi');
+  assert.equal(new URL(p.url).hostname, 'www.kimi.com');
+  assert.equal(p.domain, 'www.kimi.com');
+});
+
 test('getProvider：按 id 取服务商，未知 id 返回 null', () => {
   assert.equal(W.getProvider('deepseek').label, 'DeepSeek');
   assert.equal(W.getProvider('nope'), null);
