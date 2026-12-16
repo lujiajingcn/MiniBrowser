@@ -1048,7 +1048,11 @@
       el.webStatus.textContent = '已登录：' + (r.title || el.providerSel.value);
       el.webStatus.className = 'ag-config-status ok';
     } else {
-      el.webStatus.textContent = '未登录：点「打开网页登录」完成登录后，再点「检测登录状态」。';
+      // 把探测实际看到的页面与两个判据一起写出来：只说「未登录」时，
+      // 分不清是页面没登录、没找到输入框，还是登录按钮没消失。
+      const seen = '（实际页面：' + (r.url || '未知') + '；输入框' + (r.hasInput ? '有' : '无') +
+        '，登录按钮' + (r.hasLoginButton ? '有' : '无') + '）';
+      el.webStatus.textContent = '未登录：点「打开网页登录」完成登录后，再点「检测登录状态」。' + seen;
       el.webStatus.className = 'ag-config-status warn';
     }
   }

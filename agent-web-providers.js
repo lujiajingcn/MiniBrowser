@@ -44,8 +44,10 @@
     {
       id: 'qwen',
       label: '千问（Qwen）',
-      url: 'https://tongyi.aliyun.com/qianwen/',
-      domain: 'tongyi.aliyun.com',
+      // 千问已迁到 www.qianwen.com（旧地址 tongyi.aliyun.com/qianwen/ 现在只会 302 过去）。
+      // domain 同时用于「退出登录」清站点数据，必须跟着改，否则清的是旧站。
+      url: 'https://www.qianwen.com/',
+      domain: 'www.qianwen.com',
       guest: {
         inputSelectors: [
           'textarea',

@@ -5735,6 +5735,22 @@ function webChatOpenLogin(providerId) {
   return { ok: true, url: provider.url, tab };
 }
 
+/**
+ * 重新加载隐藏会话页。
+ * 登录是在可见标签页里完成的，隐藏页不会自己刷新；探测又只在服务商地址变化时才重新导航，
+ * 所以「登录之前加载好的隐藏页」会一直停在未登录状态。
+ */
+async function reloadWebChatSession(sess) {
+  sess.ready = false;
+  sess.error = '';
+  try {
+    sess.wv.reload();
+  } catch (e) {
+    try { sess.wv.src = sess.url; } catch (e2) { /* 忽略 */ }
+  }
+  await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
+}
+
 /** 探测当前网页端是否处于已登录状态。 */
 async function webChatProbe(providerId) {
   const P = webProviders();
@@ -5742,25 +5758,43 @@ async function webChatProbe(providerId) {
   if (!P || !provider) return { ok: false, error: '网页端登录模块不可用', loggedIn: false };
   const sess = getWebChatSession(providerId);
   if (!sess) return { ok: false, error: '未知的服务商', loggedIn: false };
-  await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
-  if (sess.error) return { ok: false, error: sess.error, loggedIn: false };
-  // SPA 需要渲染时间：最多重试 4 次，等到输入框出现为止。
-  let last = null;
-  for (let i = 0; i < 4; i++) {
-    if (sess.error) break;
-    try {
-      last = await webExec(sess.wv, P.buildProbeScript(providerId), 8000);
-      if (last && last.__timeout) last = null;
-    } catch (e) {
-      last = null;
+
+  const runProbe = async () => {
+    await webWaitUntil(() => sess.ready || sess.error, WEB_CHAT_READY_MS, 300);
+    if (sess.error) return { error: sess.error, last: null };
+    // SPA 需要渲染时间：最多重试 4 次，等到输入框出现为止。
+    let last = null;
+    for (let i = 0; i < 4; i++) {
+      if (sess.error) break;
+      try {
+        last = await webExec(sess.wv, P.buildProbeScript(providerId), 8000);
+        if (last && last.__timeout) last = null;
+      } catch (e) {
+        last = null;
+      }
+      if (last && last.hasInput) break;
+      await webSleep(1200);
     }
-    if (last && last.hasInput) break;
-    await webSleep(1200);
-  }
+    return { error: '', last };
+  };
+
+  let r = await runProbe();
+  if (r.error) return { ok: false, error: r.error, loggedIn: false };
+  let last = r.last;
   if (!last) return { ok: false, error: '读取网页状态失败', loggedIn: false };
+  let loggedIn = !!last.hasInput && !last.hasLoginButton;
+  if (!loggedIn) {
+    // 第一次探测说未登录：隐藏页多半是登录之前加载的旧页面。重新加载一次再探，
+    // 否则用户明明已经在可见标签页里登录了，面板却一直报未登录。
+    await reloadWebChatSession(sess);
+    r = await runProbe();
+    if (r.error) return { ok: false, error: r.error, loggedIn: false };
+    if (r.last) last = r.last;
+    loggedIn = !!last.hasInput && !last.hasLoginButton;
+  }
   return {
     ok: true,
-    loggedIn: !!last.hasInput && !last.hasLoginButton,
+    loggedIn: loggedIn,
     hasInput: !!last.hasInput,
     hasLoginButton: !!last.hasLoginButton,
     url: last.url || '',

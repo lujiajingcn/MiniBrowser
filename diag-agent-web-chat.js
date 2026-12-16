@@ -51,11 +51,25 @@ const CHAT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 
 const LOGIN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 登录页</title></head>
 <body><button title="登录">登录</button></body></html>`;
 
+// 「登录之前就加载好的页面」：地址不变，内容随登录状态变化。
+// 隐藏会话页不会自己刷新，只有探测时主动重新加载才能看到新状态。
+// 未登录形态照抄真实千问：输入框是 contenteditable，占位文案「向千问提问」，
+// 页面上还有一个文案正好是「登录」的按钮。
+let statefulLoggedIn = false;
+const STATEFUL_LOGGED_OUT = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问（未登录）</title></head>
+<body>
+  <div class="composer">
+    <div contenteditable="true" data-placeholder="向千问提问" style="width:600px;height:40px"></div>
+  </div>
+  <button title="登录">登录</button>
+</body></html>`;
+
 function startServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
+      else if (req.url.indexOf('stateful') >= 0) res.end(statefulLoggedIn ? CHAT_PAGE : STATEFUL_LOGGED_OUT);
       else res.end(CHAT_PAGE);
     });
     server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
@@ -200,6 +214,18 @@ async function main() {
     ".then(()=>'', e=>String(e&&e.message||e))");
   log('step: 未登录发送结果 ' + JSON.stringify(rejected));
   check('未登录时发送被明确拒绝', String(rejected).indexOf('未登录') >= 0, JSON.stringify(rejected));
+
+  // E. 隐藏页在「登录之前」就已加载：用户随后在可见标签页里登录，
+  //    地址不变、内容变了 —— 再次检测必须重新加载隐藏页并识别为已登录。
+  statefulLoggedIn = false;
+  await point(base + '/stateful.html');
+  const probe3 = await js("window.mbAgentHost.webChat.probe('deepseek')");
+  log('step: 登录前探测 ' + JSON.stringify(probe3));
+  check('登录前加载的页面探测为未登录', probe3 && probe3.ok && probe3.loggedIn === false, JSON.stringify(probe3));
+  statefulLoggedIn = true;
+  const probe4 = await js("window.mbAgentHost.webChat.probe('deepseek')");
+  log('step: 登录后探测 ' + JSON.stringify(probe4));
+  check('登录后再次检测应重新加载并识别为已登录', probe4 && probe4.ok && probe4.loggedIn === true, JSON.stringify(probe4));
 
   try { server.close(); } catch (_) { /* ignore */ }
   finish(out);
