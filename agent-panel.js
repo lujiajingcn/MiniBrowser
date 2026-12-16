@@ -452,8 +452,14 @@
         main.appendChild(input);
       } else {
         const title = h('span', 'ag-history-item-title', (s.pinned ? '📌 ' : '') + (s.title || '新对话'));
-        const meta = h('span', 'ag-history-item-meta',
-          relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : ''));
+        const meta = h('span', 'ag-history-item-meta');
+        // 来源标记：区分这条对话是 API Key 还是网页端登录产生的。
+        const isWeb = s.source === 'web';
+        const source = h('span', 'ag-history-source ' + (isWeb ? 'web' : 'apikey'),
+          isWeb ? '网页端' : 'API Key');
+        source.title = isWeb ? '来自网页端登录的对话' : '来自 API Key 的对话';
+        meta.append(source, document.createTextNode(
+          ' ' + relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : '')));
         main.append(title, meta);
       }
       item.appendChild(main);

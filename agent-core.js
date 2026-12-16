@@ -151,10 +151,23 @@ function createSession() {
   const now = Date.now();
   return {
     id, title: '新对话', titleSource: 'pending',
+    // 登录方式来源：apikey / web。历史列表据此给每条对话打标。
+    source: 'apikey',
     // 页面来源元数据：首条用户消息时写入；避免从 prompt 文本里反解析。
     sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
     createdAt: now, updatedAt: now, messages: []
   };
+}
+
+/**
+ * 会话的登录方式来源：apikey / web。
+ * 老会话没有 source 字段，按消息特征兜底推断（网页端落盘用 ts/webEnd，API 模式用 at）。
+ */
+function sessionSource(s) {
+  if (s && (s.source === 'apikey' || s.source === 'web')) return s.source;
+  const msgs = (s && Array.isArray(s.messages)) ? s.messages : [];
+  const looksWeb = msgs.some((m) => m && (m.webEnd !== undefined || m.ts !== undefined));
+  return looksWeb ? 'web' : 'apikey';
 }
 
 function saveSession(session, opts) {
@@ -201,6 +214,7 @@ function listSessions() {
       title: s.title || '新对话',
       updatedAt: s.updatedAt || 0,
       pinned: !!s.pinned,
+      source: sessionSource(s),
       preview: P.truncateText((lastUser && (lastUser.displayText || lastUser.content)) || '', 40)
     });
   }
@@ -231,6 +245,7 @@ function saveRawSession(payload) {
     id,
     title,
     titleSource: 'manual',
+    source: 'web',
     sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
     createdAt: now,
     updatedAt: now,
@@ -1300,6 +1315,8 @@ async function startChat(payload, win) {
   }
 
   const session = (payload.sessionId && loadSession(payload.sessionId)) || createSession();
+  // 本轮走的是 API Key 通道：即使是跨模式续聊，也把来源更新为 apikey。
+  session.source = 'apikey';
   const ctx = (payload && payload.context) || {};
   // PDF（Chromium 内置阅读器）：正文画在插件画布里，渲染层拿不到文字，
   // 这里按「阅读器当前页」补齐，让「自动附带当前页」在 PDF 上同样生效。
@@ -1594,6 +1611,7 @@ module.exports = {
   exportSession,
   sessionToMarkdown,
   createSession,
+  sessionSource,
   isValidSessionId,
   firstUserText,
   isQuestionDerivedTitle,

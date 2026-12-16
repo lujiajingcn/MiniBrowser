@@ -169,6 +169,26 @@ async function main() {
   }
   check('网页端对话落盘到历史对话', sessFiles.length > 0, JSON.stringify(sessFiles));
   check('落盘内容含本轮问答', sessBody.indexOf('你好') >= 0 && sessBody.indexOf('收到') >= 0, sessBody.slice(0, 200));
+  // 网页端对话必须标记为 web 来源，历史列表展示「网页端」徽标。
+  let sessObj = null;
+  try { sessObj = JSON.parse(sessBody); } catch (e) { /* ignore */ }
+  check('会话文件来源标记为 web', sessObj && sessObj.source === 'web',
+    sessObj ? String(sessObj.source) : sessBody.slice(0, 120));
+  const listed = await js('window.electronAPI.agentSessionsList()');
+  check('历史列表返回 source=web', Array.isArray(listed) && listed.length > 0 && listed[0].source === 'web',
+    JSON.stringify(listed));
+  const badge = await js("(function(){const b=document.querySelector('#sidebar-body .ag-history-item .ag-history-source');" +
+    "return b ? { text: b.textContent.trim(), web: b.classList.contains('web') } : null;})()");
+  check('历史项显示「网页端」来源徽标',
+    badge && badge.text === '网页端' && badge.web, JSON.stringify(badge));
+  out.shotSourceBadge = path.join(os.tmpdir(), 'mb-diag-agent-source-badge.png');
+  try {
+    await wait(300);
+    const shot = await win.webContents.capturePage();
+    fs.writeFileSync(out.shotSourceBadge, shot.toPNG());
+  } catch (e) {
+    out.shotError = String((e && e.message) || e);
+  }
 
   // D. 未登录页面
   await point(base + '/login.html');

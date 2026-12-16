@@ -135,6 +135,16 @@ async function main() {
   const sessions = await js('window.electronAPI.agentSessionsList()');
   if (!Array.isArray(sessions) || sessions.length < 1) fails.push('会话未落盘');
   else if (!sessions[0].title || sessions[0].title === '新对话') fails.push('会话标题未生成');
+  // API Key 模式产生的对话，来源必须标记为 apikey，且历史列表要渲染对应徽标。
+  if (!sessions || !sessions[0] || sessions[0].source !== 'apikey') {
+    fails.push('API Key 会话来源标记错误：' + JSON.stringify(sessions && sessions[0] && sessions[0].source));
+  }
+  const apiSourceBadge = await js("(function(){const b=document.querySelector('.ag-history-item .ag-history-source');" +
+    "return b ? { text: b.textContent.trim(), web: b.classList.contains('web')," +
+    "  apikey: b.classList.contains('apikey') } : null;})()");
+  if (!apiSourceBadge || apiSourceBadge.apikey !== true || apiSourceBadge.text !== 'API Key' || apiSourceBadge.web) {
+    fails.push('历史列表未显示 API Key 来源徽标：' + JSON.stringify(apiSourceBadge));
+  }
 
   const sessionFile = path.join(UD, 'AgentSessions', (sessions && sessions[0] && sessions[0].id || '') + '.json');
   let onDisk = '';
