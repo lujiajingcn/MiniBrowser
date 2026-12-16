@@ -512,4 +512,26 @@ test('hook：埋点 / 事件上报地址不会被当成聊天请求', () => {
   assert.equal(keys.some((k) => k.indexOf('chat/completion') >= 0), true, '聊天地址没被识别：' + keys.join(','));
 });
 
+test('pickPayloadText：带 fragments 路径的 APPEND 片段是正文（不能丢）', () => {
+  assert.deepEqual(W.pickPayloadText({"p":"response/fragments/-1/content","o":"APPEND","v":"min"}), { text: 'min', mode: 'delta' });
+  assert.deepEqual(W.pickPayloadText({"v":{"response":{"message_id":2,"status":"WIP","fragments":[{"id":2,"type":"RESPONSE","content":"```"}]}}}), { text: '```', mode: 'delta' });
+  assert.deepEqual(W.pickPayloadText({"p":"response/fragments/-1/think_content","o":"APPEND","v":"思考"}), { text: '', mode: '' });
+});
+
+test('回复捕获：真实 DeepSeek 形状（快照 + APPEND + 裸 v）开头不丢字', () => {
+  const sse = [
+    "event: ready",
+    "data: {\"request_message_id\":1,\"response_message_id\":2}",
+    "data: {\"v\":{\"response\":{\"message_id\":2,\"status\":\"WIP\",\"fragments\":[{\"id\":2,\"type\":\"RESPONSE\",\"content\":\"```\"}]}}}",
+    "data: {\"p\":\"response/fragments/-1/content\",\"o\":\"APPEND\",\"v\":\"min\"}",
+    "data: {\"v\":\"ib\"}",
+    "data: {\"v\":\"rowser_tool\"}",
+    "data: {\"v\":\"\\n\"}",
+    "data: {\"p\":\"response/status\",\"o\":\"SET\",\"v\":\"FINISHED\"}"
+  ].join('\n');
+  const r = W.extractReplyFromBody(sse);
+  assert.equal(r.text, '```minibrowser_tool\n');
+  assert.equal(r.done, true);
+});
+
 console.log('[agent-web-providers] 通过 ' + passed + ' 项');

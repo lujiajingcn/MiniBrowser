@@ -469,9 +469,25 @@
 function pickPayloadText(obj) {
   if (!obj || typeof obj !== 'object') return { text: '', mode: '' };
   // DeepSeek 网页端现在的增量格式：data: {"v":"<片段>"}。
-  // 带 p / o 字段的是状态或批量属性（response/status、BATCH 之类），不是正文，不能当文本。
-  if (typeof obj.v === 'string' && obj.v && obj.p == null && obj.o == null) {
-    return { text: obj.v, mode: 'delta' };
+  // 每轮回复的**第一段**正文带路径（p=response/fragments/<id>/content、o=APPEND），
+  // 之后才是裸 {"v":...}；状态（response/status）与批量属性（BATCH）也带 p/o，但不是正文。
+  // 只认 fragments/.../content 这条路径：think_content 是「深度思考」，不能混进正文。
+  if (typeof obj.v === 'string' && obj.v) {
+    const p = typeof obj.p === 'string' ? obj.p : '';
+    if (!p || /^response\/fragments\/[^/]+\/content$/.test(p)) {
+      return { text: obj.v, mode: 'delta' };
+    }
+  }
+  // 回复快照 {"v":{"response":{"fragments":[{"type":"RESPONSE","content":"```"}]}}}：
+  // 开头那段正文只出现在快照里（代码块的起始围栏就在这里），漏掉它工具块就没有起始围栏。
+  const frags = (obj.v && obj.v.response && Array.isArray(obj.v.response.fragments))
+    ? obj.v.response.fragments : null;
+  if (frags) {
+    let s = '';
+    for (const f of frags) {
+      if (f && f.type === 'RESPONSE' && typeof f.content === 'string') s += f.content;
+    }
+    if (s) return { text: s, mode: 'delta' };
   }
   const deltaPaths = [
     ['choices', 0, 'delta', 'content'],
