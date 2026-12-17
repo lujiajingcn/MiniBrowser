@@ -25,6 +25,16 @@
   const PANEL_MAX_W = 560;
   const CHAT_MIN_W = 280;
   const PANEL_WIDTH_KEY = 'mb_artifact_width';
+  // 详情模式下：上方列表 / 下方详情的高度分配。
+  const LIST_DEFAULT_H = 160;
+  const LIST_MIN_H = 80;
+  const DETAIL_MIN_H = 120;
+  const LIST_HEIGHT_KEY = 'mb_artifact_list_h';
+  let listH = LIST_DEFAULT_H;
+  try {
+    const saved = parseInt(localStorage.getItem(LIST_HEIGHT_KEY), 10);
+    if (Number.isFinite(saved)) listH = Math.max(LIST_MIN_H, saved);
+  } catch (_) { /* 隐私模式下 localStorage 不可用，用默认值 */ }
   let panelW = PANEL_DEFAULT_W;
   try {
     const saved = parseInt(localStorage.getItem(PANEL_WIDTH_KEY), 10);
@@ -41,6 +51,10 @@
   let splitDragging = false;
   let splitStartX = 0;
   let splitStartW = 0;
+  // 列表 / 详情横向分割线的拖动状态
+  let vSplitDragging = false;
+  let vSplitStartY = 0;
+  let vSplitStartH = 0;
 
   function h(tag, cls, text) {
     const n = document.createElement(tag);
@@ -72,8 +86,20 @@
       '.mb-artifact-resizer.dragging .mb-artifact-resizer-grip{opacity:1}',
       '.mb-artifact-resizer-grip .icon{width:12px;height:12px;display:block;',
       'fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}',
+      // 详情模式下「列表 / 详情」之间的横向分割线：同一套手柄，图标转 90°。
+      '#mb-artifact-vsplitter{display:none;flex:0 0 auto;height:9px;',
+      'align-items:center;justify-content:center;cursor:row-resize;-webkit-app-region:no-drag}',
+      '#mb-artifact-vsplitter.visible{display:flex}',
+      '#mb-artifact-vsplitter:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}',
+      '#mb-artifact-vsplitter .mb-artifact-resizer-grip{width:44px;height:10px}',
+      '#mb-artifact-vsplitter .mb-artifact-resizer-grip .icon{transform:rotate(90deg)}',
+      '#mb-artifact-vsplitter:hover .mb-artifact-resizer-grip,',
+      '#mb-artifact-vsplitter.dragging .mb-artifact-resizer-grip{opacity:1}',
+      // 详情模式：列表固定高度（可拖），详情吃掉剩余高度。
+      '#' + DRAWER_ID + '.detail-open #mb-artifact-list{flex:0 0 var(--mb-artifact-list-h,' + LIST_DEFAULT_H + 'px)}',
       // 拖到网页区域时也要能持续收到鼠标事件（复用侧边栏拖拽遮罩）
       'body.mb-artifact-resizing .sidebar-drag-shield{display:block;cursor:col-resize}',
+      'body.mb-artifact-resizing-v .sidebar-drag-shield{display:block;cursor:row-resize}',
       '#' + DRAWER_ID + '.hidden{display:none}',
       '#mb-artifact-head{display:flex;align-items:center;gap:4px;flex:0 0 auto;height:38px;padding:0 6px 0 8px;',
       'border-bottom:1px solid var(--surface-border);user-select:none}',
@@ -181,9 +207,29 @@
     splitter.addEventListener('dblclick', () => applyPanelWidth(PANEL_DEFAULT_W, true));
     splitter.addEventListener('keydown', onSplitterKey);
 
-    drawer.append(splitter, head, list, detail);
+    // 详情模式下，列表与详情之间的横向分割线（同一套手柄样式，图标旋转 90°）。
+    const vsplitter = h('div');
+    vsplitter.id = 'mb-artifact-vsplitter';
+    vsplitter.title = '拖动调整产物列表与详情高度（双击恢复默认）';
+    vsplitter.setAttribute('role', 'separator');
+    vsplitter.setAttribute('aria-orientation', 'horizontal');
+    vsplitter.setAttribute('aria-label', '调整产物列表与详情高度');
+    vsplitter.setAttribute('aria-valuemin', String(LIST_MIN_H));
+    vsplitter.setAttribute('aria-valuenow', String(listH));
+    vsplitter.tabIndex = 0;
+    const vgrip = h('span', 'mb-artifact-resizer-grip');
+    vgrip.setAttribute('aria-hidden', 'true');
+    vgrip.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+      '<use href="#i-sidebar-resize"></use></svg>';
+    vsplitter.appendChild(vgrip);
+    vsplitter.addEventListener('mousedown', onVSplitterDown);
+    vsplitter.addEventListener('dblclick', () => applyListHeight(LIST_DEFAULT_H, true));
+    vsplitter.addEventListener('keydown', onVSplitterKey);
+
+    drawer.append(splitter, head, list, vsplitter, detail);
     host.appendChild(drawer);
     drawer.style.setProperty('--mb-artifact-width', clampPanelWidth(panelW) + 'px');
+    drawer.style.setProperty('--mb-artifact-list-h', clampListHeight(listH) + 'px');
 
     close.addEventListener('click', closeDrawer);
     refresh.addEventListener('click', () => { loadList().catch(() => {}); });
@@ -191,11 +237,14 @@
     list.addEventListener('click', onListClick);
     actions.addEventListener('click', onActionClick);
     window.addEventListener('mousemove', onSplitterMove);
+    window.addEventListener('mousemove', onVSplitterMove);
     window.addEventListener('mouseup', onSplitterUp);
+    window.addEventListener('mouseup', onVSplitterUp);
     window.addEventListener('resize', () => {
-      if (el(DRAWER_ID) && !el(DRAWER_ID).classList.contains('hidden')) {
-        applyPanelWidth(panelW, false);
-      }
+      const d = el(DRAWER_ID);
+      if (!d || d.classList.contains('hidden')) return;
+      applyPanelWidth(panelW, false);
+      if (d.classList.contains('detail-open')) applyListHeight(listH, false);
     });
     return drawer;
   }
@@ -220,6 +269,10 @@
     const list = el('mb-artifact-list');
     const detail = el('mb-artifact-detail');
     const back = el('mb-artifact-back');
+    const drawer = el(DRAWER_ID);
+    const vsplitter = el('mb-artifact-vsplitter');
+    if (drawer) drawer.classList.remove('detail-open');
+    if (vsplitter) vsplitter.classList.remove('visible');
     if (list) list.classList.remove('hidden');
     if (detail) detail.classList.add('hidden');
     if (back) back.classList.add('hidden');
@@ -295,6 +348,64 @@
     if (e.key === 'ArrowLeft') { applyPanelWidth(panelW + step, true); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { applyPanelWidth(panelW - step, true); e.preventDefault(); }
     else if (e.key === 'Home' || e.key === 'Enter') { applyPanelWidth(PANEL_DEFAULT_W, true); e.preventDefault(); }
+  }
+
+  // ---------- 列表 / 详情之间的横向分割线 ----------
+  /** 列表高度上限：面板高度去掉标题栏、分割线和详情最小高度。 */
+  function clampListHeight(hd) {
+    const drawer = el(DRAWER_ID);
+    const total = drawer ? drawer.getBoundingClientRect().height : 0;
+    const max = total
+      ? Math.max(LIST_MIN_H, total - 38 - 9 - DETAIL_MIN_H)
+      : 400;
+    return Math.max(LIST_MIN_H, Math.min(Math.round(max), Math.round(hd)));
+  }
+
+  function applyListHeight(hd, persist) {
+    listH = clampListHeight(hd);
+    const drawer = el(DRAWER_ID);
+    if (drawer) {
+      drawer.style.setProperty('--mb-artifact-list-h', listH + 'px');
+      const vs = drawer.querySelector('#mb-artifact-vsplitter');
+      if (vs) vs.setAttribute('aria-valuenow', String(listH));
+    }
+    if (persist) {
+      try { localStorage.setItem(LIST_HEIGHT_KEY, String(listH)); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function onVSplitterDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    vSplitDragging = true;
+    vSplitStartY = e.clientY;
+    vSplitStartH = listH;
+    e.currentTarget.classList.add('dragging');
+    document.body.classList.add('mb-artifact-resizing-v');
+  }
+
+  function onVSplitterMove(e) {
+    if (!vSplitDragging) return;
+    e.preventDefault();
+    // 分割线往下 → 列表变高、详情变矮
+    applyListHeight(vSplitStartH + (e.clientY - vSplitStartY), false);
+  }
+
+  function onVSplitterUp() {
+    if (!vSplitDragging) return;
+    vSplitDragging = false;
+    document.body.classList.remove('mb-artifact-resizing-v');
+    const vs = document.querySelector('#mb-artifact-vsplitter');
+    if (vs) vs.classList.remove('dragging');
+    applyListHeight(listH, true);
+  }
+
+  function onVSplitterKey(e) {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === 'ArrowUp') { applyListHeight(listH - step, true); e.preventDefault(); }
+    else if (e.key === 'ArrowDown') { applyListHeight(listH + step, true); e.preventDefault(); }
+    else if (e.key === 'Home' || e.key === 'Enter') { applyListHeight(LIST_DEFAULT_H, true); e.preventDefault(); }
   }
 
   /** 打开前确保侧边栏展开、宽度至少能同时容纳对话和详情栏。 */
@@ -405,7 +516,15 @@
     const back = el('mb-artifact-back');
     const title = el('mb-artifact-title');
     const content = el('mb-artifact-content');
-    if (list) list.classList.add('hidden');
+    const drawer = el(DRAWER_ID);
+    const vsplitter = el('mb-artifact-vsplitter');
+    // 详情模式：上方列表、下方详情同时可见，中间用分割线调整比例。
+    if (drawer) {
+      drawer.classList.add('detail-open');
+      applyListHeight(listH, false);
+    }
+    if (vsplitter) vsplitter.classList.add('visible');
+    if (list) list.classList.remove('hidden');
     if (detail) detail.classList.remove('hidden');
     if (back) back.classList.remove('hidden');
     if (title) title.textContent = '产物详情';

@@ -70,6 +70,7 @@ function buildResult() {
     detailShown: false,
     previewOk: false,
     showByPathOk: false,
+    splitLayoutOk: false,
     apiReadOk: false,
     blockedOutside: false,
     errors: [],
@@ -151,6 +152,11 @@ app.whenReady().then(async () => {
       "!document.getElementById('mb-artifact-drawer').classList.contains('hidden')" +
       " && document.getElementById('mb-artifact-detail-name').textContent === 'report.md'" +
       " && document.getElementById('mb-artifact-content').textContent.includes('产物正文')");
+    // 详情模式下：上方列表 + 分割线 + 下方详情同时可见
+    result.splitLayoutOk = await evaluate(win,
+      "!document.getElementById('mb-artifact-list').classList.contains('hidden')" +
+      " && !document.getElementById('mb-artifact-detail').classList.contains('hidden')" +
+      " && document.getElementById('mb-artifact-vsplitter').classList.contains('visible')");
 
     result.apiReadOk = await evaluate(win,
       'window.electronAPI.agentArtifactsRead({path:' + JSON.stringify(fixture.clip) + '})' +
@@ -173,6 +179,7 @@ app.whenReady().then(async () => {
       result.detailShown === true &&
       result.previewOk === true &&
       result.showByPathOk === true &&
+      result.splitLayoutOk === true &&
       result.apiReadOk === true &&
       result.blockedOutside === true &&
       result.errors.length === 0;
