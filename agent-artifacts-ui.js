@@ -19,14 +19,28 @@
   const STYLE_ID = 'mb-artifact-style';
   const DRAWER_ID = 'mb-artifact-drawer';
   const BUTTON_ID = 'mb-artifact-toggle';
-  // 面板固定宽度 + 对话最小宽度：侧边栏不够宽时按这两个值自动加宽。
-  const PANEL_W = 320;
+  // 面板默认宽度 / 可拖范围 + 对话最小宽度：侧边栏不够宽时按需要自动加宽。
+  const PANEL_DEFAULT_W = 320;
+  const PANEL_MIN_W = 240;
+  const PANEL_MAX_W = 560;
   const CHAT_MIN_W = 280;
+  const PANEL_WIDTH_KEY = 'mb_artifact_width';
+  let panelW = PANEL_DEFAULT_W;
+  try {
+    const saved = parseInt(localStorage.getItem(PANEL_WIDTH_KEY), 10);
+    if (Number.isFinite(saved)) {
+      panelW = Math.max(PANEL_MIN_W, Math.min(PANEL_MAX_W, saved));
+    }
+  } catch (_) { /* 隐私模式下 localStorage 不可用，用默认值 */ }
   let items = [];
   let current = null;
   // 为面板临时加宽侧边栏时记录原宽度；关闭时仅在用户没手动改过宽度的情况下恢复。
   let autoWidth = 0;
   let prevWidth = 0;
+  // 分割线拖动状态
+  let splitDragging = false;
+  let splitStartX = 0;
+  let splitStartW = 0;
 
   function h(tag, cls, text) {
     const n = document.createElement(tag);
@@ -39,11 +53,19 @@
     if (document.getElementById(STYLE_ID)) return;
     const css = [
       // 产物详情栏是侧边栏内部的第二列（对话在左、详情在右）：
-      // 不再覆盖对话，也不再是窗口级的独立面板。
-      '#' + DRAWER_ID + '{flex:0 0 ' + PANEL_W + 'px;width:' + PANEL_W + 'px;',
+      // 不再覆盖对话，也不再是窗口级的独立面板。宽度由分割线拖动、存在 CSS 变量里。
+      '#' + DRAWER_ID + '{position:relative;flex:0 0 var(--mb-artifact-width,' + PANEL_DEFAULT_W + 'px);',
+      'width:var(--mb-artifact-width,' + PANEL_DEFAULT_W + 'px);',
       'height:100%;display:flex;flex-direction:column;min-width:0;min-height:0;',
       'background:var(--sidebar-bg);color:var(--fg-app);',
       'border-left:1px solid var(--surface-border)}',
+      // 对话与产物栏之间的分割线：拖动调整两栏宽度
+      '.mb-artifact-splitter{position:absolute;left:-3px;top:0;bottom:0;width:7px;z-index:2;',
+      'cursor:col-resize;background:transparent;-webkit-app-region:no-drag}',
+      '.mb-artifact-splitter:hover,.mb-artifact-splitter.dragging{background:var(--accent);opacity:.45}',
+      '.mb-artifact-splitter:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}',
+      // 拖到网页区域时也要能持续收到鼠标事件（复用侧边栏拖拽遮罩）
+      'body.mb-artifact-resizing .sidebar-drag-shield{display:block;cursor:col-resize}',
       '#' + DRAWER_ID + '.hidden{display:none}',
       '#mb-artifact-head{display:flex;align-items:center;gap:4px;flex:0 0 auto;height:38px;padding:0 6px 0 8px;',
       'border-bottom:1px solid var(--surface-border);user-select:none}',
@@ -131,14 +153,36 @@
     }
     detail.append(detailName, detailMeta, content, actions);
 
-    drawer.append(head, list, detail);
+    // 左边缘的分割线：拖动调整对话 / 产物栏宽度，双击恢复默认宽度。
+    const splitter = h('div', 'mb-artifact-splitter');
+    splitter.title = '拖动调整对话与产物栏宽度（双击恢复默认）';
+    splitter.setAttribute('role', 'separator');
+    splitter.setAttribute('aria-orientation', 'vertical');
+    splitter.setAttribute('aria-label', '调整对话与产物栏宽度');
+    splitter.setAttribute('aria-valuemin', String(PANEL_MIN_W));
+    splitter.setAttribute('aria-valuemax', String(PANEL_MAX_W));
+    splitter.setAttribute('aria-valuenow', String(panelW));
+    splitter.tabIndex = 0;
+    splitter.addEventListener('mousedown', onSplitterDown);
+    splitter.addEventListener('dblclick', () => applyPanelWidth(PANEL_DEFAULT_W, true));
+    splitter.addEventListener('keydown', onSplitterKey);
+
+    drawer.append(splitter, head, list, detail);
     host.appendChild(drawer);
+    drawer.style.setProperty('--mb-artifact-width', clampPanelWidth(panelW) + 'px');
 
     close.addEventListener('click', closeDrawer);
     refresh.addEventListener('click', () => { loadList().catch(() => {}); });
     back.addEventListener('click', showList);
     list.addEventListener('click', onListClick);
     actions.addEventListener('click', onActionClick);
+    window.addEventListener('mousemove', onSplitterMove);
+    window.addEventListener('mouseup', onSplitterUp);
+    window.addEventListener('resize', () => {
+      if (el(DRAWER_ID) && !el(DRAWER_ID).classList.contains('hidden')) {
+        applyPanelWidth(panelW, false);
+      }
+    });
     return drawer;
   }
 
@@ -184,6 +228,61 @@
     document.documentElement.style.setProperty('--sidebar-width', Math.round(w) + 'px');
   }
 
+  // ---------- 分割线：在侧边栏内部调整对话 / 产物栏宽度 ----------
+  /** 面板最大宽度受侧边栏当前宽度限制，保证对话至少留 200px 可读宽度。 */
+  function clampPanelWidth(w) {
+    const maxBySidebar = Math.max(PANEL_MIN_W, sidebarWidth() - 200);
+    const max = Math.max(PANEL_MIN_W, Math.min(PANEL_MAX_W, maxBySidebar));
+    return Math.max(PANEL_MIN_W, Math.min(max, Math.round(w)));
+  }
+
+  function applyPanelWidth(w, persist) {
+    panelW = clampPanelWidth(w);
+    const drawer = el(DRAWER_ID);
+    if (drawer) {
+      drawer.style.setProperty('--mb-artifact-width', panelW + 'px');
+      const splitter = drawer.querySelector('.mb-artifact-splitter');
+      if (splitter) splitter.setAttribute('aria-valuenow', String(panelW));
+    }
+    if (persist) {
+      try { localStorage.setItem(PANEL_WIDTH_KEY, String(panelW)); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function onSplitterDown(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    splitDragging = true;
+    splitStartX = e.clientX;
+    splitStartW = panelW;
+    e.currentTarget.classList.add('dragging');
+    document.body.classList.add('mb-artifact-resizing');
+  }
+
+  function onSplitterMove(e) {
+    if (!splitDragging) return;
+    e.preventDefault();
+    // 分割线往右 → 对话变宽、产物栏变窄
+    applyPanelWidth(splitStartW - (e.clientX - splitStartX), false);
+  }
+
+  function onSplitterUp() {
+    if (!splitDragging) return;
+    splitDragging = false;
+    document.body.classList.remove('mb-artifact-resizing');
+    const splitter = document.querySelector('#' + DRAWER_ID + ' .mb-artifact-splitter');
+    if (splitter) splitter.classList.remove('dragging');
+    applyPanelWidth(panelW, true);
+  }
+
+  function onSplitterKey(e) {
+    const step = e.shiftKey ? 48 : 16;
+    if (e.key === 'ArrowLeft') { applyPanelWidth(panelW + step, true); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { applyPanelWidth(panelW - step, true); e.preventDefault(); }
+    else if (e.key === 'Home' || e.key === 'Enter') { applyPanelWidth(PANEL_DEFAULT_W, true); e.preventDefault(); }
+  }
+
   /** 打开前确保侧边栏展开、宽度至少能同时容纳对话和详情栏。 */
   function ensureSidebarRoom() {
     if (document.body.classList.contains('sidebar-collapsed')) {
@@ -191,7 +290,7 @@
       if (toggle) toggle.click();
     }
     // 上限与 renderer.js 的 maxSidebarWidth 一致（窗口宽度的 3/4）。
-    const need = Math.min(Math.round(window.innerWidth * 0.75), PANEL_W + CHAT_MIN_W);
+    const need = Math.min(Math.round(window.innerWidth * 0.75), panelW + CHAT_MIN_W);
     const cur = sidebarWidth();
     if (cur >= need) return;
     if (!prevWidth) prevWidth = cur;
@@ -219,6 +318,7 @@
     if (!drawer) return;
     drawer.classList.remove('hidden');
     ensureSidebarRoom();
+    applyPanelWidth(panelW, false);
     showList();
     loadList().catch(() => {});
   }
@@ -357,6 +457,7 @@
     if (!drawer) return;
     drawer.classList.remove('hidden');
     ensureSidebarRoom();
+    applyPanelWidth(panelW, false);
     showList();
     const content = el('mb-artifact-content');
     if (content) content.textContent = '正在读取…';

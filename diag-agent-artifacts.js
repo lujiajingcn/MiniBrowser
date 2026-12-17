@@ -64,6 +64,7 @@ function buildResult() {
   return {
     uiReady: false,
     buttonReady: false,
+    splitterReady: false,
     drawerOpen: false,
     listCount: 0,
     detailShown: false,
@@ -128,6 +129,7 @@ app.whenReady().then(async () => {
 
     result.uiReady = await evaluate(win, '!!window.mbAgentArtifactsUI');
     result.buttonReady = await evaluate(win, "!!document.getElementById('mb-artifact-toggle')");
+    result.splitterReady = await evaluate(win, "!!document.querySelector('.mb-artifact-splitter')");
 
     await evaluate(win, 'window.mbAgentArtifactsUI.open()');
     await sleep(700);
@@ -165,6 +167,7 @@ app.whenReady().then(async () => {
     result.pass =
       result.uiReady === true &&
       result.buttonReady === true &&
+      result.splitterReady === true &&
       result.drawerOpen === true &&
       result.listCount === 2 &&
       result.detailShown === true &&
