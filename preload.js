@@ -160,6 +160,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentChat: (payload) => ipcRenderer.invoke('mb-agent-chat', payload),
   agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
+  agentSessionForDoc: (payload) => ipcRenderer.invoke('mb-agent-session-for-doc', payload),
   agentSessionLoad: (id) => ipcRenderer.invoke('mb-agent-session-load', id),
   agentSessionDelete: (id) => ipcRenderer.invoke('mb-agent-session-delete', id),
   agentSessionRename: (id, title) => ipcRenderer.invoke('mb-agent-session-rename', id, title),
@@ -286,6 +287,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-dictionary-ui-script';
       s.src = 'dictionary-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 会话-文档归属 UI 独立注入：给历史会话补「某书笔记」徽标，不改 agent-panel.js。
+(function injectSessionDocUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-session-doc-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-session-doc-ui-script';
+      s.src = 'session-doc-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

@@ -55,6 +55,8 @@ function configFile() {
 }
 
 function sessionsDir() {
+  // MB_SESSIONS_DIR 仅供测试/诊断隔离会话目录，避免污染真实 userData。
+  if (process.env.MB_SESSIONS_DIR) return path.resolve(process.env.MB_SESSIONS_DIR);
   return path.join(app.getPath('userData'), SESSIONS_DIR);
 }
 
@@ -147,10 +149,11 @@ function sessionFile(id) {
   return path.join(sessionsDir(), String(id) + '.json');
 }
 
-function createSession() {
+function createSession(options) {
+  const o = (options && typeof options === 'object') ? options : {};
   const id = 'sess-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
   const now = Date.now();
-  return {
+  const s = {
     id, title: '新对话', titleSource: 'pending',
     // 登录方式来源：apikey / web。历史列表据此给每条对话打标。
     source: 'apikey',
@@ -158,6 +161,13 @@ function createSession() {
     sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
     createdAt: now, updatedAt: now, messages: []
   };
+  // 会话-文档绑定：docKey 是去 hash/query 的稳定 URL（与阅读进度/全文索引同口径）。
+  // 只有明确传入时才写；老会话没有该字段，视作「全局会话」，不会被自动接管。
+  if (o.docKey) {
+    s.docKey = String(o.docKey).slice(0, 2048);
+    if (o.docTitle) s.docTitle = String(o.docTitle).slice(0, 500);
+  }
+  return s;
 }
 
 /**
@@ -169,6 +179,83 @@ function sessionSource(s) {
   const msgs = (s && Array.isArray(s.messages)) ? s.messages : [];
   const looksWeb = msgs.some((m) => m && (m.webEnd !== undefined || m.ts !== undefined));
   return looksWeb ? 'web' : 'apikey';
+}
+
+// ---------- 会话 ↔ 文档绑定 ----------
+// 同一本书/同一文档的追问应落在同一个会话，形成「某书笔记」；
+// 切换文档时语境随之切换，不再把所有文档混进一条全局历史。
+
+/** 由 URL 得到稳定 docKey：去 hash/query，与 book-index / reading-progress 同口径。 */
+function docKeyOfUrl(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  return s.split('#')[0].split('?')[0];
+}
+
+/** 会话归属的 docKey；老会话（无字段）返回空串，视作全局会话。 */
+function sessionDocKey(s) {
+  if (!s || typeof s !== 'object') return '';
+  if (s.docKey) return String(s.docKey);
+  // 兜底：早期会话虽无 docKey，但有 sourceUrl，可推断归属（只读，不改盘）。
+  if (s.sourceUrl) return docKeyOfUrl(s.sourceUrl);
+  return '';
+}
+
+/**
+ * 为当前文档挑选会话：
+ *  - 若候选 sessionId 存在且归属同一 docKey → 沿用（用户正在这条笔记里追问）
+ *  - 否则找该 docKey 最近更新的会话 → 复用（切回这本书时接上原笔记）
+ *  - 再否则新建一条绑定该文档的会话
+ * 返回 { session, created }
+ */
+function sessionForDoc(candidateId, docKey, docTitle) {
+  const key = String(docKey || '');
+  if (!key) {
+    // 没有文档上下文（如首页）：沿用候选或新建全局会话，行为与原来一致。
+    const existing = candidateId && loadSession(candidateId);
+    return { session: existing || createSession(), created: !existing };
+  }
+  const candidate = candidateId && loadSession(candidateId);
+  if (candidate && sessionDocKey(candidate) === key) {
+    return { session: candidate, created: false };
+  }
+  // 找该文档最近活跃的会话
+  let best = null;
+  const dir = sessionsDir();
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!/\.json$/i.test(name)) continue;
+      const id = name.replace(/\.json$/i, '');
+      if (!isValidSessionId(id)) continue;
+      const s = loadSession(id);
+      if (!s || sessionDocKey(s) !== key) continue;
+      if (!best || (s.updatedAt || 0) > (best.updatedAt || 0)) best = s;
+    }
+  } catch (_) { /* 目录异常时降级为新建 */ }
+  if (best) {
+    // 补上 docTitle（老会话可能只有 docKey 推断值），不刷新 updatedAt
+    if (docTitle && !best.docTitle) { best.docTitle = String(docTitle).slice(0, 500); saveSession(best, { touch: false }); }
+    return { session: best, created: false };
+  }
+  return { session: createSession({ docKey: key, docTitle }), created: true };
+}
+
+/** 浏览器 tab 切到某文档时，预取/建立该文档的会话（幂等）。 */
+function sessionForDocApi(payload) {
+  const p = (payload && typeof payload === 'object') ? payload : {};
+  const key = p.docKey || docKeyOfUrl(p.url);
+  if (!key) return { ok: false, error: '缺少 docKey 或 url' };
+  const r = sessionForDoc(p.sessionId, key, p.docTitle);
+  // 仅在新建时落盘，避免「只是看看」就改变已有会话的 updatedAt 与列表顺序。
+  if (r.created) saveSession(r.session, { touch: false });
+  return {
+    ok: true,
+    sessionId: r.session.id,
+    docKey: key,
+    docTitle: r.session.docTitle || '',
+    created: r.created,
+    title: r.session.title || '新对话'
+  };
 }
 
 function saveSession(session, opts) {
@@ -216,6 +303,8 @@ function listSessions() {
       updatedAt: s.updatedAt || 0,
       pinned: !!s.pinned,
       source: sessionSource(s),
+      docKey: sessionDocKey(s),
+      docTitle: s.docTitle || '',
       preview: P.truncateText((lastUser && (lastUser.displayText || lastUser.content)) || '', 40)
     });
   }
@@ -1450,10 +1539,14 @@ async function startChat(payload, win) {
     return { ok: true };
   }
 
-  const session = (payload.sessionId && loadSession(payload.sessionId)) || createSession();
+  const ctx = (payload && payload.context) || {};
+  // 会话绑定文档：按当前标签 URL 选/建会话。切换文档后语境随之隔离，
+  // 同一文档的追问落在同一条「某书笔记」里；老会话（无 docKey）不会被自动接管。
+  const askDocKey = docKeyOfUrl(ctx.url);
+  const picked = sessionForDoc(payload.sessionId, askDocKey, ctx.title);
+  const session = picked.session;
   // 本轮走的是 API Key 通道：即使是跨模式续聊，也把来源更新为 apikey。
   session.source = 'apikey';
-  const ctx = (payload && payload.context) || {};
   // 全文视野：用户对着本地 PDF 提问时后台异步建索引（不阻塞阅读器），
   // 这样「总结这本书」「第 3 章讲什么」通过全书工具就能回答。构建幂等，重复调用无害。
   try {
@@ -1495,6 +1588,12 @@ async function startChat(payload, win) {
   // 只在首条消息记录来源；后续追问不覆盖，导出时可直接引用。
   const userCount = session.messages.filter((m) => m && m.role === 'user').length;
   if (userCount === 1 && !session.sourceUrl) Object.assign(session, sourceMetaFromContext(ctx));
+  // 首条消息时把文档绑定固化到会话（含从 sourceUrl 推断的老会话），
+  // 这样列表归属与「仅看本文档」过滤才有稳定依据。
+  if (userCount === 1) {
+    if (askDocKey && !session.docKey) session.docKey = askDocKey;
+    if (ctx.title && !session.docTitle) session.docTitle = String(ctx.title).replace(/\s+/g, ' ').trim().slice(0, 500);
+  }
   session.sourceScanned = true;
   // 标题不再直接用提问开头（快捷提问会造成大量重复标题）；首轮回答完成后再总结。
   trimHistory(session);
@@ -1689,6 +1788,7 @@ function setupAgent() {
   ipcMain.handle('mb-agent-render-markdown', (_e, src) => P.renderMarkdownSafe(src));
 
   ipcMain.handle('mb-agent-sessions-list', () => listSessions());
+  ipcMain.handle('mb-agent-session-for-doc', (_e, payload) => sessionForDocApi(payload));
   ipcMain.handle('mb-agent-session-load', (_e, id) => loadSession(id));
   ipcMain.handle('mb-agent-session-delete', (_e, id) => deleteSession(id));
   ipcMain.handle('mb-agent-session-rename', (_e, id, title) => renameSession(id, title));
@@ -1757,6 +1857,10 @@ module.exports = {
   sessionToMarkdown,
   createSession,
   sessionSource,
+  docKeyOfUrl,
+  sessionDocKey,
+  sessionForDoc,
+  sessionForDocApi,
   isValidSessionId,
   firstUserText,
   isQuestionDerivedTitle,
