@@ -129,7 +129,7 @@ app.whenReady().then(async () => {
 
     result.uiReady = await evaluate(win, '!!window.mbAgentArtifactsUI');
     result.buttonReady = await evaluate(win, "!!document.getElementById('mb-artifact-toggle')");
-    result.splitterReady = await evaluate(win, "!!document.querySelector('.mb-artifact-splitter')");
+    result.splitterReady = await evaluate(win, "!!document.querySelector('.mb-artifact-resizer .mb-artifact-resizer-grip')");
 
     await evaluate(win, 'window.mbAgentArtifactsUI.open()');
     await sleep(700);

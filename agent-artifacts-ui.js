@@ -59,11 +59,19 @@
       'height:100%;display:flex;flex-direction:column;min-width:0;min-height:0;',
       'background:var(--sidebar-bg);color:var(--fg-app);',
       'border-left:1px solid var(--surface-border)}',
-      // 对话与产物栏之间的分割线：拖动调整两栏宽度
-      '.mb-artifact-splitter{position:absolute;left:-3px;top:0;bottom:0;width:7px;z-index:2;',
-      'cursor:col-resize;background:transparent;-webkit-app-region:no-drag}',
-      '.mb-artifact-splitter:hover,.mb-artifact-splitter.dragging{background:var(--accent);opacity:.45}',
-      '.mb-artifact-splitter:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}',
+      // 对话与产物栏之间的分割线：样式与交互对齐「智能体 / 浏览器」之间的侧边栏手柄
+      '.mb-artifact-resizer{position:absolute;left:-4px;top:0;bottom:0;width:8px;z-index:3;',
+      'cursor:col-resize;display:flex;align-items:center;justify-content:center;',
+      '-webkit-app-region:no-drag;background:transparent}',
+      '.mb-artifact-resizer:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}',
+      '.mb-artifact-resizer-grip{width:10px;height:44px;border-radius:4px;',
+      'background:var(--surface-bg);border:1px solid var(--surface-border);',
+      'display:flex;align-items:center;justify-content:center;color:var(--fg-secondary);',
+      'opacity:.55;transition:opacity .12s ease;pointer-events:none}',
+      '.mb-artifact-resizer:hover .mb-artifact-resizer-grip,',
+      '.mb-artifact-resizer.dragging .mb-artifact-resizer-grip{opacity:1}',
+      '.mb-artifact-resizer-grip .icon{width:12px;height:12px;display:block;',
+      'fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}',
       // 拖到网页区域时也要能持续收到鼠标事件（复用侧边栏拖拽遮罩）
       'body.mb-artifact-resizing .sidebar-drag-shield{display:block;cursor:col-resize}',
       '#' + DRAWER_ID + '.hidden{display:none}',
@@ -153,8 +161,9 @@
     }
     detail.append(detailName, detailMeta, content, actions);
 
-    // 左边缘的分割线：拖动调整对话 / 产物栏宽度，双击恢复默认宽度。
-    const splitter = h('div', 'mb-artifact-splitter');
+    // 左边缘的分割线：外观与「智能体 / 浏览器」之间的侧边栏手柄一致，
+    // 拖动调整对话 / 产物栏宽度，双击恢复默认宽度。
+    const splitter = h('div', 'mb-artifact-resizer');
     splitter.title = '拖动调整对话与产物栏宽度（双击恢复默认）';
     splitter.setAttribute('role', 'separator');
     splitter.setAttribute('aria-orientation', 'vertical');
@@ -163,6 +172,11 @@
     splitter.setAttribute('aria-valuemax', String(PANEL_MAX_W));
     splitter.setAttribute('aria-valuenow', String(panelW));
     splitter.tabIndex = 0;
+    const grip = h('span', 'mb-artifact-resizer-grip');
+    grip.setAttribute('aria-hidden', 'true');
+    grip.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+      '<use href="#i-sidebar-resize"></use></svg>';
+    splitter.appendChild(grip);
     splitter.addEventListener('mousedown', onSplitterDown);
     splitter.addEventListener('dblclick', () => applyPanelWidth(PANEL_DEFAULT_W, true));
     splitter.addEventListener('keydown', onSplitterKey);
@@ -241,7 +255,7 @@
     const drawer = el(DRAWER_ID);
     if (drawer) {
       drawer.style.setProperty('--mb-artifact-width', panelW + 'px');
-      const splitter = drawer.querySelector('.mb-artifact-splitter');
+      const splitter = drawer.querySelector('.mb-artifact-resizer');
       if (splitter) splitter.setAttribute('aria-valuenow', String(panelW));
     }
     if (persist) {
@@ -271,7 +285,7 @@
     if (!splitDragging) return;
     splitDragging = false;
     document.body.classList.remove('mb-artifact-resizing');
-    const splitter = document.querySelector('#' + DRAWER_ID + ' .mb-artifact-splitter');
+    const splitter = document.querySelector('#' + DRAWER_ID + ' .mb-artifact-resizer');
     if (splitter) splitter.classList.remove('dragging');
     applyPanelWidth(panelW, true);
   }
