@@ -20,6 +20,11 @@
   let streamingId = '';
   let pendingSelection = '';
   let preparing = false; // 正在预读选中链接正文，尚未发出 agentChat 请求
+  // 输入法组合状态：部分中文输入法在「候选词确认」那次 Enter 上并不设置
+  // isComposing / keyCode 229，若当成发送会把正在输入的文字清空，
+  // 表现就是「输入框没法正常输入内容」。用 composition 事件 + 极短宽限兜住。
+  let composing = false;
+  let lastCompositionEnd = 0;
   let answerEl = null;
   const pendingApprovalCards = new Map(); // token -> 卡片状态，用于主进程回传/取消时同步 UI
 
@@ -67,10 +72,12 @@
     body.appendChild(root);
 
     const toolbar = h('div', 'ag-toolbar');
-    const newBtn = h('button', 'ag-btn', '新建');
+    const newBtn = h('button', 'ag-btn');
     newBtn.title = '新建对话';
-    const setBtn = h('button', 'ag-btn', '设置');
+    newBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg><span>新建</span>';
+    const setBtn = h('button', 'ag-btn');
     setBtn.title = '接口与模型设置';
+    setBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg><span>设置</span>';
     // 常驻状态标识：当前登录方式（API Key / 网页端），不用打开设置就能看到。
     const authBadge = h('span', 'ag-auth-badge apikey', 'API Key');
     authBadge.title = '当前登录方式：API Key（点「设置」切换）';
@@ -359,17 +366,14 @@
     el.messages.innerHTML = '';
   }
 
-  /** 把时间戳格式化成简短的相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前 / MM-DD。 */
-  function relTime(ts) {
+  /** 把时间戳格式化成具体时间：统一为 YYYY-MM-DD HH:MM。 */
+  function fmtTime(ts) {
     const t = Number(ts) || 0;
     if (!t) return '';
-    const diff = Date.now() - t;
-    if (diff < 60 * 1000) return '刚刚';
-    if (diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + ' 分钟前';
-    if (diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + ' 小时前';
-    if (diff < 7 * 24 * 60 * 60 * 1000) return Math.floor(diff / 86400000) + ' 天前';
     const d = new Date(t);
-    return String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const pad = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+      ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
   }
 
   function closeSessionMenu() {
@@ -472,7 +476,7 @@
           isWeb ? '网页端' : 'API Key');
         source.title = isWeb ? '来自网页端登录的对话' : '来自 API Key 的对话';
         meta.append(source, document.createTextNode(
-          ' ' + relTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : '')));
+          ' ' + fmtTime(s.updatedAt) + (s.preview ? ' · ' + s.preview : '')));
         main.append(title, meta);
       }
       item.appendChild(main);
@@ -1555,12 +1559,18 @@
       if (!api.agentStop) return;
       api.agentStop(streamingId);
     });
+    el.input.addEventListener('compositionstart', () => { composing = true; });
+    el.input.addEventListener('compositionend', () => {
+      composing = false;
+      lastCompositionEnd = Date.now();
+    });
     el.input.addEventListener('keydown', (e) => {
-      // 中文/日文等输入法组合期间：Enter 是用来选字的，绝不能当「发送」，
-      // 否则拼音选字时一按 Enter 就把消息发出、输入框清空，表现为「没法正常输入中文」。
-      // keyCode 229 是部分输入法在 composition 期间的兼容信号。
-      if (e.isComposing || e.keyCode === 229) return;
+      // 中文/日文等输入法组合期间：Enter 是用来选字的，绝不能当「发送」。
+      // isComposing / keyCode 229 覆盖大多数输入法；composing 与宽限窗口覆盖
+      // 「候选词确认时 compositionend 已经结束，但 Enter 才到达」的实现。
+      if (composing || e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !e.shiftKey) {
+        if (Date.now() - lastCompositionEnd < 80) return;
         e.preventDefault();
         send();
       }

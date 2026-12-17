@@ -1159,6 +1159,19 @@ body.sidebar-resizing .sidebar-resizer-grip {
   -webkit-app-region: no-drag;
 }
 .ag-btn:hover { background: var(--btn-ghost-hover-bg); color: var(--btn-ghost-hover-fg); }
+/* 工具栏「新建 / 设置」按钮：文字前的小图标，沿用 sprite + currentColor 的做法 */
+.ag-toolbar .ag-btn { display: inline-flex; align-items: center; gap: 4px; }
+.ag-toolbar .ag-btn .icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
 .ag-btn.primary { background: var(--accent); color: var(--surface-bg); border-color: var(--accent); }
 .ag-btn.primary:hover { background: var(--accent-hover); }
 .ag-btn-mini {
@@ -1205,7 +1218,8 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-config-status { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); word-break: break-all; }
 .ag-config-status.warn { color: var(--danger); }
 .ag-config-status.ok { color: var(--accent); }
-.ag-config-actions { display: flex; gap: 6px; }
+/* 按钮行：侧栏较窄时放不下就换行，避免「退出登录」等按钮溢出面板边界 */
+.ag-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .ag-adv-toggle {
   align-self: flex-start;
   display: inline-flex;
@@ -1330,8 +1344,13 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 }
 .ag-prompt-select { flex: 0 0 auto; cursor: pointer; }
 /* 输入框右下角的发送/停止按钮：浮层不额外占一行 */
-.ag-input-wrap { position: relative; display: flex; }
-.ag-input-wrap > textarea.ag-input { padding-right: 38px; }
+.ag-input-wrap { position: relative; display: flex; -webkit-app-region: no-drag; }
+.ag-input-wrap > textarea.ag-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 38px;
+  pointer-events: auto;
+}
 .ag-composer-actions {
   position: absolute;
   right: 6px;

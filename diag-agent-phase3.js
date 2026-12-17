@@ -194,6 +194,40 @@ async function main() {
 
   await js("window.__p3events=[]; window.electronAPI.onAgentEvent(e=>window.__p3events.push(e)); true");
 
+  // 输入法组合期间的 Enter 不能当成「发送」，否则中文候选词确认会把输入清空。
+  const ime = await js(`(() => {
+    const ta = document.querySelector('#sidebar-body .ag-composer textarea');
+    const key = () => new KeyboardEvent('keydown', {
+      key: 'Enter', keyCode: 13, bubbles: true, cancelable: true
+    });
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'ni hao';
+    const during = key(); ta.dispatchEvent(during);
+    const duringValue = ta.value;
+    ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+    ta.value = '你好';
+    const after = key(); ta.dispatchEvent(after);
+    const afterValue = ta.value;
+    ta.value = '';
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return { duringValue, afterValue, duringPrevented: during.defaultPrevented, afterPrevented: after.defaultPrevented };
+  })()`);
+  if (ime.duringValue !== 'ni hao' || ime.duringPrevented) {
+    fails.push('输入法组合中 Enter 不应发送/清空输入：' + JSON.stringify(ime));
+  }
+  if (ime.afterValue !== '你好' || ime.afterPrevented) {
+    fails.push('候选词确认后的 Enter 不应发送/清空输入：' + JSON.stringify(ime));
+  }
+  // 过了宽限窗口后，普通 Enter 仍应走发送（空输入时 send() 自身会直接返回）。
+  await wait(120);
+  const plainEnterPrevented = await js(`(() => {
+    const ta = document.querySelector('#sidebar-body .ag-composer textarea');
+    const e = new KeyboardEvent('keydown', { key: 'Enter', keyCode: 13, bubbles: true, cancelable: true });
+    ta.dispatchEvent(e);
+    return e.defaultPrevented;
+  })()`);
+  if (!plainEnterPrevented) fails.push('普通 Enter 应触发发送');
+
   async function ask(text) {
     for (let i = 0; i < 60; i++) {
       const idle = await js("(() => { const b = document.querySelector('#sidebar-body .ag-send-btn'); return !!b && !b.classList.contains('hidden'); })()");
