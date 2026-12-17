@@ -203,7 +203,8 @@ async function main() {
   };
   const SOLVE_EXPR =
     "(function(){var fs=document.querySelectorAll('iframe');" +
-    "for(var i=fs.length-1;i>=0;i--){try{if(/_____tmd_____|action=captcha/.test(String(fs[i].src||'')))fs[i].parentNode.removeChild(fs[i]);}catch(e){}}" +
+    // 真机验证通过后 iframe 往往只是被隐藏，DOM 里仍残留同一 src；不能用删除来掩盖。
+    "for(var i=0;i<fs.length;i++){try{if(/_____tmd_____|action=captcha/.test(String(fs[i].src||'')))fs[i].style.display='none';}catch(e){}}" +
     "var box=document.createElement('div');box.className='qk-markdown';box.textContent='验证后回答';document.body.appendChild(box);return true;})()";
 
   const runVerifiedCase = async (label, page, text) => {

@@ -6234,9 +6234,18 @@ function webPageSnapshotFn(cfg) {
   } : null;
   var captchaNow = false;
   try {
-    captchaNow = !!document.querySelector(
-      'iframe[src*="_____tmd_____"],iframe[src*="action=captcha"],[id="nocaptcha"],[class*="baxia-punish"]'
-    );
+    var capFrames = document.querySelectorAll('iframe');
+    for (var cf = 0; cf < capFrames.length && !captchaNow; cf++) {
+      if (!vis(capFrames[cf])) continue;
+      var capSrc = String(capFrames[cf].getAttribute('src') || capFrames[cf].src || '');
+      if (/_____tmd_____|action=captcha/.test(capSrc)) captchaNow = true;
+    }
+    if (!captchaNow) {
+      var capBoxes = document.querySelectorAll('[id="nocaptcha"],[class*="baxia-punish"]');
+      for (var cb = 0; cb < capBoxes.length && !captchaNow; cb++) {
+        if (vis(capBoxes[cb])) captchaNow = true;
+      }
+    }
   } catch (e) { captchaNow = false; }
   if (!captchaNow) captchaNow = /请按住滑块|向右滑动验证|拖动下方滑块完成验证/.test(bodyText);
   out.captcha = captchaNow;
@@ -6600,7 +6609,10 @@ async function webChatSend(providerId, question, handlers) {
       } catch (e) {
         r = null;
       }
-      if (r && r.captcha) {
+      // 若本轮新回答已经出现，以回答为准：验证通过后隐藏 iframe 可能残留，
+      // 页面也完全可能同时已经显示了最终答案；不能因为残留的验证节点把答案丢掉。
+      const freshDomText = String((r && r.text) || '');
+      if (r && r.captcha && !(freshDomText && freshDomText !== baseline)) {
         // 千问风控时 XHR 可能被安全 SDK 接管，fetch/XHR hook 看不到响应也拿不到
         // state.risk；页面里的滑块 iframe 是最早、最可靠的信号。
         riskNow = {
@@ -6611,7 +6623,7 @@ async function webChatSend(providerId, question, handlers) {
           status: 0
         };
       } else {
-        text = String((r && r.text) || '');
+        text = freshDomText;
         domIdle = !!(r && !r.generating);
       }
     }

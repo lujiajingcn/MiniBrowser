@@ -405,6 +405,9 @@
         frames = Array.prototype.slice.call(document.querySelectorAll('iframe'));
       } catch (e) { frames = []; }
       for (let i = 0; i < frames.length; i++) {
+        // 验证通过后 TMD 往往只是把 iframe 隐藏/收起，DOM 里还会残留同一个 src。
+        // 只看 src 会一直判成「验证仍存在」，导致遮罩永远不关闭；必须要求真的可见。
+        if (!isVisible(frames[i])) continue;
         let src = '';
         try {
           src = String((frames[i].getAttribute && frames[i].getAttribute('src')) || frames[i].src || '');
@@ -418,7 +421,12 @@
         ));
       } catch (e) { boxes = []; }
       for (const b of boxes) {
-        if (isVisible(b)) return true;
+        if (!isVisible(b)) continue;
+        try {
+          const st = window.getComputedStyle(b);
+          if (st && String(st.opacity) === '0') continue;
+        } catch (e) { /* 忽略 */ }
+        return true;
       }
       return false;
     }

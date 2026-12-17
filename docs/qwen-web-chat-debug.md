@@ -249,6 +249,20 @@ MiniBrowser 的智能体支持两种登录方式：
 - `npm run diag:qwen-risk` 15 项全过：hook 侧 200 风控、仅 DOM 滑块 iframe 两条路径都会弹出遮罩；模拟 iframe 消失后自动收到回答、遮罩关闭、webview 恢复离屏，全程只提交一次；点取消会收场并留 `stage=risk` 快照。
 - 隔离实例真实千问复核：触发滑块后用真实拖拽事件拖到最右边，TMD 自动重放原请求，页面显示「验证测试」回答——证明「验证完成后继续原请求」这条链路成立。
 
+### 9.1 遮罩卡在「等待验证…」且页面没有滑块
+
+用户后续截图显示：顶栏仍显示「千问需要完成安全验证 / 等待验证…」，但下面的千问页面已经显示了「你好，我无法回答这个问题，我们换一个话题聊聊吧。」，没有滑块。
+
+日志还原：用户其实已经在 10:21:30～10:22:00 多次完成滑块（`/api/v2/chat/_____tmd_____/slide` 多次 200），最后一次后 TMD 自动重发原聊天请求（10:22:00.843）并返回了 Qwen 的拒答。但旧版 `hasRiskChallenge()` 只按 iframe 的 `src` 判断，不检查是否可见——验证通过后 TMD 把 iframe 隐藏了（或留在 DOM 里），`readScript().captcha` 仍然一直是 `true`，于是 `waitForWebChatVerification` 永远等不到“通过”，遮罩卡死。
+
+修复：
+
+- `agent-web-providers.js` 的 `hasRiskChallenge`：先 `isVisible(iframe)` 再判断 src；滑块容器也要求可见且 `opacity !== 0`。
+- `renderer.js` 的快照 `captcha` 字段同步改成只看可见验证元素；DOM 兜底读取时若已出现“与基线不同的新回答”，优先当回答，不再被残留的验证节点拦截。
+- `test-agent-web-providers.js` 增加「隐藏的 captcha iframe 不算 captcha」；`diag-qwen-risk.js` 的模拟验证改为**隐藏 iframe（保留 DOM）**而不是删除它，确保该回归无法蒙混过关。
+
+另外，用户这次页面里的「我无法回答这个问题，我们换一个话题聊聊吧」是千问网页自身给出的拒答，不是登录失败，也不是验证框；它是千问对当前请求的安全/频率兜底。现在遮罩会正确关闭并把这条回答显示出来；如果再次遇到，可稍等后重试或改用 DeepSeek 网页端。
+
 **相关文件**
 
 - `agent-web-providers.js`：三家服务商的地址、页面特征选择器、注入 guest 的脚本（发送 / 读回答 / 探测）、网络 hook。

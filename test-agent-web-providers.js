@@ -501,6 +501,13 @@ test('读回答：页面出现千问滑块验证 iframe 时必须报告 captcha'
   assert.equal(r.captcha, true);
   const plain = decorate(mkEl('div', { className: 'ds-markdown', children: ['正常回答'] }));
   assert.equal(runGuest('qwen', 'read', '问题', [plain]).captcha, false);
+  // 验证通过后 TMD 可能把 iframe 隐藏但留在 DOM 里；不能因此一直判成“还在验证”。
+  const hiddenFrame = decorate(mkEl('iframe', {
+    attrs: { src: 'https://chat2.qianwen.com//api/v2/chat/_____tmd_____/punish?x5step=2&action=captcha' },
+    rect: { top: 0, left: 0, width: 0, height: 0, bottom: 0 }
+  }));
+  const after = runGuest('qwen', 'read', '问题', [hiddenFrame, plain]);
+  assert.equal(after.captcha, false);
 });
 
 test('hook 源码：语法合法且带 state.risk 风控容器', () => {
