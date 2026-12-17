@@ -60,10 +60,10 @@ async function main() {
     if (!ok) out.fails.push(name + (detail ? ' — ' + detail : ''));
   };
 
-  // 打开智能体设置弹窗（点工具栏的「设置」按钮）
+  // 打开智能体设置弹窗（点工具栏的「设置」按钮；按钮已改为纯图标，按 title 定位）
   await js("(function(){const b=document.querySelector('#sidebar-body .ag-btn');return true;})()");
   await js("(function(){const btns=[...document.querySelectorAll('#sidebar-body .ag-toolbar .ag-btn')];" +
-    "const s=btns.find(b=>b.textContent.trim()==='设置'); if(s) s.click(); return !!s;})()");
+    "const s=btns.find(b=>b.title==='接口与模型设置'); if(s) s.click(); return !!s;})()");
   await wait(400);
 
   // A. 下拉存在、在设置面板最上方、两个选项
@@ -95,7 +95,8 @@ async function main() {
   const badge0 = await js(badgeJs);
   check('工具栏有登录方式状态标识', badge0 !== null, JSON.stringify(badge0));
   check('默认状态标识为 API Key',
-    badge0 && badge0.text === 'API Key' && badge0.apikey && !badge0.web,
+    // 徽标会带厂商后缀（如「API Key·DeepSeek」），按前缀匹配
+    badge0 && badge0.text.indexOf('API Key') === 0 && badge0.apikey && !badge0.web,
     JSON.stringify(badge0));
 
   // B. API Key 模式显示原有设置内容
@@ -139,7 +140,8 @@ async function main() {
     JSON.stringify(webPane && webPane.buttons));
   const badgeWeb = await js(badgeJs);
   check('切到网页端后状态标识同步为「网页端」',
-    badgeWeb && badgeWeb.text === '网页端' && badgeWeb.web && !badgeWeb.apikey,
+    // 徽标会带服务商后缀（如「网页端·千问」），按前缀匹配
+    badgeWeb && badgeWeb.text.indexOf('网页端') === 0 && badgeWeb.web && !badgeWeb.apikey,
     JSON.stringify(badgeWeb));
   out.shotWebBadge = path.join(os.tmpdir(), 'mb-diag-agent-web-badge.png');
   try {
@@ -164,7 +166,7 @@ async function main() {
     JSON.stringify(back));
   const badgeBack = await js(badgeJs);
   check('切回 API Key 后状态标识同步为「API Key」',
-    badgeBack && badgeBack.text === 'API Key' && badgeBack.apikey && !badgeBack.web,
+    badgeBack && badgeBack.text.indexOf('API Key') === 0 && badgeBack.apikey && !badgeBack.web,
     JSON.stringify(badgeBack));
 
   // E. 配置落盘

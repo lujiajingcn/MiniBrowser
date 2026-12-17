@@ -26,6 +26,7 @@
     {
       id: 'deepseek',
       label: 'DeepSeek',
+      short: 'DeepSeek',
       url: 'https://chat.deepseek.com/',
       domain: 'chat.deepseek.com',
       guest: {
@@ -44,6 +45,7 @@
     {
       id: 'qwen',
       label: '千问（Qwen）',
+      short: '千问',
       // 千问已迁到 www.qianwen.com（旧地址 tongyi.aliyun.com/qianwen/ 现在只会 302 过去）。
       // domain 同时用于「退出登录」清站点数据，必须跟着改，否则清的是旧站。
       url: 'https://www.qianwen.com/',
@@ -63,6 +65,7 @@
     {
       id: 'kimi',
       label: 'Kimi',
+      short: 'Kimi',
       // Kimi 网页版已迁到 www.kimi.com（旧地址 kimi.moonshot.cn 现在只会 302 过去）。
       // domain 同时用于「退出登录」清站点数据，必须跟着改，否则清的是旧站。
       // 注意：Kimi 的回复走 WebSocket + protobuf（notilo.kimi.com/im/v1/subscribe/ws），

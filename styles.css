@@ -911,14 +911,19 @@ body.sidebar-resizing .sidebar-resizer-grip {
 /* 登录方式状态标识：常驻工具栏，区分 API Key / 网页端两种登录方式。 */
 .ag-auth-badge {
   margin-left: auto;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
   height: 20px;
   line-height: 18px;
   padding: 0 7px;
   border: 1px solid var(--surface-border);
   border-radius: 10px;
   font-size: 10px;
+  /* 带厂商后缀（如「API Key·api.siliconflow.cn」）时侧栏再窄也不撑破工具栏 */
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: default;
   user-select: none;
   -webkit-app-region: no-drag;
@@ -1159,8 +1164,8 @@ body.sidebar-resizing .sidebar-resizer-grip {
   -webkit-app-region: no-drag;
 }
 .ag-btn:hover { background: var(--btn-ghost-hover-bg); color: var(--btn-ghost-hover-fg); }
-/* 工具栏「新建 / 设置」按钮：文字前的小图标，沿用 sprite + currentColor 的做法 */
-.ag-toolbar .ag-btn { display: inline-flex; align-items: center; gap: 4px; }
+/* 工具栏「新建 / 设置」按钮：纯图标方形按钮，沿用 sprite + currentColor 的做法 */
+.ag-toolbar .ag-btn { display: inline-flex; align-items: center; justify-content: center; width: 26px; padding: 0; }
 .ag-toolbar .ag-btn .icon {
   width: 13px;
   height: 13px;

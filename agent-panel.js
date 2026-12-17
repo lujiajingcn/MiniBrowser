@@ -74,10 +74,12 @@
     const toolbar = h('div', 'ag-toolbar');
     const newBtn = h('button', 'ag-btn');
     newBtn.title = '新建对话';
-    newBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg><span>新建</span>';
+    newBtn.setAttribute('aria-label', '新建对话');
+    newBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg>';
     const setBtn = h('button', 'ag-btn');
     setBtn.title = '接口与模型设置';
-    setBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg><span>设置</span>';
+    setBtn.setAttribute('aria-label', '设置');
+    setBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>';
     // 常驻状态标识：当前登录方式（API Key / 网页端），不用打开设置就能看到。
     const authBadge = h('span', 'ag-auth-badge apikey', 'API Key');
     authBadge.title = '当前登录方式：API Key（点「设置」切换）';
@@ -120,8 +122,8 @@
     const modeSel = h('select', 'ag-input ag-mode-select');
     modeSel.title = '智能体接入方式：API Key 或网页端登录';
     modeSel.setAttribute('aria-label', '登录方式');
-    modeSel.appendChild(new Option('1. API Key（默认）', 'apikey'));
-    modeSel.appendChild(new Option('2. 网页端登录', 'web'));
+    modeSel.appendChild(new Option('API Key', 'apikey'));
+    modeSel.appendChild(new Option('网页端登录', 'web'));
     modeRow.appendChild(modeSel);
     config.appendChild(modeRow);
     const presetRow = h('label', 'ag-row');
@@ -995,6 +997,7 @@
       el.status.textContent = c.hasKey ? '密钥已加密保存在本机，界面不会显示明文。' : '';
       el.status.className = 'ag-config-status';
     }
+    syncAuthBadge();
   }
 
   /** 当前登录方式：'apikey'（默认）或 'web'。 */
@@ -1002,16 +1005,39 @@
     return el.modeSel && el.modeSel.value === 'web' ? 'web' : 'apikey';
   }
 
-  /** 把工具栏的状态标识同步为当前登录方式。 */
+  /** 网页端当前服务商的简称（未知时返回空串）。 */
+  function currentWebVendor() {
+    const id = el.providerSel ? el.providerSel.value : '';
+    const prov = (window.MBWebProviders && window.MBWebProviders.getProvider)
+      ? window.MBWebProviders.getProvider(id) : null;
+    if (!prov) return '';
+    return prov.short || prov.label || '';
+  }
+
+  /**
+   * API 模式当前的厂商名：优先取预设名（去掉「（本地）」这类括注），
+   * 选「自定义」时用接口地址的主机名兜底 —— 比空着更有信息量。
+   */
+  function currentApiVendor() {
+    const id = el.presetSel ? el.presetSel.value : '';
+    const p = (cfg && cfg.presets || []).find((x) => x.id === id);
+    if (p && p.id !== 'custom') return String(p.label || '').replace(/[（(].*$/, '').trim();
+    try {
+      return new URL(String(el.baseInput ? el.baseInput.value : '')).hostname || '';
+    } catch (_) { return ''; }
+  }
+
+  /** 把工具栏的状态标识同步为当前登录方式 + 厂商。 */
   function syncAuthBadge() {
     if (!el.authBadge) return;
     const isWeb = currentAuthMode() === 'web';
-    el.authBadge.textContent = isWeb ? '网页端' : 'API Key';
+    const vendor = isWeb ? currentWebVendor() : currentApiVendor();
+    const base = isWeb ? '网页端' : 'API Key';
+    // 有厂商时显示「API·DeepSeek / 网页端·千问」，没有就只显示登录方式。
+    el.authBadge.textContent = vendor ? base + '·' + vendor : base;
     el.authBadge.classList.toggle('web', isWeb);
     el.authBadge.classList.toggle('apikey', !isWeb);
-    el.authBadge.title = isWeb
-      ? '当前登录方式：网页端登录（点「设置」切换）'
-      : '当前登录方式：API Key（点「设置」切换）';
+    el.authBadge.title = '当前登录方式：' + base + (vendor ? '（' + vendor + '）' : '') + '（点「设置」切换）';
     el.authBadge.setAttribute('aria-label', el.authBadge.title);
   }
 
@@ -1393,6 +1419,7 @@
       el.webStatus.className = 'ag-config-status';
       if (api.agentConfigSet) api.agentConfigSet({ webProvider: el.providerSel.value }).catch(() => {});
       refreshWebStatus();
+      syncAuthBadge();
     });
     el.webLoginBtn.addEventListener('click', () => {
       const host = window.mbAgentHost;
@@ -1487,10 +1514,13 @@
     });
     el.presetSel.addEventListener('change', () => {
       const p = (cfg && cfg.presets || []).find((x) => x.id === el.presetSel.value);
-      if (!p) return;
+      if (!p) { syncAuthBadge(); return; }
       el.baseInput.value = p.baseUrl;
       el.modelInput.value = p.model;
+      syncAuthBadge();
     });
+    // 自定义接口地址时，徽标跟着主机名实时更新
+    el.baseInput.addEventListener('input', syncAuthBadge);
     el.saveBtn.addEventListener('click', async () => {
       if (!api.agentConfigSet) return;
       const patch = {

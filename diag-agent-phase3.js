@@ -173,8 +173,9 @@ async function main() {
   let shot = '';
   try {
     await js(`(() => {
+      // 按钮已改为纯图标，按 title 定位
       const set = Array.from(document.querySelectorAll('#sidebar-body .ag-toolbar button'))
-        .find(b => b.textContent.trim() === '设置');
+        .find(b => b.title === '接口与模型设置');
       if (set) set.click();
       const adv = document.querySelector('#sidebar-body .ag-adv-toggle');
       if (adv) adv.click();
@@ -187,7 +188,7 @@ async function main() {
   // 关掉设置继续对话
   await js(`(() => {
     const set = Array.from(document.querySelectorAll('#sidebar-body .ag-toolbar button'))
-      .find(b => b.textContent.trim() === '设置');
+      .find(b => b.title === '接口与模型设置');
     if (set && !document.querySelector('#sidebar-body .ag-config').classList.contains('hidden')) set.click();
     return true;
   })()`);
