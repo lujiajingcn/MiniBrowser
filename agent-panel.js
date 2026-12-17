@@ -282,7 +282,9 @@
     const saveBtn = h('button', 'ag-btn primary', '保存');
     const testBtn = h('button', 'ag-btn', '测试连接');
     actions.append(saveBtn, testBtn);
-    // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）
+    // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）。
+    // 这组设置挂在两个登录模式之外：MCP / 工作区两种模式都生效，角色 / 技能 /
+    // 委派只在 API Key 模式生效，具体差异由 advancedScopeNote 说明。
     // 左侧箭头与「历史对话」共用同一套图标：收起朝下、展开朝上。
     const advancedToggle = h('button', 'ag-adv-toggle');
     advancedToggle.type = 'button';
@@ -293,6 +295,8 @@
     advancedToggle.setAttribute('aria-label', '展开高级设置');
     advancedToggle.setAttribute('aria-expanded', 'false');
     const advanced = h('div', 'ag-advanced hidden');
+    const advancedScopeNote = h('div', 'ag-note muted', '');
+    const advancedStatus = h('div', 'ag-config-status', '');
 
     const roleRow = h('div', 'ag-row');
     roleRow.append(h('span', 'ag-label', '角色'));
@@ -321,7 +325,7 @@
     delegateRow.append(delegateChk,
       h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
 
-    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存」自动重连，已配置的 env/cwd 会保留）');
+    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存高级设置」自动重连，已配置的 env/cwd 会保留）');
     const mcpInput = h('textarea', 'ag-input ag-code');
     mcpInput.rows = 3;
     mcpInput.spellcheck = false;
@@ -332,13 +336,24 @@
     const workspaceHead = h('div', 'ag-subhead', '工作区（文件工具只能访问这里）');
     const workspacePath = h('div', 'ag-workspace-path', '');
 
-    advanced.append(roleRow, roleNameRow, rolePromptInput, roleBtns, skillHead, skillList,
-      delegateRow, mcpHead, mcpInput, mcpStatus, mcpSyncBtn, workspaceHead, workspacePath);
+    // 高级区自己的保存入口：网页端面板没有「保存」按钮，不补这个入口，
+    // 技能勾选与 MCP 文本的修改在网页端模式下就没法落盘。
+    const advancedActions = h('div', 'ag-config-actions');
+    const advancedSaveBtn = h('button', 'ag-btn-mini', '保存高级设置');
+    advancedActions.append(advancedSaveBtn);
+
+    // 角色 / 技能 / 委派只在 API Key 模式生效：用 fieldset 包起来，
+    // 网页端模式下整体 disabled（原生禁用内部控件），CSS 里同步置灰。
+    const promptSettings = h('fieldset', 'ag-prompt-settings');
+    promptSettings.append(roleRow, roleNameRow, rolePromptInput, roleBtns,
+      skillHead, skillList, delegateRow);
+
+    advanced.append(advancedScopeNote, promptSettings, mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
+      workspaceHead, workspacePath, advancedActions, advancedStatus);
 
     // API Key 模式：内容与原来完全一致。
     const apiPane = h('div', 'ag-pane');
-    apiPane.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions,
-      advancedToggle, advanced);
+    apiPane.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions);
     config.appendChild(apiPane);
 
     // 网页端登录模式：选择服务商 → 打开网页登录 → 检测登录状态。
@@ -364,9 +379,12 @@
     webActions.append(webLoginBtn, webProbeBtn, webLogoutBtn);
     const webHint = h('div', 'ag-note muted',
       '网页端登录：先用浏览器登录该服务商的网页版，智能体直接复用这个登录态对话，不用 API key。' +
-      '网页端模式由网页自身回答，不使用本地的角色 / 技能 / MCP 设置。');
+      '网页端模式由网页自身回答：角色 / 技能 / 委派不生效；MCP 与工作区仍然可用（见下方「高级」）。');
     webPane.append(providerRow, webPageRow, webActions, webStatus, webHint);
     config.appendChild(webPane);
+    // 高级设置对两种登录方式通用：放在两个面板之外，切换登录方式时保持可见。
+    config.appendChild(advancedToggle);
+    config.appendChild(advanced);
     root.appendChild(config);
 
     const context = h('div', 'ag-context hidden');
@@ -421,7 +439,9 @@
       config, modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
       webLoginBtn, webProbeBtn, webLogoutBtn,
       presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
-      advancedToggle, advanced, roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
+      advancedToggle, advanced, advancedScopeNote, advancedSaveBtn, advancedStatus,
+      promptSettings,
+      roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
       messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn
@@ -1225,12 +1245,32 @@
     el.authBadge.setAttribute('aria-label', el.authBadge.title);
   }
 
+  /** 角色 / 技能 / 委派只在 API Key 模式生效：网页端下禁用并置灰。 */
+  function syncPromptSettings() {
+    if (!el.promptSettings) return;
+    const disabled = currentAuthMode() === 'web';
+    el.promptSettings.disabled = disabled;
+    el.promptSettings.classList.toggle('disabled', disabled);
+    el.promptSettings.setAttribute('aria-disabled', disabled ? 'true' : 'false');
+  }
+
+  /** 高级区适用范围说明：网页端模式下明确标注哪些项不生效。 */
+  function syncAdvancedScope() {
+    if (!el.advancedScopeNote) return;
+    const isWeb = currentAuthMode() === 'web';
+    el.advancedScopeNote.textContent = isWeb
+      ? '网页端登录：MCP / 工作区生效；角色 / 技能 / 委派仅 API Key 模式生效。'
+      : 'MCP / 工作区 / 角色 / 技能均对当前登录方式生效。';
+  }
+
   /** 切换登录方式面板；persist=true 时把选择写进配置文件。 */
   function applyAuthMode(mode, persist) {
     const isWeb = mode === 'web';
     el.modeSel.value = isWeb ? 'web' : 'apikey';
     el.apiPane.classList.toggle('hidden', isWeb);
     el.webPane.classList.toggle('hidden', !isWeb);
+    syncAdvancedScope();
+    syncPromptSettings();
     syncAuthBadge();
     if (persist && api.agentConfigSet) {
       api.agentConfigSet({ authMode: isWeb ? 'web' : 'apikey' }).catch(() => {});
@@ -1662,11 +1702,13 @@
     });
     el.roleAddBtn.addEventListener('click', async () => {
       if (!api.agentConfigSet) return;
+      // 网页端模式下这块已置灰禁用，这里再兜一层，避免脚本/回车等方式绕过。
+      if (currentAuthMode() === 'web') return;
       const name = el.roleNameInput.value.trim();
       const prompt = el.rolePromptInput.value.trim();
       if (!name || !prompt) {
-        el.status.textContent = '请填写角色名与系统提示词';
-        el.status.className = 'ag-config-status warn';
+        el.advancedStatus.textContent = '请填写角色名与系统提示词';
+        el.advancedStatus.className = 'ag-config-status warn';
         return;
       }
       const id = 'role-' + Date.now().toString(36);
@@ -1678,14 +1720,16 @@
         fillConfig(r.config);
         el.roleNameInput.value = '';
         el.rolePromptInput.value = '';
-        el.status.textContent = '已添加角色：' + name;
+        el.advancedStatus.textContent = '已添加角色：' + name;
+        el.advancedStatus.className = 'ag-config-status';
       } else {
-        el.status.textContent = '添加失败：' + ((r && r.error) || '未知错误');
-        el.status.className = 'ag-config-status warn';
+        el.advancedStatus.textContent = '添加失败：' + ((r && r.error) || '未知错误');
+        el.advancedStatus.className = 'ag-config-status warn';
       }
     });
     el.roleDelBtn.addEventListener('click', async () => {
       if (!api.agentConfigSet) return;
+      if (currentAuthMode() === 'web') return;
       const id = el.roleSel.value;
       if (id === 'default') return;
       const roles = ((cfg && cfg.roles) || []).filter((r) => r.id !== id);
@@ -1694,10 +1738,11 @@
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);
-        el.status.textContent = '已删除角色';
+        el.advancedStatus.textContent = '已删除角色';
+        el.advancedStatus.className = 'ag-config-status';
       } else {
-        el.status.textContent = '删除失败：' + ((r && r.error) || '未知错误');
-        el.status.className = 'ag-config-status warn';
+        el.advancedStatus.textContent = '删除失败：' + ((r && r.error) || '未知错误');
+        el.advancedStatus.className = 'ag-config-status warn';
       }
     });
     el.mcpSyncBtn.addEventListener('click', async () => {
@@ -1706,6 +1751,23 @@
       const list = await api.agentMcpSync();
       el.mcpStatus.textContent = (list || []).map((s) =>
         s.id + '：' + (s.ok ? '已连接（' + s.tools.length + ' 工具）' : '失败 — ' + s.error)).join('；') || '无 MCP server';
+    });
+    // 高级区独立保存：两种登录方式下都能落盘技能勾选 / MCP / 角色等配置。
+    el.advancedSaveBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const patch = {};
+      if (advancedPatch(patch) === null) return;
+      el.advancedStatus.textContent = '正在保存…';
+      el.advancedStatus.className = 'ag-config-status';
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.advancedStatus.textContent = '已保存高级设置。';
+        el.advancedStatus.className = 'ag-config-status ok';
+      } else {
+        el.advancedStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+        el.advancedStatus.className = 'ag-config-status warn';
+      }
     });
     el.presetSel.addEventListener('change', () => {
       const p = (cfg && cfg.presets || []).find((x) => x.id === el.presetSel.value);

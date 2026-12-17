@@ -1270,6 +1270,20 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
   border-radius: 6px;
   margin-top: 2px;
 }
+/* 角色 / 技能 / 委派只在 API Key 模式生效：网页端下整体置灰禁用 */
+.ag-prompt-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.ag-prompt-settings:disabled { opacity: 0.5; }
+.ag-prompt-settings:disabled .ag-label,
+.ag-prompt-settings:disabled .ag-subhead { cursor: not-allowed; }
 .ag-subhead { font-size: 11px; color: var(--fg-app); margin-top: 4px; }
 .ag-skill-list { display: flex; flex-direction: column; gap: 3px; max-height: 110px; overflow: auto; }
 .ag-code { font-family: var(--font-mono, monospace); font-size: 11px; }

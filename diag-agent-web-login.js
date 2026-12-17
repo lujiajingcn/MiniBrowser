@@ -99,11 +99,11 @@ async function main() {
     badge0 && badge0.text.indexOf('API Key') === 0 && badge0.apikey && !badge0.web,
     JSON.stringify(badge0));
 
-  // B. API Key 模式显示原有设置内容
+  // B. API Key 模式显示原有设置内容（高级区已在两个模式之外，单独判断）
   const apiPane = await js("(function(){const p=document.querySelector('#sidebar-body .ag-pane:not(.hidden)');" +
     "if(!p) return null;" +
     "const labels=[...p.querySelectorAll('.ag-label')].map(x=>x.textContent.trim());" +
-    "return { labels, hasAdvanced: !!p.querySelector('.ag-adv-toggle')," +
+    "return { labels, hasAdvanced: !!document.querySelector('#sidebar-body .ag-adv-toggle')," +
     "  hasKey: !!p.querySelector('input[type=password]') };})()");
   check('API Key 模式显示原有设置内容',
     apiPane && apiPane.hasKey && apiPane.hasAdvanced
@@ -123,10 +123,17 @@ async function main() {
     "return { mode: s ? s.value : '', paneCount: shown.length," +
     "  providerOptions: prov ? [...prov.options].map(o=>o.value+'|'+o.textContent.trim()) : []," +
     "  buttons: btns," +
+    "  advancedVisible: (()=>{const t=document.querySelector('#sidebar-body .ag-adv-toggle');" +
+    "    return !!(t && t.offsetParent && !t.closest('.hidden'));})()," +
+    "  promptDisabled: (()=>{const f=document.querySelector('#sidebar-body .ag-prompt-settings');" +
+    "    return !!(f && f.disabled);})()," +
     "  apiHidden: panes[0] ? panes[0].classList.contains('hidden') : null };})()");
   check('切到网页端登录后只显示网页端面板',
     webPane && webPane.mode === 'web' && webPane.paneCount === 1 && webPane.apiHidden === true,
     JSON.stringify(webPane));
+  check('网页端模式下高级设置仍可见', webPane && webPane.advancedVisible, JSON.stringify(webPane));
+  check('网页端模式下角色 / 技能 / 委派置灰禁用',
+    webPane && webPane.promptDisabled === true, JSON.stringify(webPane));
   check('网页端面板列出三个服务商',
     webPane && webPane.providerOptions.length === 3
       && webPane.providerOptions.join(',').indexOf('deepseek') >= 0
@@ -159,11 +166,15 @@ async function main() {
   const back = await js("(function(){const panes=[...document.querySelectorAll('#sidebar-body .ag-pane')];" +
     "const shown=panes.filter(p=>!p.classList.contains('hidden'));" +
     "const s=document.querySelector('#sidebar-body .ag-mode-select');" +
+    "const f=document.querySelector('#sidebar-body .ag-prompt-settings');" +
     "return { mode: s ? s.value : '', paneCount: shown.length," +
+    "  promptDisabled: !!(f && f.disabled)," +
     "  hasKey: !!(shown[0] && shown[0].querySelector('input[type=password]')) };})()");
   check('切回 API Key 后恢复原设置内容',
     back && back.mode === 'apikey' && back.paneCount === 1 && back.hasKey === true,
     JSON.stringify(back));
+  check('切回 API Key 后角色 / 技能 / 委派恢复可用',
+    back && back.promptDisabled === false, JSON.stringify(back));
   const badgeBack = await js(badgeJs);
   check('切回 API Key 后状态标识同步为「API Key」',
     badgeBack && badgeBack.text.indexOf('API Key') === 0 && badgeBack.apikey && !badgeBack.web,
