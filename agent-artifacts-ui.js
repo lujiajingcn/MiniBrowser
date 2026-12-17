@@ -1,10 +1,10 @@
 'use strict';
 
 /**
- * 执行产物抽屉（宿主渲染进程，独立注入，不改 agent-panel.js / styles.css）。
+ * 执行产物面板（宿主渲染进程，独立注入，不改 agent-panel.js / styles.css）。
  *
- * 在左侧栏内部盖一层二级面板：列表按会话分组，点击文件查看文本预览，
- * 并可交给系统程序打开或在文件管理器中定位。入口按钮放进智能体工具栏。
+ * 在窗口最右侧停靠一栏产物面板：对话窗口与网页区保持可见，列表按会话分组，
+ * 点击文件查看文本预览，并可交给系统程序打开或在文件管理器中定位。入口按钮放进智能体工具栏。
  */
 
 (function () {
@@ -30,10 +30,12 @@
   function injectStyle() {
     if (document.getElementById(STYLE_ID)) return;
     const css = [
-      '#sidebar{position:relative}',
-      '#' + DRAWER_ID + '{position:absolute;inset:0;z-index:30;display:flex;flex-direction:column;',
+      // 产物面板停靠在窗口最右侧，作为 body 的 flex 子项：左侧对话窗口和中间网页区保持可见，
+      // 面板只挤压网页区宽度，不再用 absolute 覆盖整个侧边栏。
+      '#' + DRAWER_ID + '{flex:0 1 clamp(300px,26vw,380px);width:clamp(300px,26vw,380px);',
+      'height:100%;display:flex;flex-direction:column;min-width:0;',
       'background:var(--sidebar-bg);color:var(--fg-app);',
-      'border-left:3px solid var(--accent);box-shadow:-8px 0 24px rgba(0,0,0,.18)}',
+      'border-left:1px solid var(--surface-border)}',
       '#' + DRAWER_ID + '.hidden{display:none}',
       '#mb-artifact-head{display:flex;align-items:center;gap:4px;flex:0 0 auto;height:38px;padding:0 6px 0 8px;',
       'border-bottom:1px solid var(--surface-border);user-select:none}',
@@ -74,8 +76,9 @@
     let drawer = document.getElementById(DRAWER_ID);
     if (drawer) return drawer;
     injectStyle();
-    const sidebar = document.getElementById('sidebar');
-    if (!sidebar) return null;
+    // 挂到 body 末尾：排在 app-main 之后，自然成为窗口最右侧的一栏；
+    // 不依赖 #sidebar 存在，收窄窗口时随 flex 一起收缩。
+    if (!document.body) return null;
 
     drawer = h('aside', 'hidden');
     drawer.id = DRAWER_ID;
@@ -117,7 +120,7 @@
     detail.append(detailName, detailMeta, content, actions);
 
     drawer.append(head, list, detail);
-    sidebar.appendChild(drawer);
+    document.body.appendChild(drawer);
 
     close.addEventListener('click', closeDrawer);
     refresh.addEventListener('click', () => { loadList().catch(() => {}); });
@@ -136,8 +139,7 @@
     btn.title = '执行产物';
     btn.setAttribute('aria-label', '执行产物');
     btn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
-      '<path d="M3 6.5h6l2 2h10v9.5H3z" fill="none" stroke="currentColor" stroke-width="1.6" ' +
-      'stroke-linejoin="round"></path></svg>';
+      '<use href="#i-artifacts"></use></svg>';
     btn.addEventListener('click', openDrawer);
     toolbar.appendChild(btn);
   }
