@@ -123,6 +123,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   bookIndexReadPages: (payload) => ipcRenderer.invoke('mb-book-index-read-pages', payload),
   bookIndexOutline: (docKey) => ipcRenderer.invoke('mb-book-index-outline', docKey),
   bookIndexClear: (docKey) => ipcRenderer.invoke('mb-book-index-clear', docKey),
+  // 划词翻译/词典：离线查词 + AI 兜底翻译
+  dictLookup: (word) => ipcRenderer.invoke('mb-dict-lookup', word),
+  dictStatus: () => ipcRenderer.invoke('mb-dict-status'),
+  dictTranslate: (text) => ipcRenderer.invoke('mb-dict-translate', text),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口
@@ -263,6 +267,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-book-index-ui-script';
       s.src = 'book-index-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 划词翻译 UI 独立注入：选中文字时弹词典卡片，不改任何他人 WIP 文件。
+(function injectDictionaryUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-dictionary-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-dictionary-ui-script';
+      s.src = 'dictionary-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

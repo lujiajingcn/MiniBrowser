@@ -1,0 +1,325 @@
+'use strict';
+
+/**
+ * 划词翻译 / 词典 UI（宿主渲染进程，普通 <script>，由 preload.js 注入）。
+ *
+ * 数据来源：复用 guest 侧 webview-preload.js 的 `mb-anno-selection` 选区上报
+ * （选中文字 mouseup 时带 anchor.text + 坐标发来），无需改 guest 代码。
+ *
+ * 行为：
+ *  - 选中英文单词 → 自动离线查词，弹卡片：音标 / 释义 / 词性 / 词形 / 考试标签
+ *  - 选中的是中文或长句/段落，或离线查不到 → 显示「AI 翻译」按钮（走 agent-core 兜底）
+ *  - 卡片带发音（speechSynthesis）、复制释义
+ *  - 样式与 DOM 全内联，不改 index.html / styles.css / renderer.js
+ *
+ * 约束：无 Node 能力，只经 window.electronAPI 访问 IPC；隐藏 webview 不参与。
+ */
+(function () {
+  if (window.__mbDictionaryUI) return;
+  window.__mbDictionaryUI = true;
+
+  const API = window.electronAPI;
+  if (!API || !API.dictLookup) return; // 老环境/诊断窗口没有桥接，静默退出
+
+  // ---------------- DOM & 样式 ----------------
+  const STYLE_ID = 'mb-dict-ui-style';
+  function injectStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const css = [
+      '#mb-dict-card{position:fixed;z-index:2147483001;width:340px;max-height:min(70vh,520px);overflow:auto;',
+      'background:#fff;color:#1f2328;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.22);',
+      'font:13px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;padding:12px 14px;display:none}',
+      '#mb-dict-card.mb-dict-show{display:block}',
+      '#mb-dict-card .mb-dict-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;border-bottom:1px solid #eaeef2;padding-bottom:8px;margin-bottom:8px}',
+      '#mb-dict-card .mb-dict-word{font-size:20px;font-weight:650;color:#0969da}',
+      '#mb-dict-card .mb-dict-ph{color:#57606a;font-family:"Segoe UI",sans-serif;font-size:13px}',
+      '#mb-dict-card .mb-dict-spk{border:0;background:#ddf4ff;color:#0969da;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:12px}',
+      '#mb-dict-card .mb-dict-spk:hover{background:#b6e3ff}',
+      '#mb-dict-card .mb-dict-tags{margin-left:auto;color:#8250df;font-size:11px}',
+      '#mb-dict-card .mb-dict-entry{margin:6px 0}',
+      '#mb-dict-card .mb-dict-def{white-space:pre-wrap;word-break:break-word}',
+      '#mb-dict-card .mb-dict-via{color:#8c959f;font-size:11px;margin-top:4px}',
+      '#mb-dict-card .mb-dict-sug{color:#57606a;font-size:12px}',
+      '#mb-dict-card .mb-dict-sug a{color:#0969da;cursor:pointer;margin-right:8px}',
+      '#mb-dict-card .mb-dict-actions{display:flex;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;flex-wrap:wrap}',
+      '#mb-dict-card .mb-dict-actions button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;padding:4px 9px;cursor:pointer;color:#24292f;font-size:12px}',
+      '#mb-dict-card .mb-dict-actions button:hover{background:#eaeef2}',
+      '#mb-dict-card .mb-dict-ai{margin-top:8px;padding:8px;background:#fff8c5;border-radius:6px;display:none;white-space:pre-wrap;word-break:break-word}',
+      '#mb-dict-card .mb-dict-close{position:absolute;top:6px;right:8px;border:0;background:transparent;color:#8c959f;cursor:pointer;font-size:16px;line-height:1}',
+      '#mb-dict-card .mb-dict-close:hover{color:#24292f}',
+      '#mb-dict-card .mb-dict-loading{color:#57606a;font-style:italic}'
+    ].join('');
+    const st = document.createElement('style');
+    st.id = STYLE_ID;
+    st.textContent = css;
+    (document.head || document.documentElement).appendChild(st);
+  }
+  injectStyle();
+
+  const card = document.createElement('div');
+  card.id = 'mb-dict-card';
+  card.innerHTML =
+    '<button class="mb-dict-close" title="关闭">×</button>' +
+    '<div class="mb-dict-body"></div>';
+  (document.body || document.documentElement).appendChild(card);
+  const body = card.querySelector('.mb-dict-body');
+  const closeBtn = card.querySelector('.mb-dict-close');
+
+  // ---------------- 状态 ----------------
+  let currentText = '';
+  let reqSeq = 0; // 防止旧请求的异步结果覆盖新选区
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function placeAt(x, anchorY) {
+    const pad = 12;
+    const w = 340;
+    const h = card.offsetHeight || 200;
+    let left = x;
+    if (left + w + pad > window.innerWidth) left = window.innerWidth - w - pad;
+    if (left < pad) left = pad;
+    // 标注工具栏在选区正下方（y+12..y+42），词典卡片优先放上方，天然错开。
+    let top = anchorY - h - 12;
+    if (top < pad) {
+      // 上方空间不足 → 放下方并下移，躲避标注工具栏
+      top = anchorY + 56;
+    }
+    if (top + h + pad > window.innerHeight) top = Math.max(pad, window.innerHeight - h - pad);
+    card.style.left = left + 'px';
+    card.style.top = top + 'px';
+  }
+
+  function hide() {
+    card.classList.remove('mb-dict-show');
+  }
+
+  function speak(text, lang) {
+    try {
+      if (!window.speechSynthesis) return;
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(String(text || ''));
+      u.lang = lang || 'en-US';
+      u.rate = 0.9;
+      window.speechSynthesis.speak(u);
+    } catch (_) { /* 发音不可用不影响查词 */ }
+  }
+
+  function copy(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text);
+    } catch (_) { /* ignore */ }
+  }
+
+  // 渲染离线查词结果
+  function renderLookup(r, seq) {
+    if (seq !== reqSeq) return;
+    body.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'mb-dict-head';
+    const word = document.createElement('span');
+    word.className = 'mb-dict-word';
+    word.textContent = currentText;
+    head.appendChild(word);
+
+    const first = r.entries && r.entries[0];
+    if (first && first.phonetic) {
+      const ph = document.createElement('span');
+      ph.className = 'mb-dict-ph';
+      ph.textContent = '/' + first.phonetic + '/';
+      head.appendChild(ph);
+      const spk = document.createElement('button');
+      spk.className = 'mb-dict-spk';
+      spk.textContent = '🔊';
+      spk.title = '朗读';
+      spk.addEventListener('click', () => speak(currentText, 'en-US'));
+      head.appendChild(spk);
+    }
+    if (first && first.tags && first.tags.length) {
+      const tags = document.createElement('span');
+      tags.className = 'mb-dict-tags';
+      tags.textContent = first.tags.join(' · ').toUpperCase();
+      head.appendChild(tags);
+    }
+    body.appendChild(head);
+
+    if (r.found) {
+      for (const e of r.entries) {
+        const div = document.createElement('div');
+        div.className = 'mb-dict-entry';
+        const def = document.createElement('div');
+        def.className = 'mb-dict-def';
+        def.textContent = e.translation;
+        div.appendChild(def);
+        body.appendChild(div);
+      }
+      if (r.via === 'lemma') {
+        const via = document.createElement('div');
+        via.className = 'mb-dict-via';
+        via.textContent = '（词形还原自 ' + (r.sw || '') + '）';
+        body.appendChild(via);
+      }
+    } else {
+      const sug = document.createElement('div');
+      sug.className = 'mb-dict-sug';
+      if (r.suggestions && r.suggestions.length) {
+        sug.appendChild(document.createTextNode('未收录，你是不是想查：'));
+        for (const s of r.suggestions) {
+          const a = document.createElement('a');
+          a.textContent = s;
+          a.addEventListener('click', () => doLookup(s));
+          sug.appendChild(a);
+        }
+      } else {
+        sug.textContent = '离线词库未收录，可用下方 AI 翻译。';
+      }
+      body.appendChild(sug);
+    }
+
+    addActions(r.found);
+    card.classList.add('mb-dict-show');
+    placeAt(card._x || 0, card._anchorY || 0);
+  }
+
+  function addActions(found) {
+    const actions = document.createElement('div');
+    actions.className = 'mb-dict-actions';
+    if (found) {
+      const copyBtn = document.createElement('button');
+      copyBtn.textContent = '复制释义';
+      copyBtn.addEventListener('click', () => {
+        const txt = Array.prototype.map.call(
+          body.querySelectorAll('.mb-dict-def'), (d) => d.textContent
+        ).join('\n');
+        copy(txt);
+      });
+      actions.appendChild(copyBtn);
+    }
+    const aiBtn = document.createElement('button');
+    aiBtn.textContent = 'AI 翻译';
+    aiBtn.addEventListener('click', () => doTranslate());
+    actions.appendChild(aiBtn);
+    const askBtn = document.createElement('button');
+    askBtn.textContent = '在智能体中解释';
+    askBtn.addEventListener('click', () => {
+      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {});
+    });
+    actions.appendChild(askBtn);
+    body.appendChild(actions);
+  }
+
+  async function doTranslate() {
+    const seq = reqSeq;
+    let ai = body.querySelector('.mb-dict-ai');
+    if (!ai) {
+      ai = document.createElement('div');
+      ai.className = 'mb-dict-ai';
+      body.appendChild(ai);
+    }
+    ai.style.display = 'block';
+    ai.className = 'mb-dict-ai mb-dict-loading';
+    ai.textContent = '翻译中…';
+    try {
+      const r = await API.dictTranslate(currentText);
+      if (seq !== reqSeq) return;
+      ai.className = 'mb-dict-ai';
+      if (r && r.ok) ai.textContent = r.translation || '（无结果）';
+      else ai.textContent = '翻译失败：' + ((r && r.error) || '未配置模型');
+    } catch (e) {
+      if (seq !== reqSeq) return;
+      ai.className = 'mb-dict-ai';
+      ai.textContent = '翻译失败：' + ((e && e.message) || String(e));
+    }
+    placeAt(card._x || 0, card._anchorY || 0);
+  }
+
+  async function doLookup(word) {
+    currentText = word;
+    const seq = ++reqSeq;
+    body.innerHTML = '<div class="mb-dict-loading">查词中…</div>';
+    card.classList.add('mb-dict-show');
+    placeAt(card._x || 0, card._anchorY || 0);
+    try {
+      const r = await API.dictLookup(word);
+      renderLookup(r, seq);
+    } catch (e) {
+      if (seq !== reqSeq) return;
+      body.innerHTML = '<div class="mb-dict-sug">查词失败：' + escapeHtml((e && e.message) || String(e)) + '</div>';
+    }
+  }
+
+  // ---------------- 选区处理 ----------------
+  function onSelection(wv, payload) {
+    if (!isRealWebview(wv)) return;
+    const anchor = payload && payload.anchor;
+    const text = anchor && typeof anchor.text === 'string' ? anchor.text.trim() : '';
+    if (!text) { hide(); return; }
+    // 只处理「短」选中：单词/短语直接查；长句段落也允许，但离线词库会落空走 AI。
+    if (text.length > 200) { hide(); return; }
+    let r;
+    try { r = wv.getBoundingClientRect(); } catch (_) { r = { left: 0, top: 0 }; }
+    card._x = (r.left || 0) + (payload.x || 0);
+    card._anchorY = (r.top || 0) + (payload.y || 0);
+    doLookup(text);
+  }
+
+  function isRealWebview(wv) {
+    if (!wv || wv.tagName !== 'WEBVIEW') return false;
+    try {
+      if (wv.classList && wv.classList.contains('agent-hidden-webview')) return false;
+    } catch (_) { /* ignore */ }
+    return true;
+  }
+
+  // ---------------- webview 绑定 ----------------
+  const boundWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+  const seenWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+
+  function onGuestMessage(wv, e) {
+    const ch = e.channel;
+    if (ch === 'mb-anno-selection') onSelection(wv, (e.args && e.args[0]) || {});
+    else if (ch === 'mb-anno-selection-clear') {
+      // 不立刻 hide：用户点标注工具栏发 mousedown 也会触发 clear，
+      // 但词典卡片应保留直到用户点别处。这里仅在选区真正为空时才隐藏由 onSelection 处理。
+    }
+  }
+
+  function bindWebview(wv) {
+    if (!isRealWebview(wv) || !wv.addEventListener) return;
+    if (boundWvs && boundWvs.has(wv)) return;
+    if (boundWvs) boundWvs.add(wv);
+    wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
+    wv.addEventListener('did-navigate', hide);
+    wv.addEventListener('did-finish-load', hide);
+  }
+
+  function bindAllWebviews() {
+    const all = document.querySelectorAll('webview');
+    for (const wv of all) {
+      if (seenWvs && seenWvs.has(wv)) continue;
+      if (seenWvs) seenWvs.add(wv);
+      bindWebview(wv);
+    }
+  }
+  try {
+    const mo = new MutationObserver(bindAllWebviews);
+    mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
+  } catch (_) { /* ignore */ }
+  bindAllWebviews();
+
+  closeBtn.addEventListener('click', hide);
+  // 点击卡片外部关闭
+  document.addEventListener('mousedown', (e) => {
+    if (card.classList.contains('mb-dict-show') && !card.contains(e.target)) hide();
+  }, true);
+
+  window.mbDictionaryUI = {
+    lookup: (w) => doLookup(w),
+    hide,
+    getText: () => currentText
+  };
+})();

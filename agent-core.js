@@ -1156,17 +1156,22 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
     if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
     let body;
     try {
-      body = JSON.stringify({
+      const payload = {
         model: o.model || cfg.model,
         messages: o.systemPrompt
           ? [{ role: 'system', content: o.systemPrompt }].concat(messages)
           : messages,
-        tools: o.tools || P.TOOL_DEFINITIONS,
-        tool_choice: 'auto',
         stream: true,
         temperature: cfg.temperature,
         max_tokens: cfg.maxTokens
-      });
+      };
+      // 划词翻译等轻量单次调用传 noTools:true，完全不带 tools 字段
+      // （部分 OpenAI 兼容端点不接受 tools: []），也不注入默认工具集。
+      if (!o.noTools) {
+        payload.tools = o.tools || P.TOOL_DEFINITIONS;
+        payload.tool_choice = 'auto';
+      }
+      body = JSON.stringify(payload);
     } catch (e) {
       reject(e);
       return;
@@ -1243,6 +1248,35 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
     req.write(body);
     req.end();
   });
+}
+
+/**
+ * 划词翻译的 AI 兜底：把一段文本翻译成中文，返回简洁纯文本。
+ * 复用 callModel 但不带工具，不入会话历史，不依赖网页端登录。
+ * 离线词库查不到、或用户选中长句/段落时由 IPC 层调用。
+ */
+async function translateText(text, opts) {
+  const o = opts || {};
+  const cfg = loadConfig();
+  if (!cfg.baseUrl) throw new Error('未配置模型接口');
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1)(:|$)/i.test(cfg.baseUrl || '');
+  if (!cfg.apiKey && !local) throw new Error('未配置 API key');
+  const src = String(text || '').trim().slice(0, 4000);
+  if (!src) return '';
+  const system = [
+    '你是翻译助手。把用户给的文本翻译成中文。',
+    '只输出译文，不要解释、不要加引号、不要复述原文。',
+    '若原文已是中文，则保持不变。专有名词可保留原文。'
+  ].join('\n');
+  const ctrl = {};
+  const r = await callModel(
+    cfg,
+    [{ role: 'user', content: src }],
+    ctrl,
+    () => {},
+    { noTools: true, systemPrompt: system, maxTokens: Math.max(256, Math.min(2048, src.length * 2)) }
+  );
+  return String((r && r.content) || '').trim();
 }
 
 /**
@@ -1734,6 +1768,7 @@ module.exports = {
   backfillSessionTitles,
   startChat,
   stopChat,
+  translateText,
   testConfig,
   requestApproval,
   abortController,
