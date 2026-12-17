@@ -116,6 +116,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   progressList: () => ipcRenderer.invoke('mb-progress-list'),
   // PDF 阅读器的当前页码（主进程用 pdf-text.js 探测，guest 侧读不到时兜底）
   progressPdfState: (payload) => ipcRenderer.invoke('mb-progress-pdf-state', payload),
+  // 全文视野：后台分块索引，供「总结这本书 / 第几章讲什么」检索。均为只读。
+  bookIndexStatus: (payload) => ipcRenderer.invoke('mb-book-index-status', payload),
+  bookIndexEnsure: (payload) => ipcRenderer.invoke('mb-book-index-ensure', payload),
+  bookIndexSearch: (payload) => ipcRenderer.invoke('mb-book-index-search', payload),
+  bookIndexReadPages: (payload) => ipcRenderer.invoke('mb-book-index-read-pages', payload),
+  bookIndexOutline: (docKey) => ipcRenderer.invoke('mb-book-index-outline', docKey),
+  bookIndexClear: (docKey) => ipcRenderer.invoke('mb-book-index-clear', docKey),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口
@@ -237,6 +244,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-reading-progress-ui-script';
       s.src = 'reading-progress-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 全文索引状态 UI 独立注入：打开本地 PDF 时显示后台索引的构建进度与就绪状态。
+(function injectBookIndexUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-book-index-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-book-index-ui-script';
+      s.src = 'book-index-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

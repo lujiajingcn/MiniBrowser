@@ -22,6 +22,7 @@ const M = require('./agent-mcp.js');
 const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
 const PDF = require('./pdf-text.js');
+const BOOK = require('./book-index.js');
 const TOOLS = require('./agent-tools-core.js');
 const { McpClient } = require('./agent-mcp-client.js');
 
@@ -953,6 +954,53 @@ async function handleWebTurn(win, payload) {
   }
 }
 
+// ---------- 全书视野工具 ----------
+
+/**
+ * 从渲染层拿当前标签页地址，折算成全书索引的 docKey。
+ * 只有本地 PDF 才有全文索引；其它页面明确告知模型，不允许拿当前页冒充全书。
+ * @returns {Promise<{ok:boolean, docKey?:string, filePath?:string, error?:string}>}
+ */
+async function currentBookKey(ctrl) {
+  const ctx = await requestRendererContext(ctrl.win);
+  if (ctx.error) return { ok: false, error: ctx.error };
+  const url = String(ctx.url || '');
+  if (!PDF.isPdfUrl(url)) {
+    return { ok: false, error: '当前标签页不是本地 PDF，全书检索工具只对打开的本地 PDF 有效' };
+  }
+  const filePath = PDF.localPathOf(url);
+  if (!filePath) {
+    return { ok: false, error: '当前 PDF 不是本地文件，暂不支持全书检索' };
+  }
+  return { ok: true, docKey: BOOK.computeDocKey(url), filePath };
+}
+
+/**
+ * 等索引就绪：先懒触发后台构建，最多等约 3 秒（C++ Primer 实测全文提取约 2 秒）。
+ * 超时也未就绪时返回 notReady，让工具如实告诉模型「后台构建中，请稍后再问」，
+ * 而不是用手头一两页冒充全书。
+ */
+async function ensureBookReady(docKey, filePath, maxWaitMs) {
+  const st = BOOK.getStatus(docKey, filePath);
+  if (st.status === 'ready') return { ready: true, status: st.status };
+  if (st.ok !== false) BOOK.ensureIndex({ docKey, filePath });
+  const limit = Math.max(0, Number(maxWaitMs) || 3500);
+  const deadline = Date.now() + limit;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+    const cur = BOOK.getStatus(docKey, filePath);
+    if (cur.status === 'ready') return { ready: true, status: cur.status };
+  }
+  return { ready: false, status: BOOK.getStatus(docKey, filePath).status };
+}
+
+function bookNotReadyText(status) {
+  if (status === 'building') {
+    return '这本书的全文索引正在后台构建（不阻塞阅读），通常需要几秒到十几秒。请稍后再问，或直接告诉我你想了解的主题，我会尽量基于当前页回答。';
+  }
+  return '这本书的全文索引尚未建立或不可用，暂时无法检索全书。请稍后再问，或让我基于当前页回答。';
+}
+
 // ---------- 工具白名单执行 ----------
 
 async function executeTool(name, args, ctrl) {
@@ -1010,6 +1058,55 @@ async function executeTool(name, args, ctrl) {
       if (pdfInfo.context && pdfInfo.context.length) out.pdfContext = pdfInfo.context;
     }
     return out;
+  }
+  if (name === 'book_outline') {
+    const key = await currentBookKey(ctrl);
+    if (!key.ok) return { ok: false, error: key.error };
+    const ready = await ensureBookReady(key.docKey, key.filePath);
+    if (!ready.ready) return { ok: true, notReady: true, text: bookNotReadyText(ready.status) };
+    const r = BOOK.bookOutline(key.docKey);
+    if (!r.ok) return { ok: false, error: r.error };
+    return {
+      ok: true,
+      title: r.title,
+      totalPages: r.totalPages,
+      chars: r.chars,
+      imagePages: r.imagePages,
+      outline: r.outline,
+      note: '目录由页首标题推断，可能不完整；可据此用 read_book_pages 分段阅读，或用 search_book 检索关键词。'
+    };
+  }
+  if (name === 'search_book') {
+    const key = await currentBookKey(ctrl);
+    if (!key.ok) return { ok: false, error: key.error };
+    const ready = await ensureBookReady(key.docKey, key.filePath);
+    if (!ready.ready) return { ok: true, notReady: true, text: bookNotReadyText(ready.status) };
+    const r = BOOK.searchBook(key.docKey, args.query, args.limit);
+    if (!r.ok) return { ok: false, error: r.error };
+    return {
+      ok: true,
+      query: r.query,
+      totalPages: r.totalPages,
+      totalHits: r.totalHits,
+      results: r.results,
+      note: '命中页给出的是关键词附近的片段；需要完整上下文时用 read_book_pages 读该页及其相邻页。'
+    };
+  }
+  if (name === 'read_book_pages') {
+    const key = await currentBookKey(ctrl);
+    if (!key.ok) return { ok: false, error: key.error };
+    const ready = await ensureBookReady(key.docKey, key.filePath);
+    if (!ready.ready) return { ok: true, notReady: true, text: bookNotReadyText(ready.status) };
+    const r = BOOK.readBookPages(key.docKey, args.start, args.end);
+    if (!r.ok) return { ok: false, error: r.error };
+    return {
+      ok: true,
+      start: r.start,
+      end: r.end,
+      totalPages: r.totalPages,
+      text: r.text,
+      ...(r.note ? { note: r.note } : {})
+    };
   }
   if (name === 'search_web') {
     // 搜索不再打开可见标签：渲染层隐藏 webview 读取结果正文后回传，
@@ -1323,6 +1420,15 @@ async function startChat(payload, win) {
   // 本轮走的是 API Key 通道：即使是跨模式续聊，也把来源更新为 apikey。
   session.source = 'apikey';
   const ctx = (payload && payload.context) || {};
+  // 全文视野：用户对着本地 PDF 提问时后台异步建索引（不阻塞阅读器），
+  // 这样「总结这本书」「第 3 章讲什么」通过全书工具就能回答。构建幂等，重复调用无害。
+  try {
+    const askUrl = String(ctx.url || '');
+    if (PDF.isPdfUrl(askUrl)) {
+      const askPath = PDF.localPathOf(askUrl);
+      if (askPath) BOOK.ensureIndex({ docKey: BOOK.computeDocKey(askUrl), filePath: askPath });
+    }
+  } catch (_) { /* 索引预建失败不影响对话主流程 */ }
   // PDF（Chromium 内置阅读器）：正文画在插件画布里，渲染层拿不到文字，
   // 这里按「阅读器当前页」补齐，让「自动附带当前页」在 PDF 上同样生效。
   let pageText = cfg.includePage ? String(ctx.pageText || '') : '';

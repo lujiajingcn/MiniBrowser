@@ -68,6 +68,11 @@ const SYSTEM_PROMPT = [
   '回答时以当前页内容为准，不要臆造其它页的内容。',
   '若结果提示「PDF 阅读器尚未就绪」，说明文件还在加载，请直接告诉用户等加载完成后再问，',
   '不要据此回答内容，也不要改用自己的知识冒充书中原文。',
+  '【整本书视野】read_current_page 只覆盖当前页及相邻几页。当用户问「总结这本书」「第几章讲什么」「书里关于 X 怎么说的」这类跨越全文的问题时，',
+  '先用 book_outline 看目录结构、search_book 全文检索关键词、read_book_pages 按页范围分段读，综合后回答。',
+  '这三个工具针对当前打开的本地 PDF：若返回「索引尚未建立/正在建立」，如实告诉用户全文索引还在后台构建、请稍后再问，',
+  '绝不能拿当前一两页冒充全书，也不要用自己的知识编造书里没有的章节。',
+  '若结果里标注某些页是图片页，说明这些页没有文字层，涉及它们时要提醒用户核对原页。',
   '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
   '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
   '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。',
@@ -84,6 +89,9 @@ const SYSTEM_PROMPT = [
 // 工具风险分级：只读工具自动执行；有副作用（改变浏览状态或落盘）的工具需用户确认。
 const TOOL_RISK = {
   read_current_page: 'safe',
+  search_book: 'safe',
+  read_book_pages: 'safe',
+  book_outline: 'safe',
   search_web: 'safe',
   list_dir: 'safe',
   read_file: 'safe',
@@ -108,6 +116,50 @@ const TOOL_DEFINITIONS = [
             description: 'PDF 场景下额外返回相邻几页的正文（当前页前后各几页，取 0~3，默认 1）。'
           }
         },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_book',
+      description: '在当前打开的本地 PDF 全书范围内检索关键词，返回命中的页码与上下文片段。用于回答“书里关于 X 怎么说的”“哪些页讲到 Y”。需全文索引已建立；若提示索引未就绪，如实告知用户稍后再问。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '要检索的关键词或短语（中英文均可）' },
+          limit: { type: 'integer', description: '最多返回几条命中（1~20，默认 8）' }
+        },
+        required: ['query'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_book_pages',
+      description: '按页码范围读取当前打开的本地 PDF 的正文（单次最多 40 页）。用于分段读书、总结某几章。图片页会标注为无文字层。需全文索引已建立。',
+      parameters: {
+        type: 'object',
+        properties: {
+          start: { type: 'integer', description: '起始页码（1 起，含）' },
+          end: { type: 'integer', description: '结束页码（含），与起始页相差不超过 40' }
+        },
+        required: ['start', 'end'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'book_outline',
+      description: '返回当前打开的本地 PDF 的目录/大纲（章节标题与对应页码），以及全书页数、字数、图片页数。用于先了解书的整体结构，再决定读哪些页。需全文索引已建立。',
+      parameters: {
+        type: 'object',
+        properties: {},
         additionalProperties: false
       }
     }
@@ -437,6 +489,29 @@ function parseToolArguments(name, raw) {
     if (!Number.isFinite(neighbors)) neighbors = 1;
     neighbors = Math.max(0, Math.min(3, neighbors));
     return { ok: true, args: { neighbors } };
+  }
+  if (name === 'search_book') {
+    const query = String(args.query || '').trim().slice(0, 100);
+    if (!query) return { ok: false, error: '检索关键词为空' };
+    let limit = parseInt(args.limit, 10);
+    if (!Number.isFinite(limit)) limit = 8;
+    limit = Math.max(1, Math.min(20, limit));
+    return { ok: true, args: { query, limit } };
+  }
+  if (name === 'read_book_pages') {
+    let start = parseInt(args.start, 10);
+    let end = parseInt(args.end, 10);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      return { ok: false, error: '页码必须是数字' };
+    }
+    start = Math.max(1, Math.min(1000000, start));
+    end = Math.max(1, Math.min(1000000, end));
+    if (end < start) return { ok: false, error: '结束页不能小于起始页' };
+    if (end - start + 1 > 40) return { ok: false, error: '单次最多读 40 页' };
+    return { ok: true, args: { start, end } };
+  }
+  if (name === 'book_outline') {
+    return { ok: true, args: {} };
   }
   if (name === 'open_tab' || name === 'search_web') {
     if (name === 'open_tab') {

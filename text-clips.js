@@ -263,6 +263,8 @@ function setupTextClips() {
   require('./annotations').setupAnnotations();
   // 阅读进度与续读同理，聚在这里注册，避免碰 main.js。
   require('./reading-progress').setupReadingProgress();
+  // 全文视野索引同理，聚在这里注册。
+  require('./book-index').setupBookIndex();
 }
 
 module.exports = {
