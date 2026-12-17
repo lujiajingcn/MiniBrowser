@@ -86,17 +86,16 @@
       '.mb-artifact-resizer.dragging .mb-artifact-resizer-grip{opacity:1}',
       '.mb-artifact-resizer-grip .icon{width:12px;height:12px;display:block;',
       'fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}',
-      // 详情模式下「列表 / 详情」之间的横向分割线：同一套手柄，图标转 90°。
-      '#mb-artifact-vsplitter{display:none;flex:0 0 auto;height:9px;',
+      // 「列表 / 详情」之间的横向分割线：始终存在，同一套手柄，图标转 90°。
+      '#mb-artifact-vsplitter{flex:0 0 auto;height:9px;display:flex;',
       'align-items:center;justify-content:center;cursor:row-resize;-webkit-app-region:no-drag}',
-      '#mb-artifact-vsplitter.visible{display:flex}',
       '#mb-artifact-vsplitter:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}',
       '#mb-artifact-vsplitter .mb-artifact-resizer-grip{width:44px;height:10px}',
       '#mb-artifact-vsplitter .mb-artifact-resizer-grip .icon{transform:rotate(90deg)}',
       '#mb-artifact-vsplitter:hover .mb-artifact-resizer-grip,',
       '#mb-artifact-vsplitter.dragging .mb-artifact-resizer-grip{opacity:1}',
-      // 详情模式：列表固定高度（可拖），详情吃掉剩余高度。
-      '#' + DRAWER_ID + '.detail-open #mb-artifact-list{flex:0 0 var(--mb-artifact-list-h,' + LIST_DEFAULT_H + 'px)}',
+      // 只有「列表 + 详情」这一种状态：列表固定高度（可拖），详情吃掉剩余高度。
+      '#' + DRAWER_ID + ' #mb-artifact-list{flex:0 0 var(--mb-artifact-list-h,' + LIST_DEFAULT_H + 'px)}',
       // 拖到网页区域时也要能持续收到鼠标事件（复用侧边栏拖拽遮罩）
       'body.mb-artifact-resizing .sidebar-drag-shield{display:block;cursor:col-resize}',
       'body.mb-artifact-resizing-v .sidebar-drag-shield{display:block;cursor:row-resize}',
@@ -109,7 +108,6 @@
       '.mb-artifact-icon:hover{background:var(--hover-bg)}',
       '.mb-artifact-icon:disabled{opacity:.45;cursor:default}',
       '#mb-artifact-list,#mb-artifact-detail{flex:1;min-height:0;overflow:auto;padding:8px;box-sizing:border-box}',
-      '#mb-artifact-detail.hidden{display:none}',
       '#mb-artifact-detail{display:flex;flex-direction:column;gap:8px}',
       '#mb-artifact-empty{padding:18px 8px;text-align:center;color:var(--fg-muted);font-size:12px;line-height:1.6}',
       '.mb-artifact-group{margin:6px 2px 4px;font-size:11px;color:var(--fg-muted);',
@@ -117,6 +115,7 @@
       '.mb-artifact-item{display:block;width:100%;text-align:left;border:1px solid transparent;',
       'background:transparent;color:var(--fg-app);border-radius:6px;padding:7px 8px;cursor:pointer}',
       '.mb-artifact-item:hover{background:var(--hover-bg);border-color:var(--surface-border)}',
+      '.mb-artifact-item.active{background:var(--hover-bg);border-color:var(--accent)}',
       '.mb-artifact-name{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.mb-artifact-meta{font-size:11px;color:var(--fg-muted);margin-top:2px;',
       'overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
@@ -125,10 +124,13 @@
       '#mb-artifact-content{flex:1;min-height:120px;overflow:auto;white-space:pre-wrap;word-break:break-word;',
       'font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei",monospace;',
       'background:var(--hover-bg);border:1px solid var(--surface-border);border-radius:6px;padding:8px;margin:0}',
+      '#mb-artifact-content.placeholder{background:transparent;border-style:dashed;color:var(--fg-muted);',
+      'font-size:12px;line-height:1.6;display:flex;align-items:center;justify-content:center;text-align:center}',
       '.mb-artifact-actions{display:flex;gap:6px;flex:0 0 auto}',
       '.mb-artifact-actions button{flex:1;border:1px solid var(--surface-border);background:transparent;',
       'color:var(--fg-app);border-radius:6px;padding:5px 6px;cursor:pointer;font-size:12px}',
       '.mb-artifact-actions button:hover{background:var(--hover-bg)}',
+      '.mb-artifact-actions button:disabled{opacity:.45;cursor:default;background:transparent}',
       // 打开面板时侧边栏要一次性让到足够宽：关掉这段过渡，避免动画过程中
       // 对话栏先被压扁再弹开。关闭时仍按侧边栏原有过渡平滑收回。
       'body.sidebar-no-anim .sidebar,body.sidebar-no-anim .sidebar-resizer{transition:none}'
@@ -154,11 +156,7 @@
 
     const head = h('div');
     head.id = 'mb-artifact-head';
-    const back = h('button', 'mb-artifact-icon', '←');
-    back.id = 'mb-artifact-back';
-    back.title = '返回产物列表';
-    back.className = 'mb-artifact-icon hidden';
-    const title = h('span', '', '执行产物');
+    const title = h('span', '', '产物详情');
     title.id = 'mb-artifact-title';
     const refresh = h('button', 'mb-artifact-icon', '↻');
     refresh.id = 'mb-artifact-refresh';
@@ -166,11 +164,11 @@
     const close = h('button', 'mb-artifact-icon', '×');
     close.id = 'mb-artifact-close';
     close.title = '关闭产物面板';
-    head.append(back, title, refresh, close);
+    head.append(title, refresh, close);
 
     const list = h('div');
     list.id = 'mb-artifact-list';
-    const detail = h('div', 'hidden');
+    const detail = h('div');
     detail.id = 'mb-artifact-detail';
     const detailName = h('div', '', '');
     detailName.id = 'mb-artifact-detail-name';
@@ -233,7 +231,6 @@
 
     close.addEventListener('click', closeDrawer);
     refresh.addEventListener('click', () => { loadList().catch(() => {}); });
-    back.addEventListener('click', showList);
     list.addEventListener('click', onListClick);
     actions.addEventListener('click', onActionClick);
     window.addEventListener('mousemove', onSplitterMove);
@@ -244,7 +241,7 @@
       const d = el(DRAWER_ID);
       if (!d || d.classList.contains('hidden')) return;
       applyPanelWidth(panelW, false);
-      if (d.classList.contains('detail-open')) applyListHeight(listH, false);
+      applyListHeight(listH, false);
     });
     return drawer;
   }
@@ -265,20 +262,29 @@
 
   function el(id) { return document.getElementById(id); }
 
-  function showList() {
-    const list = el('mb-artifact-list');
-    const detail = el('mb-artifact-detail');
-    const back = el('mb-artifact-back');
-    const drawer = el(DRAWER_ID);
-    const vsplitter = el('mb-artifact-vsplitter');
-    if (drawer) drawer.classList.remove('detail-open');
-    if (vsplitter) vsplitter.classList.remove('visible');
-    if (list) list.classList.remove('hidden');
-    if (detail) detail.classList.add('hidden');
-    if (back) back.classList.add('hidden');
-    const title = el('mb-artifact-title');
-    if (title) title.textContent = '执行产物';
+  /** 详情区占位：面板只有「列表 + 详情」一种状态，未选中时下方给提示。 */
+  function resetDetail() {
     current = null;
+    const name = el('mb-artifact-detail-name');
+    if (name) name.textContent = '产物详情';
+    const meta = el('mb-artifact-detail-meta');
+    if (meta) meta.textContent = '';
+    const content = el('mb-artifact-content');
+    if (content) {
+      content.classList.add('placeholder');
+      content.textContent = items.length
+        ? '在上方列表中选择产物查看详情。'
+        : '暂无产物。任务中调用 write_file 等工具生成的文件会显示在这里。';
+    }
+    const title = el('mb-artifact-title');
+    if (title) title.textContent = '产物详情';
+    setActionsEnabled(false);
+  }
+
+  function setActionsEnabled(on) {
+    const drawer = el(DRAWER_ID);
+    if (!drawer) return;
+    drawer.querySelectorAll('.mb-artifact-actions button').forEach((b) => { b.disabled = !on; });
   }
 
   // ---------- 侧边栏宽度：打开面板时保证「对话 + 详情」两栏都放得下 ----------
@@ -444,8 +450,12 @@
     drawer.classList.remove('hidden');
     ensureSidebarRoom();
     applyPanelWidth(panelW, false);
-    showList();
-    loadList().catch(() => {});
+    applyListHeight(listH, false);
+    resetDetail();
+    loadList().then(() => {
+      // 清单刷新后补一次占位文案（空列表 / 有产物两种提示）。
+      if (!current) resetDetail();
+    }).catch(() => {});
   }
 
   function closeDrawer() {
@@ -488,6 +498,11 @@
       btn.append(name, meta, pathLine);
       list.appendChild(btn);
     }
+    // 刷新后保持选中高亮；选中的产物被删掉时回到占位状态。
+    if (current) {
+      if (items.some((x) => x.path === current.path)) markActive(current.path);
+      else resetDetail();
+    }
   }
 
   function fmtTime(ts) {
@@ -511,23 +526,10 @@
   }
 
   function showDetail(r) {
-    const list = el('mb-artifact-list');
-    const detail = el('mb-artifact-detail');
-    const back = el('mb-artifact-back');
-    const title = el('mb-artifact-title');
     const content = el('mb-artifact-content');
-    const drawer = el(DRAWER_ID);
-    const vsplitter = el('mb-artifact-vsplitter');
-    // 详情模式：上方列表、下方详情同时可见，中间用分割线调整比例。
-    if (drawer) {
-      drawer.classList.add('detail-open');
-      applyListHeight(listH, false);
-    }
-    if (vsplitter) vsplitter.classList.add('visible');
-    if (list) list.classList.remove('hidden');
-    if (detail) detail.classList.remove('hidden');
-    if (back) back.classList.remove('hidden');
-    if (title) title.textContent = '产物详情';
+    // 面板始终是「列表 + 详情」上下两段，读取完成后只更新下方内容。
+    if (content) content.classList.remove('placeholder');
+    setActionsEnabled(!!current);
     if (!content) return;
     if (!r || !r.ok) {
       content.textContent = (r && r.error) || '读取失败';
@@ -545,13 +547,23 @@
     openItem(items.find((x) => x.path === p) || null);
   }
 
+  function markActive(path) {
+    const drawer = el(DRAWER_ID);
+    if (!drawer) return;
+    drawer.querySelectorAll('.mb-artifact-item').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-path') === path);
+    });
+  }
+
   /** 打开某条产物的详情（列表点选与对话里的产物入口共用这条路径）。 */
   function openItem(item) {
     if (!item) return;
     current = item;
+    markActive(item.path);
     const name = el('mb-artifact-detail-name');
     const meta = el('mb-artifact-detail-meta');
     const content = el('mb-artifact-content');
+    if (content) content.classList.remove('placeholder');
     if (name) name.textContent = item.name || '产物详情';
     if (meta) meta.textContent = [item.sessionTitle, item.tool, fmtSize(item.size)]
       .filter(Boolean).join(' · ');
@@ -591,9 +603,13 @@
     drawer.classList.remove('hidden');
     ensureSidebarRoom();
     applyPanelWidth(panelW, false);
-    showList();
+    applyListHeight(listH, false);
+    resetDetail();
     const content = el('mb-artifact-content');
-    if (content) content.textContent = '正在读取…';
+    if (content) {
+      content.classList.remove('placeholder');
+      content.textContent = '正在读取…';
+    }
     await loadList();
     let item = findItemByPath(rawPath);
     if (!item) {
@@ -604,7 +620,9 @@
       item = findItemByPath(rawPath);
     }
     if (item) { openItem(item); return; }
-    // 文件已被删除或不在当前工作区：仍然打开详情给出可读提示，而不是静默失败。
+    // 文件已被删除或不在当前工作区：在详情区给出可读提示，而不是静默失败。
+    current = null;
+    markActive('');
     const nameEl = el('mb-artifact-detail-name');
     if (nameEl) nameEl.textContent = baseName(rawPath) || '产物详情';
     const metaEl = el('mb-artifact-detail-meta');

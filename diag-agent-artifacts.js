@@ -66,6 +66,7 @@ function buildResult() {
     buttonReady: false,
     splitterReady: false,
     drawerOpen: false,
+    placeholderOk: false,
     listCount: 0,
     detailShown: false,
     previewOk: false,
@@ -136,6 +137,11 @@ app.whenReady().then(async () => {
     await sleep(700);
     result.drawerOpen = await evaluate(win,
       "!document.getElementById('mb-artifact-drawer').classList.contains('hidden')");
+    // 只有「列表 + 详情」一种状态：未选中时详情区显示占位提示。
+    result.placeholderOk = await evaluate(win,
+      "document.getElementById('mb-artifact-content').classList.contains('placeholder')" +
+      " && document.getElementById('mb-artifact-content').textContent.includes('选择产物')" +
+      " && !document.getElementById('mb-artifact-detail').classList.contains('hidden')");
     result.listCount = await evaluate(win, "document.querySelectorAll('.mb-artifact-item').length");
 
     await evaluate(win, "document.querySelector('.mb-artifact-item').click()");
@@ -152,11 +158,12 @@ app.whenReady().then(async () => {
       "!document.getElementById('mb-artifact-drawer').classList.contains('hidden')" +
       " && document.getElementById('mb-artifact-detail-name').textContent === 'report.md'" +
       " && document.getElementById('mb-artifact-content').textContent.includes('产物正文')");
-    // 详情模式下：上方列表 + 分割线 + 下方详情同时可见
+    // 详情始终与列表同屏
     result.splitLayoutOk = await evaluate(win,
       "!document.getElementById('mb-artifact-list').classList.contains('hidden')" +
       " && !document.getElementById('mb-artifact-detail').classList.contains('hidden')" +
-      " && document.getElementById('mb-artifact-vsplitter').classList.contains('visible')");
+      " && !!document.getElementById('mb-artifact-vsplitter')" +
+      " && getComputedStyle(document.getElementById('mb-artifact-vsplitter')).display !== 'none'");
 
     result.apiReadOk = await evaluate(win,
       'window.electronAPI.agentArtifactsRead({path:' + JSON.stringify(fixture.clip) + '})' +
@@ -175,6 +182,7 @@ app.whenReady().then(async () => {
       result.buttonReady === true &&
       result.splitterReady === true &&
       result.drawerOpen === true &&
+      result.placeholderOk === true &&
       result.listCount === 2 &&
       result.detailShown === true &&
       result.previewOk === true &&
