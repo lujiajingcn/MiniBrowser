@@ -51,19 +51,138 @@
   // 网页端模式的工具调用轮数上限（与 API 模式的工具轮次上限对齐）。
   const WEB_MAX_ROUNDS = 5;
 
-  // 输入框上方的快捷提问下拉项；选择后把文案写入输入框，由用户确认后再发送。
-  const QUICK_PROMPTS = [
+  // 常用提问：双击输入框弹出；支持在列表里删除、把当前输入加入列表。
+  // 用户增删后存 localStorage，下次启动保持（没有存过时用默认两条）。
+  const DEFAULT_QUICK_PROMPTS = [
     '总结当前页面中的内容',
     '当前页面中的重点有哪些'
   ];
+  const QUICK_PROMPTS_KEY = 'mb_agent_quick_prompts';
+
+  function loadQuickPrompts() {
+    try {
+      const raw = localStorage.getItem(QUICK_PROMPTS_KEY);
+      if (raw == null) return DEFAULT_QUICK_PROMPTS.slice();
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return DEFAULT_QUICK_PROMPTS.slice();
+      const out = [];
+      for (const v of arr) {
+        const text = String(v == null ? '' : v).trim();
+        if (text && out.indexOf(text) < 0) out.push(text);
+      }
+      return out;
+    } catch (_) {
+      // 隐私模式或数据损坏：回退默认，不让面板启动失败。
+      return DEFAULT_QUICK_PROMPTS.slice();
+    }
+  }
+
+  function saveQuickPrompts() {
+    try {
+      localStorage.setItem(QUICK_PROMPTS_KEY, JSON.stringify(quickPrompts));
+    } catch (_) { /* ignore */ }
+  }
+
+  let quickPrompts = loadQuickPrompts();
 
   const el = {};
+
+  // 常用提问浮层：双击输入框时向上弹出，不占布局高度。
+  let promptMenuEl = null;
+
+  function hidePromptMenu() {
+    if (promptMenuEl) promptMenuEl.classList.add('hidden');
+  }
+
+  function showPromptMenu() {
+    if (!promptMenuEl) return;
+    promptMenuEl.classList.remove('hidden');
+    // 默认向上弹；输入框上方空间不足时翻到下方，避免被侧栏顶部裁掉。
+    const host = promptMenuEl.parentElement;
+    if (!host) return;
+    const need = promptMenuEl.offsetHeight + 6;
+    promptMenuEl.classList.toggle('ag-prompt-below', host.getBoundingClientRect().top < need);
+  }
+
+  function togglePromptMenu() {
+    if (!promptMenuEl) return;
+    if (!promptMenuEl.classList.contains('hidden')) { hidePromptMenu(); return; }
+    showPromptMenu();
+  }
 
   function h(tag, cls, text) {
     const n = document.createElement(tag);
     if (cls) n.className = cls;
     if (text != null) n.textContent = text;
     return n;
+  }
+
+  /** 选中一条常用提问：写入输入框，光标放到末尾，等用户确认后发送。 */
+  function fillPrompt(text) {
+    el.input.value = text;
+    syncSendState();
+    hidePromptMenu();
+    el.input.focus();
+    if (typeof el.input.setSelectionRange === 'function') {
+      el.input.setSelectionRange(text.length, text.length);
+    }
+  }
+
+  /** 重画常用提问列表（增删后立即生效）。 */
+  function renderPromptMenu() {
+    if (!promptMenuEl) return;
+    promptMenuEl.innerHTML = '';
+    if (!quickPrompts.length) {
+      promptMenuEl.appendChild(h('div', 'ag-prompt-empty',
+        '暂无常用提问：输入内容后点输入框右侧的 + 添加'));
+      return;
+    }
+    quickPrompts.forEach((text) => {
+      const row = h('div', 'ag-prompt-row');
+      const item = h('button', 'ag-prompt-item', text);
+      item.type = 'button';
+      item.title = text;
+      item.setAttribute('role', 'option');
+      // mousedown 阻止默认：否则输入框先失焦，菜单可能在 click 到达前就被「外部点击」收起。
+      item.addEventListener('mousedown', (e) => e.preventDefault());
+      item.addEventListener('click', () => fillPrompt(text));
+
+      const del = h('button', 'ag-prompt-del');
+      del.type = 'button';
+      del.title = '删除这条常用提问';
+      del.setAttribute('aria-label', '删除常用提问：' + text);
+      del.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+        '<use href="#i-close"></use></svg>';
+      del.addEventListener('mousedown', (e) => e.preventDefault());
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeQuickPrompt(text);
+      });
+
+      row.append(item, del);
+      promptMenuEl.appendChild(row);
+    });
+  }
+
+  function removeQuickPrompt(text) {
+    const i = quickPrompts.indexOf(text);
+    if (i < 0) return;
+    quickPrompts.splice(i, 1);
+    saveQuickPrompts();
+    renderPromptMenu();
+  }
+
+  /** 把输入框当前内容加入常用提问；已存在时移到最前，不产生重复项。 */
+  function addQuickPrompt() {
+    const text = String(el.input.value || '').trim();
+    if (!text) return;
+    const i = quickPrompts.indexOf(text);
+    if (i >= 0) quickPrompts.splice(i, 1);
+    quickPrompts.unshift(text);
+    saveQuickPrompts();
+    renderPromptMenu();
+    // 弹出列表，让用户看到刚加入的条目（输入框保留原内容，可继续编辑后发送）。
+    showPromptMenu();
   }
 
   function buildDom() {
@@ -260,25 +379,26 @@
     root.appendChild(messages);
 
     const composer = h('div', 'ag-composer');
-    // 快捷提问下拉框：放在输入框正上方，默认只显示占位项。
-    const promptSelect = h('select', 'ag-input ag-prompt-select');
-    promptSelect.title = '快捷提问';
-    promptSelect.setAttribute('aria-label', '快捷提问');
-    const promptPlaceholder = h('option', '', '常用提问…');
-    promptPlaceholder.value = '';
-    promptSelect.appendChild(promptPlaceholder);
-    QUICK_PROMPTS.forEach((text) => {
-      const option = h('option', '', text);
-      option.value = text;
-      promptSelect.appendChild(option);
-    });
     const input = h('textarea', 'ag-input');
     input.rows = 3;
-    input.placeholder = '提问…（Enter 发送，Shift+Enter 换行）';
+    input.placeholder = '提问…（Enter 发送，Shift+Enter 换行）\n鼠标双击弹出常用提问';
     input.spellcheck = false;
     // 发送/停止按钮浮在输入框右下角，和常见聊天框一致；图标按钮不占额外一行。
     const inputWrap = h('div', 'ag-input-wrap');
+    // 常用提问：平时不占布局，双击输入框时在输入框上方弹出。
+    const promptMenu = h('div', 'ag-prompt-menu hidden');
+    promptMenu.setAttribute('role', 'listbox');
+    promptMenu.setAttribute('aria-label', '常用提问');
+    promptMenuEl = promptMenu;
+    renderPromptMenu();
     const cActions = h('div', 'ag-composer-actions');
+    // 输入框有内容时出现在发送按钮左侧：把当前提问加入常用提问。
+    const addPromptBtn = h('button', 'ag-add-prompt-btn hidden');
+    addPromptBtn.type = 'button';
+    addPromptBtn.title = '将当前提问加入常用提问';
+    addPromptBtn.setAttribute('aria-label', '将当前提问加入常用提问');
+    addPromptBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+      '<use href="#i-plus"></use></svg>';
     const sendBtn = h('button', 'ag-send-btn primary');
     sendBtn.type = 'button';
     sendBtn.title = '发送';
@@ -289,9 +409,9 @@
     stopBtn.title = '停止生成';
     stopBtn.setAttribute('aria-label', '停止生成');
     stopBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-stop"></use></svg>';
-    cActions.append(sendBtn, stopBtn);
-    inputWrap.append(input, cActions);
-    composer.append(promptSelect, inputWrap);
+    cActions.append(addPromptBtn, sendBtn, stopBtn);
+    inputWrap.append(input, cActions, promptMenu);
+    composer.append(inputWrap);
     root.appendChild(composer);
 
     Object.assign(el, {
@@ -303,7 +423,7 @@
       advancedToggle, advanced, roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
-      messages, promptSelect, input, sendBtn, stopBtn
+      messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn
     });
   }
 
@@ -469,7 +589,12 @@
   /** 输入框为空（含纯空白）时禁用发送图标，避免发出空消息。 */
   function syncSendState() {
     if (!el.sendBtn || !el.input) return;
-    el.sendBtn.disabled = !el.input.value.trim();
+    const hasText = !!el.input.value.trim();
+    el.sendBtn.disabled = !hasText;
+    // 有内容才显示「加入常用提问」按钮；生成中/预读正文时收起，避免和停止按钮挤在一起。
+    if (el.addPromptBtn) {
+      el.addPromptBtn.classList.toggle('hidden', !hasText || !!streamingId || preparing);
+    }
   }
 
   function renderSessions() {
@@ -824,6 +949,7 @@
       preparing = true;
       el.input.disabled = true;
       el.sendBtn.classList.add('hidden');
+      syncSendState();
       waitingNote = note('正在读取选中链接的正文…', 'muted');
     }
     let context;
@@ -1630,18 +1756,17 @@
       }
     });
     el.contextClear.addEventListener('click', () => updateContextChip(''));
-    el.promptSelect.addEventListener('change', () => {
-      const text = el.promptSelect.value;
-      if (!text) return;
-      el.input.value = text;
-      syncSendState();
-      // 复位占位项，便于连续选择同一模板时仍能触发 change。
-      el.promptSelect.value = '';
-      el.input.focus();
-      if (typeof el.input.setSelectionRange === 'function') {
-        el.input.setSelectionRange(text.length, text.length);
+    // 加号按钮：当前输入加入常用提问；mousedown 阻止默认以保持输入框焦点。
+    el.addPromptBtn.addEventListener('mousedown', (e) => e.preventDefault());
+    el.addPromptBtn.addEventListener('click', addQuickPrompt);
+    el.input.addEventListener('dblclick', togglePromptMenu);
+    // 点面板其它位置时收起；点浮层内部不收起（否则选不中）。
+    document.addEventListener('mousedown', (e) => {
+      if (promptMenuEl && !promptMenuEl.classList.contains('hidden') &&
+          !promptMenuEl.contains(e.target)) {
+        hidePromptMenu();
       }
-    });
+    }, true);
     el.input.addEventListener('input', syncSendState);
     el.sendBtn.addEventListener('click', send);
     el.stopBtn.addEventListener('click', () => {
@@ -1667,9 +1792,15 @@
       // isComposing / keyCode 229 覆盖大多数输入法；composing 与宽限窗口覆盖
       // 「候选词确认时 compositionend 已经结束，但 Enter 才到达」的实现。
       if (composing || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && promptMenuEl && !promptMenuEl.classList.contains('hidden')) {
+        e.preventDefault();
+        hidePromptMenu();
+        return;
+      }
       if (e.key === 'Enter' && !e.shiftKey) {
         if (Date.now() - lastCompositionEnd < 80) return;
         e.preventDefault();
+        hidePromptMenu();
         send();
       }
     });
