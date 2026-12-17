@@ -564,6 +564,8 @@ app.whenReady().then(() => {
   setupTextClips();
   // 侧边栏智能体：配置 / 会话 / 流式模型 / 工具白名单（纯逻辑在 agent-protocol.js）
   setupAgent();
+  // 任务产物抽屉：从会话的工具结果里索引生成文件，供侧边栏内层面板查看
+  require('./agent-artifacts').setupAgentArtifacts();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
 

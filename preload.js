@@ -175,6 +175,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentSessionPinBatch: (ids, pinned) => ipcRenderer.invoke('mb-agent-session-pin-batch', ids, pinned),
   agentSessionDeleteBatch: (ids) => ipcRenderer.invoke('mb-agent-session-delete-batch', ids),
   agentSessionExport: (id) => ipcRenderer.invoke('mb-agent-session-export', id),
+  // 执行产物：扫描会话里的 write_file 等结果，支持预览/打开/定位
+  agentArtifactsList: () => ipcRenderer.invoke('mb-agent-artifacts-list'),
+  agentArtifactsRead: (payload) => ipcRenderer.invoke('mb-agent-artifacts-read', payload),
+  agentArtifactsOpen: (payload) => ipcRenderer.invoke('mb-agent-artifacts-open', payload),
+  agentArtifactsReveal: (payload) => ipcRenderer.invoke('mb-agent-artifacts-reveal', payload),
   // 网页端登录模式：直接落盘一段对话（不经过模型接口）
   agentSessionSaveRaw: (payload) => ipcRenderer.invoke('mb-agent-session-save-raw', payload),
   // 网页端登录模式：把网页端回复交给主进程执行工具，返回要回填的结果
@@ -332,6 +337,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-session-doc-ui-script';
       s.src = 'session-doc-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 执行产物抽屉独立注入：在左侧栏内部加一层产物面板，不改 agent-panel.js / styles.css。
+(function injectAgentArtifactsUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-agent-artifacts-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-agent-artifacts-ui-script';
+      s.src = 'agent-artifacts-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };
