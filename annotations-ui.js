@@ -169,6 +169,54 @@
   const listEl = $('#mb-anno-list');
   const countEl = $('#mb-anno-count');
 
+  // ---------------- 右下角浮动入口的位置 ----------------
+  // 同一角落还可能有「全文索引」胶囊（book-index-ui 注入，right:16 / bottom:16）。
+  // 标注入口自动让到它上方，标注面板再叠在标注入口上方，避免互相覆盖。
+  const FAB_BASE_BOTTOM = 18;
+  const FLOAT_GAP = 8;
+
+  function bookIndexReserve() {
+    const idx = document.getElementById('mb-book-index-root');
+    if (!idx) return 0;
+    const r = idx.getBoundingClientRect();
+    if (r.height <= 0) return 0;
+    return Math.max(0, Math.round(window.innerHeight - r.top + FLOAT_GAP));
+  }
+
+  function layoutFloating() {
+    if (!fab) return;
+    const bottom = Math.max(FAB_BASE_BOTTOM, bookIndexReserve());
+    fab.style.bottom = bottom + 'px';
+    if (panel && !panel.classList.contains('hidden')) {
+      const h = Math.round(fab.getBoundingClientRect().height || 0);
+      panel.style.bottom = (bottom + h + 8) + 'px';
+    }
+  }
+
+  function watchBookIndex() {
+    const idx = document.getElementById('mb-book-index-root');
+    if (!idx) return false;
+    if (idx.__mbAnnoWatched) return true;
+    idx.__mbAnnoWatched = true;
+    try {
+      new ResizeObserver(layoutFloating).observe(idx);
+      new MutationObserver(layoutFloating)
+        .observe(idx, { attributes: true, attributeFilter: ['class', 'style'] });
+    } catch (_) { /* 老环境没有观察器时只依赖窗口 resize */ }
+    layoutFloating();
+    return true;
+  }
+
+  if (!watchBookIndex()) {
+    // book-index-ui 可能晚于本脚本注入：等它出现后再接管位置。
+    try {
+      const mo = new MutationObserver(() => { if (watchBookIndex()) mo.disconnect(); });
+      mo.observe(document.body || document.documentElement, { childList: true });
+      setTimeout(() => { try { mo.disconnect(); } catch (_) { /* ignore */ } }, 15000);
+    } catch (_) { /* ignore */ }
+  }
+  window.addEventListener('resize', layoutFloating);
+
   // ---------------- 工具函数 ----------------
   function normalizeDocKey(url) {
     if (!url) return '';
@@ -337,6 +385,7 @@
       return;
     }
     fab.classList.remove('hidden');
+    layoutFloating();
     if (state.webview !== currentWebview || state.key !== currentDocKey) {
       loadAndApply(state.webview);
     }
@@ -424,6 +473,7 @@
     if (panel.classList.contains('hidden')) {
       renderList();
       panel.classList.remove('hidden');
+      layoutFloating();
       loadAndApply(activeWebview()); // 打开时拉一次最新数据
     } else {
       panel.classList.add('hidden');

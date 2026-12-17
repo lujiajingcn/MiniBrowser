@@ -75,6 +75,7 @@ function buildResult() {
     rendered: null,
     selection: null,
     restored: null,
+    floating: null,
     errors: [],
     pass: false
   };
@@ -212,6 +213,67 @@ app.whenReady().then(async () => {
         "document.querySelectorAll('[data-anno-id=\"diag-persisted\"]').length"
       );
     } catch (e) { result.errors.push('恢复: ' + e.message); }
+
+    // 5. 右下角浮动入口：与「全文索引」胶囊错开，面板叠在入口上方
+    try {
+      result.floating = await win.webContents.executeJavaScript(`(function(){
+        const fab = document.getElementById('mb-anno-fab');
+        const panel = document.getElementById('mb-anno-panel');
+        if (!fab || fab.classList.contains('hidden')) return { ok: false, reason: 'fab hidden' };
+        const bottomOf = (el) => Math.round(parseFloat(getComputedStyle(el).bottom) || 0);
+        const before = bottomOf(fab);
+        // 模拟右下角的「全文索引」胶囊（right:16 / bottom:16 / 高 32）。
+        // 宿主里可能已由 book-index-ui 注入过同 id 的根节点，优先复用它。
+        let idx = document.getElementById('mb-book-index-root');
+        const created = !idx;
+        let savedStyle = '';
+        let wasHidden = false;
+        if (created) {
+          idx = document.createElement('div');
+          idx.id = 'mb-book-index-root';
+          document.body.appendChild(idx);
+        } else {
+          savedStyle = idx.getAttribute('style') || '';
+          wasHidden = idx.classList.contains('hidden');
+          idx.classList.remove('hidden');
+        }
+        idx.style.cssText = 'position:fixed;right:16px;bottom:16px;height:32px;width:96px;' +
+          'background:#fff;display:block;z-index:2147482985';
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            const after = bottomOf(fab);
+            fab.click(); // 打开标注面板
+            setTimeout(() => {
+              const panelOpen = !panel.classList.contains('hidden');
+              const panelBottom = panelOpen ? bottomOf(panel) : null;
+              const fabH = Math.round(fab.getBoundingClientRect().height);
+              const idxTop = Math.round(idx.getBoundingClientRect().top);
+              const fabBottomY = Math.round(fab.getBoundingClientRect().bottom);
+              // 标注入口整体在索引胶囊上方（底边不越过胶囊顶边）
+              const noOverlap = fabBottomY <= idxTop + 1;
+              // 还原：模拟索引胶囊消失
+              if (created) idx.remove();
+              else {
+                idx.style.cssText = savedStyle;
+                if (wasHidden) idx.classList.add('hidden');
+              }
+              setTimeout(() => {
+                const reset = bottomOf(fab);
+                if (panelOpen) {
+                  const close = panel.querySelector('button[data-act="panel-close"]');
+                  if (close) close.click();
+                }
+                resolve({ ok: true, before, after, noOverlap,
+                  panelOpen, panelBottom, fabH,
+                  panelAboveFab: panelOpen && panelBottom !== null && panelBottom >= after + fabH,
+                  reset });
+              }, 300);
+            }, 250);
+          }, 350);
+        });
+      })()`);
+    } catch (e) { result.errors.push('浮动布局: ' + e.message); }
+
   } catch (e) {
     result.errors.push('主流程: ' + (e && e.stack || String(e)));
   } finally {
@@ -223,6 +285,10 @@ app.whenReady().then(async () => {
       result.rendered.bookmark === 1 &&
       result.selection && typeof result.selection.text === 'string' && result.selection.text.length > 0 &&
       result.restored === 1 &&
+      result.floating && result.floating.ok === true &&
+      result.floating.before === 18 && result.floating.after >= 50 &&
+      result.floating.noOverlap === true && result.floating.panelOpen === true &&
+      result.floating.panelAboveFab === true && result.floating.reset === 18 &&
       result.errors.length === 0;
     saveResult(result);
     console.log('DIAG_ANNO_RESULT ' + JSON.stringify({
@@ -237,7 +303,7 @@ app.whenReady().then(async () => {
       },
       selection: result.selection,
       restored: result.restored,
-
+      floating: result.floating,
       errors: result.errors
     }));
     cleanupFixtures();
