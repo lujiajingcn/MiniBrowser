@@ -18,6 +18,18 @@
   const API = window.electronAPI;
   if (!API || !API.bookSummaryStatus) return;
 
+  const LD = window.MbLocalDocUI || {
+    activeWebview: () => {
+      const active = document.querySelector('webview.active') || document.querySelector('webview');
+      if (!active || active.tagName !== 'WEBVIEW') return null;
+      try {
+        const r = active.getBoundingClientRect();
+        return r.width > 4 && r.height > 4 ? active : null;
+      } catch (_) { return null; }
+    },
+    subscribe: (cb) => window.addEventListener('mb-local-doc-change', (e) => cb(e && e.detail ? e.detail : {}))
+  };
+
   const POLL_MS = 1600;
   let currentWebview = null;
   let currentKey = '';
@@ -103,18 +115,8 @@
     }
   }
   function activeWebview() {
-    if (currentWebview && currentWebview.isConnected) return currentWebview;
-    const all = Array.prototype.slice.call(document.querySelectorAll('webview'));
-    let best = null;
-    for (const wv of all) {
-      if (!isRealWebview(wv)) continue;
-      if (!isLocalPdf(safeUrl(wv))) continue;
-      try {
-        const r = wv.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) best = wv;
-      } catch (_) { /* ignore */ }
-    }
-    return best;
+    // 摘要只服务当前激活的本地 PDF；网页和后台标签一律不显示。
+    return LD.activeWebview({ pdfOnly: true }) || null;
   }
   function toFilePath(fileUrl) {
     let s = String(fileUrl || '').replace(/^file:\/\//i, '');
@@ -164,6 +166,9 @@
     if (!wv) {
       currentWebview = null;
       currentKey = '';
+      currentStatus = null;
+      info.classList.add('hidden');
+      bar.classList.add('hidden');
       root.classList.add('hidden');
       return;
     }
@@ -199,6 +204,7 @@
     }
   });
 
+  LD.subscribe(() => { poll().catch(() => {}); });
   pollTimer = setInterval(() => { poll().catch(() => {}); }, POLL_MS);
   poll();
 

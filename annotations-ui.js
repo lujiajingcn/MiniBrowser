@@ -21,6 +21,24 @@
   const API = window.electronAPI;
   if (!API || !API.annoList) return; // 老环境/诊断窗口没有桥接，静默退出
 
+  // 本地文档判定层（local-doc-ui.js 先于本脚本注入）。兜底实现只用于
+  // 独立诊断页或注入顺序异常，不追求多标签精度。
+  const LD = window.MbLocalDocUI || {
+    isLocalDocumentUrl: (u) => /^(mb-view:|file:)/i.test(String(u || '')),
+    activeWebview: () => {
+      const all = document.querySelectorAll('webview');
+      for (const wv of all) {
+        if (wv.tagName !== 'WEBVIEW' || (wv.classList && wv.classList.contains('agent-hidden-webview'))) continue;
+        try {
+          const r = wv.getBoundingClientRect();
+          if (r.width > 4 && r.height > 4) return wv;
+        } catch (_) { /* ignore */ }
+      }
+      return null;
+    },
+    subscribe: (cb) => window.addEventListener('mb-local-doc-change', (e) => cb(e && e.detail ? e.detail : {}))
+  };
+
   const TYPES = {
     highlight: { label: '高亮', icon: '▨' },
     underline: { label: '下划线', icon: '▁' },
@@ -48,7 +66,7 @@
       '#mb-anno-root{position:fixed;inset:0;pointer-events:none;z-index:2147483000;font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328}',
       '#mb-anno-root button,#mb-anno-root textarea,#mb-anno-root input{pointer-events:auto;font:inherit}',
       '#mb-anno-toolbar{position:absolute;display:flex;gap:2px;padding:4px;background:#fff;border:1px solid #d0d7de;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.18);white-space:nowrap}',
-      '#mb-anno-toolbar.hidden,#mb-anno-note.hidden,#mb-anno-bubble.hidden,#mb-anno-panel.hidden{display:none}',
+      '#mb-anno-toolbar.hidden,#mb-anno-note.hidden,#mb-anno-bubble.hidden,#mb-anno-panel.hidden,#mb-anno-fab.hidden{display:none}',
       '#mb-anno-toolbar button{border:0;background:transparent;border-radius:5px;padding:5px 9px;cursor:pointer;color:#24292f}',
       '#mb-anno-toolbar button:hover{background:#f1f3f5}',
       '#mb-anno-toolbar button[data-act="highlight"]:hover{background:#fff3b0}',
@@ -146,6 +164,7 @@
   const noteBox = $('#mb-anno-note');
   const noteText = $('#mb-anno-note-text');
   const bubble = $('#mb-anno-bubble');
+  const fab = $('#mb-anno-fab');
   const panel = $('#mb-anno-panel');
   const listEl = $('#mb-anno-list');
   const countEl = $('#mb-anno-count');
@@ -237,26 +256,48 @@
   } catch (_) { /* ignore */ }
   bindAllWebviews();
 
+  function safeUrl(wv) {
+    try { return String(wv.getURL() || ''); } catch (_) { return ''; }
+  }
+
   function activeWebview() {
-    // 优先用最近交互过的 webview；否则取当前可见的那个
-    if (currentWebview && currentWebview.isConnected) return currentWebview;
-    const all = Array.prototype.slice.call(document.querySelectorAll('webview'));
-    let best = null;
-    for (const wv of all) {
-      if (!isRealWebview(wv)) continue;
-      try {
-        const r = wv.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) best = wv;
-      } catch (_) { /* ignore */ }
-    }
-    return best;
+    // 只认当前激活的本地文档；网页标签和后台文档标签都不返回。
+    return LD.activeWebview() || null;
+  }
+
+  function isActiveLocalDoc(wv) {
+    if (!wv || !isRealWebview(wv)) return false;
+    if (!LD.isLocalDocumentUrl(safeUrl(wv))) return false;
+    // 多标签场景只认激活标签；单 webview 的诊断页没有 .active 时放行。
+    if (!document.querySelector('webview.active')) return true;
+    return LD.activeWebview() === wv;
+  }
+
+  function hideForNonDoc() {
+    toolbar.classList.add('hidden');
+    noteBox.classList.add('hidden');
+    bubble.classList.add('hidden');
+    panel.classList.add('hidden');
+    fab.classList.add('hidden');
+    pendingAnchor = null;
   }
 
   // ---------------- 加载 / 渲染 ----------------
   async function loadAndApply(wv) {
-    if (!isRealWebview(wv)) return;
-    let url = '';
-    try { url = String(wv.getURL() || ''); } catch (_) { /* ignore */ }
+    if (!isActiveLocalDoc(wv)) {
+      // 后台标签加载完成不应影响当前文档；只有激活标签本身不是本地文档时才隐藏。
+      const active = document.querySelector('webview.active');
+      if (!active || active === wv) {
+        currentWebview = null;
+        currentDocKey = '';
+        currentTitle = '';
+        currentItems = [];
+        updateCount();
+        hideForNonDoc();
+      }
+      return;
+    }
+    let url = safeUrl(wv);
     const key = normalizeDocKey(url);
     if (!key) return;
 
@@ -284,6 +325,25 @@
   function updateCount() {
     if (countEl) countEl.textContent = String(currentItems.length);
   }
+
+  function syncDocState(state) {
+    if (!state || !state.local || !state.webview) {
+      currentWebview = null;
+      currentDocKey = '';
+      currentTitle = '';
+      currentItems = [];
+      updateCount();
+      hideForNonDoc();
+      return;
+    }
+    fab.classList.remove('hidden');
+    if (state.webview !== currentWebview || state.key !== currentDocKey) {
+      loadAndApply(state.webview);
+    }
+  }
+
+  LD.subscribe(syncDocState, { immediate: true });
+  try { syncDocState(LD.snapshot ? LD.snapshot() : null); } catch (_) { /* ignore */ }
 
   // ---------------- 保存 ----------------
   async function saveAnno(type, anchor, note) {
@@ -360,6 +420,7 @@
   }
 
   function togglePanel() {
+    if (!activeWebview()) return;
     if (panel.classList.contains('hidden')) {
       renderList();
       panel.classList.remove('hidden');
@@ -480,6 +541,11 @@
   function onGuestMessage(wv, e) {
     const payload = (e.args && e.args[0]) || {};
     const ch = e.channel;
+    // 网页 / 后台标签的上报一律忽略，避免弹出标注工具栏。
+    if (!isActiveLocalDoc(wv)) {
+      if (ch === 'mb-anno-selection-clear') toolbar.classList.add('hidden');
+      return;
+    }
     if (ch === 'mb-anno-selection') {
       if (!isRealWebview(wv)) return;
       currentWebview = wv;

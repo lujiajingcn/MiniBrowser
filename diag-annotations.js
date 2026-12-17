@@ -22,7 +22,9 @@ const { pathToFileURL } = require('node:url');
 const ROOT = __dirname;
 const OUT_DIR = path.join(os.tmpdir(), 'mb-annotations-diag');
 const HOST_HTML = path.join(ROOT, '__anno_diag_host.html');
-const DOC_HTML = path.join(OUT_DIR, 'doc.html');
+// 用 .md 而非 .html：伴读 UI 只把受支持的本地文档扩展名当文档，
+// .html 视作网页/存档，不应弹出标注按钮。
+const DOC_HTML = path.join(OUT_DIR, 'doc.md');
 const STORE_DIR = path.join(OUT_DIR, 'store');
 const RESULT_FILE = path.join(OUT_DIR, 'result.json');
 
@@ -173,10 +175,11 @@ app.whenReady().then(async () => {
     try {
       await guestEval(guest, [
         '(function(){',
-        '  var p=document.querySelector("p");',
-        '  var nodes=Array.prototype.slice.call(p.childNodes).filter(function(n){return n.nodeType===3 && n.textContent.length>=2;});',
-        '  if(!nodes.length) return false;',
-        '  var node=nodes[0];',
+        '  var root=document.querySelector("p")||document.body;',
+        '  var walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT,null,false);',
+        '  var node=null;',
+        '  while(walker.nextNode()){var n=walker.currentNode;if(n.textContent.trim().length>=2){node=n;break;}}',
+        '  if(!node) return false;',
         '  var r=document.createRange();',
         '  r.setStart(node,0); r.setEnd(node,Math.min(2,node.textContent.length));',
         '  var s=window.getSelection(); s.removeAllRanges(); s.addRange(r);',

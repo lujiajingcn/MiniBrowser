@@ -230,6 +230,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.send('mb-agent-search-response', { token, payload })
 });
 
+// 本地文档 UI 判定层：先注入，供标注/索引/摘要/词典/进度共用。
+// 只有当前激活标签是本地文档时，这些伴读按钮和卡片才显示。
+(function injectLocalDocUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-local-doc-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-local-doc-ui-script';
+      s.src = 'local-doc-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
 // 文档标注 UI 由独立脚本注入宿主页面。
 // 之所以不在 index.html 里加 <script>：工作树里该文件有他人进行中的改动，
 // 聚在 preload 里可以做到零侵入；script 元素由 preload 插入后在主世界执行，

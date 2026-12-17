@@ -21,6 +21,12 @@
   const API = window.electronAPI;
   if (!API || !API.dictLookup) return; // 老环境/诊断窗口没有桥接，静默退出
 
+  const LD = window.MbLocalDocUI || {
+    isLocalDocumentUrl: (u) => /^(mb-view:|file:)/i.test(String(u || '')),
+    activeWebview: () => document.querySelector('webview.active') || document.querySelector('webview'),
+    subscribe: (cb) => window.addEventListener('mb-local-doc-change', (e) => cb(e && e.detail ? e.detail : {}))
+  };
+
   // ---------------- DOM & 样式 ----------------
   const STYLE_ID = 'mb-dict-ui-style';
   function injectStyle() {
@@ -254,7 +260,8 @@
 
   // ---------------- 选区处理 ----------------
   function onSelection(wv, payload) {
-    if (!isRealWebview(wv)) return;
+    // 网页 / 后台标签的划词不弹词典卡片。
+    if (!isActiveLocalDoc(wv)) { hide(); return; }
     const anchor = payload && payload.anchor;
     const text = anchor && typeof anchor.text === 'string' ? anchor.text.trim() : '';
     if (!text) { hide(); return; }
@@ -275,6 +282,17 @@
     return true;
   }
 
+  function safeUrl(wv) {
+    try { return String(wv.getURL() || ''); } catch (_) { return ''; }
+  }
+
+  function isActiveLocalDoc(wv) {
+    if (!wv || !isRealWebview(wv)) return false;
+    if (!LD.isLocalDocumentUrl(safeUrl(wv))) return false;
+    if (!document.querySelector('webview.active')) return true; // 单 webview 诊断页
+    return LD.activeWebview() === wv;
+  }
+
   // ---------------- webview 绑定 ----------------
   const boundWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
   const seenWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
@@ -293,8 +311,13 @@
     if (boundWvs && boundWvs.has(wv)) return;
     if (boundWvs) boundWvs.add(wv);
     wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
-    wv.addEventListener('did-navigate', hide);
-    wv.addEventListener('did-finish-load', hide);
+    // 只有激活标签的导航才收起卡片；后台标签加载不应打断当前文档的划词。
+    const hideIfActive = () => {
+      const active = document.querySelector('webview.active');
+      if (!active || active === wv) hide();
+    };
+    wv.addEventListener('did-navigate', hideIfActive);
+    wv.addEventListener('did-finish-load', hideIfActive);
   }
 
   function bindAllWebviews() {
@@ -310,6 +333,11 @@
     mo.observe(document.documentElement || document.body, { childList: true, subtree: true });
   } catch (_) { /* ignore */ }
   bindAllWebviews();
+
+  // 切到网页或后台标签时立刻收起词典卡片。
+  LD.subscribe((state) => {
+    if (!state || !state.local) hide();
+  });
 
   closeBtn.addEventListener('click', hide);
   // 点击卡片外部关闭

@@ -21,6 +21,19 @@
   const API = window.electronAPI;
   if (!API || !API.progressGet) return; // 老环境/诊断窗口没有桥接，静默退出
 
+  const LD = window.MbLocalDocUI || {
+    isLocalDocumentUrl: (u) => /^(mb-view:|file:)/i.test(String(u || '')),
+    activeWebview: () => {
+      const active = document.querySelector('webview.active') || document.querySelector('webview');
+      if (!active || active.tagName !== 'WEBVIEW') return null;
+      try {
+        const r = active.getBoundingClientRect();
+        return r.width > 4 && r.height > 4 ? active : null;
+      } catch (_) { return null; }
+    },
+    subscribe: (cb) => window.addEventListener('mb-local-doc-change', (e) => cb(e && e.detail ? e.detail : {}))
+  };
+
   const SAVE_INTERVAL_MS = 30000;
   const PDF_POLL_MS = 3000;
   const MAX_ADD_MS = 120000;
@@ -251,30 +264,41 @@
   bindAllWebviews();
 
   function activeWebview() {
-    if (currentWebview && currentWebview.isConnected) return currentWebview;
-    const all = Array.prototype.slice.call(document.querySelectorAll('webview'));
-    let best = null;
-    for (const wv of all) {
-      if (!isRealWebview(wv)) continue;
-      try {
-        const r = wv.getBoundingClientRect();
-        if (r.width > 4 && r.height > 4) best = wv;
-      } catch (_) { /* ignore */ }
-    }
-    return best;
+    // 只认当前激活的本地文档；切到网页或后台标签时不再续读/计时。
+    return LD.activeWebview() || null;
   }
+
+  function leaveDoc() {
+    currentWebview = null;
+    currentDocKey = '';
+    currentRecord = null;
+    lastPosition = null;
+    lastTickAt = 0;
+    root.classList.add('hidden');
+    detail.classList.add('hidden');
+    toastEl.classList.add('hidden');
+  }
+
+  LD.subscribe((state) => {
+    if (!state || !state.local || !state.webview) {
+      leaveDoc();
+      return;
+    }
+    // 切回本地文档标签时重新读取进度卡片（不重复触发自动续读）。
+    if (state.webview !== currentWebview || state.key !== currentDocKey) {
+      loadAndApply(state.webview, false);
+    }
+  });
 
   // ---------------- 加载 / 续读 ----------------
   async function loadAndApply(wv, allowRestore) {
     if (!isRealWebview(wv)) return;
     const url = safeGetUrl(wv);
     if (!isLocalDocumentUrl(url)) {
-      // 浏览网页时既不显示卡片，也不让旧文档的计时器继续累计。
-      currentDocKey = '';
-      currentRecord = null;
-      lastPosition = null;
-      lastTickAt = 0;
-      root.classList.add('hidden');
+      // 浏览网页时既不显示卡片，也不让旧文档的计时器继续累计；
+      // 后台标签的加载完成事件不能清掉当前文档的进度卡片。
+      const active = document.querySelector('webview.active');
+      if (!active || active === wv) leaveDoc();
       return;
     }
     const key = normalizeDocKey(url);
