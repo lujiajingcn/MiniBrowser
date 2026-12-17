@@ -5643,6 +5643,8 @@ const WEB_CHAT_NO_POST_MS = 45000;   // 页面一条请求都没发、也没有�
 // 区别是后者页面会进入生成态。不早点判死，每轮都要白等满 4 分钟。
 const WEB_CHAT_HANG_MS = 45000;
 const WEB_CHAT_HANG_PROBE_MS = 3000; // 挂起探测的最小间隔：别每 900ms 都去读一次页面
+const WEB_CHAT_VERIFY_WAIT_MS = 180000; // 弹出可见滑块后，等用户完成验证的最长时间
+const WEB_CHAT_VERIFY_MAX = 2;          // 同一轮最多让人工验证几次，避免死循环
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
 let lastWebSendMeta = null;            // 最近一次发送实际走的通道，随快照一起落盘（排查用）
 
@@ -5858,11 +5860,151 @@ function webChatAbort(providerId) {
   if (sess) sess.aborted = true;
 }
 
+/** 关闭安全验证遮罩，并把临时移回屏幕内的隐藏 webview 恢复成离屏状态。 */
+function closeWebChatVerifyOverlay(sess) {
+  const o = sess && sess.__verifyOverlay;
+  if (!o) return;
+  sess.__verifyOverlay = null;
+  try { window.removeEventListener('resize', o.layout); } catch (e) { /* 忽略 */ }
+  try { if (o.mask && o.mask.parentNode) o.mask.parentNode.removeChild(o.mask); } catch (e) { /* 忽略 */ }
+  try { if (o.bar && o.bar.parentNode) o.bar.parentNode.removeChild(o.bar); } catch (e) { /* 忽略 */ }
+  try { if (sess.wv) sess.wv.style.cssText = o.origStyle || ''; } catch (e) { /* 忽略 */ }
+}
+
+/**
+ * 把本来就承载着千问验证页的隐藏 webview 临时移到屏幕中央，盖一层说明栏。
+ * 必须显示同一个 webview（不能新开标签页）：TMD 滑块验证与当前请求绑定，
+ * 新开首页既看不到这个滑块，验证通过后也不会自动重发刚才那条消息。
+ */
+function showWebChatVerifyOverlay(sess, providerId, risk) {
+  if (!sess || !sess.wv || !document.body) return null;
+  if (sess.__verifyOverlay) return sess.__verifyOverlay;
+  const rawLabel = String((webProviderById(providerId) || {}).label || providerId || '网页端');
+  const label = rawLabel.replace(/（[^）]*）/g, '').trim() || '网页端';
+
+  const mask = document.createElement('div');
+  mask.id = 'mb-web-verify-overlay';
+  mask.style.cssText =
+    'position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.72);' +
+    '-webkit-app-region:no-drag;';
+
+  const bar = document.createElement('div');
+  bar.id = 'mb-web-verify-bar';
+  bar.style.cssText =
+    'position:fixed;z-index:2147483002;box-sizing:border-box;display:flex;align-items:center;' +
+    'gap:12px;padding:8px 12px;background:#fff;color:#111827;border-radius:12px;' +
+    'box-shadow:0 12px 40px rgba(0,0,0,.3);font:13px/1.45 "Microsoft YaHei",system-ui,sans-serif;' +
+    '-webkit-app-region:no-drag;';
+
+  const info = document.createElement('div');
+  info.style.cssText = 'flex:1 1 auto;min-width:0;';
+  const title = document.createElement('div');
+  title.style.cssText = 'font-weight:600;font-size:14px;';
+  title.textContent = label + '需要完成安全验证';
+  const hint = document.createElement('div');
+  hint.style.cssText =
+    'font-size:12px;color:#4b5563;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+  hint.textContent = '登录状态正常，但本次请求需要安全验证。请在下方' + label + '页面按住滑块拖到最右边；验证通过后会自动继续刚才的请求。';
+  hint.title = hint.textContent + (risk && risk.reason ? '\n服务端原因：' + String(risk.reason) : '');
+  info.append(title, hint);
+
+  const waiting = document.createElement('span');
+  waiting.style.cssText = 'font-size:12px;color:#b45309;white-space:nowrap;';
+  waiting.textContent = '等待验证…';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.textContent = '取消验证';
+  cancel.style.cssText =
+    'flex:0 0 auto;padding:6px 10px;border:1px solid #d1d5db;border-radius:8px;' +
+    'background:#fff;color:#374151;font-size:12px;cursor:pointer;-webkit-app-region:no-drag;';
+  bar.append(info, waiting, cancel);
+
+  const o = {
+    mask, bar, wv: sess.wv,
+    origStyle: sess.wv.style.cssText,
+    onCancel: null,
+    layout: null
+  };
+  o.layout = function () {
+    const vw = Math.max(320, window.innerWidth || 1280);
+    const vh = Math.max(240, window.innerHeight || 820);
+    const headerH = 56;
+    const w = Math.max(300, Math.min(1120, vw - 24));
+    const h = Math.max(220, Math.min(720, vh - headerH - 32));
+    const left = Math.max(12, Math.round((vw - w) / 2));
+    const top = Math.max(headerH + 8, Math.min(Math.round((vh - headerH - h) / 2) + headerH, vh - h - 8));
+    bar.style.left = left + 'px';
+    bar.style.top = Math.max(8, top - headerH + 4) + 'px';
+    bar.style.width = w + 'px';
+    bar.style.height = (headerH - 6) + 'px';
+    sess.wv.style.cssText =
+      'position:fixed!important;display:flex!important;visibility:visible!important;' +
+      'left:' + left + 'px!important;top:' + top + 'px!important;' +
+      'width:' + w + 'px!important;height:' + h + 'px!important;' +
+      'opacity:1!important;pointer-events:auto!important;z-index:2147483001!important;' +
+      'background:#fff!important;border:0!important;border-radius:0 0 12px 12px!important;' +
+      'box-shadow:0 16px 48px rgba(0,0,0,.35)!important;';
+  };
+  cancel.addEventListener('click', () => {
+    if (typeof o.onCancel === 'function') o.onCancel();
+  });
+
+  document.body.appendChild(mask);
+  document.body.appendChild(bar);
+  sess.__verifyOverlay = o;
+  window.addEventListener('resize', o.layout);
+  o.layout();
+  try { o.wv.focus(); } catch (e) { /* 忽略 */ }
+  return o;
+}
+
+/**
+ * 显示同一个隐藏 webview 里的千问滑块，等验证通过（页面里那个 TMD iframe 消失）。
+ * 验证通过后千问安全 SDK 会自动重放原请求，所以这里只需要返回，让原轮询继续读答案。
+ */
+async function waitForWebChatVerification(sess, providerId, risk) {
+  const P = webProviders();
+  const o = showWebChatVerifyOverlay(sess, providerId, risk);
+  if (!o || !P) {
+    closeWebChatVerifyOverlay(sess);
+    return { ok: false, error: '无法显示安全验证页面' };
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    let sawCaptcha = false;
+    const started = Date.now();
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      o.onCancel = null;
+      closeWebChatVerifyOverlay(sess);
+      resolve(res);
+    };
+    o.onCancel = () => finish({ ok: false, cancelled: true });
+    const tick = async () => {
+      if (done) return;
+      if (sess.aborted) { finish({ ok: false, aborted: true }); return; }
+      if (Date.now() - started > WEB_CHAT_VERIFY_WAIT_MS) { finish({ ok: false, timeout: true }); return; }
+      let r = null;
+      try { r = await webExec(sess.wv, P.buildReadScript(providerId, ''), 5000); } catch (e) { r = null; }
+      if (done) return;
+      if (r && !r.__timeout && r.captcha) sawCaptcha = true;
+      if (r && !r.__timeout && r.captcha === false && sawCaptcha) {
+        finish({ ok: true });
+        return;
+      }
+      setTimeout(tick, 600);
+    };
+    tick();
+  });
+}
+
 /** 退出网页端登录：销毁隐藏会话页并清掉该站点的登录态。 */
 async function webChatLogout(providerId) {
   const provider = webProviderById(providerId);
   const sess = webChatSessions.get(providerId);
   if (sess) {
+    closeWebChatVerifyOverlay(sess);
     try { if (sess.wv.parentNode) sess.wv.parentNode.removeChild(sess.wv); } catch (e) { /* 忽略 */ }
     webChatSessions.delete(providerId);
   }
@@ -6423,7 +6565,8 @@ async function webChatSend(providerId, question, handlers) {
   let hangProbedAt = 0;    // 上次做「接口挂起」探测的时刻
   let lastRescueAt = 0;    // 上次「没发出去」自救的时刻
   let rescueCount = 0;     // 已自救次数（上限 2，避免空转）
-  const started = Date.now();
+  let verifyCount = 0;     // 本轮已经弹出过几次安全验证
+  let started = Date.now();
   while (Date.now() - started < WEB_CHAT_TIMEOUT_MS) {
     await webSleep(WEB_CHAT_POLL_MS);
     if (sess.aborted) {
@@ -6474,15 +6617,51 @@ async function webChatSend(providerId, question, handlers) {
     }
     if (riskNow) {
       // 这不是模型慢，也不是接口挂起，而是服务端用 HTTP 200 返回了风控拦截。
-      // 立刻收场并说明原因：再等 4 分钟、刷新隐藏页重发都会反复撞风控。
+      // 真正弹出的滑块就在这个隐藏 webview 的页面里：把它临时显示出来让用户拖动。
+      // 验证通过后 TMD 安全 SDK 会自动重放原请求，继续本循环即可拿到回答。
+      if (verifyCount < WEB_CHAT_VERIFY_MAX) {
+        verifyCount++;
+        const vr = await waitForWebChatVerification(sess, providerId, riskNow);
+        if (vr && vr.aborted) {
+          if (handlers.onAborted) handlers.onAborted();
+          return '';
+        }
+        if (vr && vr.ok) {
+          // 清掉上一轮的风控标记，避免刚验证完又被旧 state.risk 判死。
+          try {
+            await webExec(sess.wv,
+              '(function(){if(window.__mbWebChat){window.__mbWebChat.risk=null;}return true;})()', 3000);
+          } catch (e) { /* 忽略 */ }
+          started = Date.now();
+          stable = 0;
+          finishedAt = 0;
+          hangProbedAt = 0;
+          continue;
+        }
+        // 用户取消或等待超时：留一份快照后明确收场。不要再自动重试，
+        // 否则新一轮会立刻生成同一张滑块，让用户陷入死循环。
+        const snap = await collectWebSnapshot(sess, providerId, question, 'risk');
+        if (handlers.onEnd) handlers.onEnd('risk');
+        const label = String(provider.label || providerId).replace(/（[^）]*）/g, '').trim() || String(providerId);
+        const why = vr && vr.cancelled
+          ? '已取消安全验证，本次消息没有送出。'
+          : (vr && vr.timeout
+            ? '等待安全验证超过 3 分钟，本次消息没有送出；重新发送会再次弹出验证。'
+            : ('无法完成安全验证：' + ((vr && vr.error) || '未知原因')));
+        const err = new Error(label + why);
+        err.webRisk = riskNow;
+        err.webRiskSnapshot = snap;
+        throw err;
+      }
+      // 已经连续验证两次仍被拦截：保留原有的可排查错误信息，不再空等。
       const snap = await collectWebSnapshot(sess, providerId, question, 'risk');
       if (handlers.onEnd) handlers.onEnd('risk');
       const label = String(provider.label || providerId).replace(/（[^）]*）/g, '').trim() || String(providerId);
       const why = String(riskNow.reason || '').trim();
       const err = new Error(
-        label + '网页端要求安全验证（滑块/验证码），本次消息没有送出，不是接口无响应。' +
+        label + '网页端连续要求安全验证，本次消息没有送出。' +
         (why ? '服务端原因：' + why + '。' : '') +
-        '请不要连续重试：稍等几分钟后再试，或点设置里的「打开网页登录」，在可见的' + label + '页面完成滑块验证。'
+        '请稍等几分钟后再试，避免连续重试。'
       );
       err.webRisk = riskNow;
       err.webRiskSnapshot = snap;

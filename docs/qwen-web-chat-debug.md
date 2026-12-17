@@ -1,7 +1,7 @@
 # 网页版千问无法执行任务：排查与修复过程
 
 > 记录时间：2026-12-16～17　范围：MiniBrowser 智能体侧边栏「网页端登录」模式（DeepSeek / 千问 / Kimi），重点是千问。
-> 状态：**根因已确认并修复**。千问现在能发出消息；失败的真正原因是服务端风控返回 HTTP 200 + `FAIL_SYS_USER_VALIDATE` 并弹出滑块验证，旧代码把它误当作“接口挂起”空等 4 分钟。现在约 2 秒内明确报“安全验证”，不再自动刷新重发。
+> 状态：**根因已确认并修复**。千问现在能发出消息；失败的真正原因是服务端风控返回 HTTP 200 + `FAIL_SYS_USER_VALIDATE` 并弹出滑块验证，旧代码把它误当作“接口挂起”空等 4 分钟。现在会把承载该验证的隐藏 webview 临时显示为可见遮罩，用户拖完滑块后自动继续原请求。
 
 ## 1. 背景与目标
 
@@ -191,12 +191,12 @@ MiniBrowser 的智能体支持两种登录方式：
 - `agent-web-providers.js` 新增 `detectWebRisk(body, meta)`：识别 `FAIL_SYS_USER_VALIDATE` / `RGV587_ERROR`、`data.url` 含 `_____tmd_____`、`bxpunish: 1`、验证码拦截页；正常 SSE/JSON 不会误判。
 - `webHook` 增加 `state.risk` 与 `state.reset` 清理；fetch/XHR 的聊天响应一旦命中风控，立即写入风险记录，不把空文本当正常结束。
 - `guestRun('read')` 增加 `captcha`：扫描页面里的 `_____tmd_____` / `action=captcha` iframe 和 `#nocaptcha` / `.baxia-punish` 等滑块容器。这样即使安全 SDK 吞掉 XHR（hook 看不到响应），轮询也能立刻发现。
-- `webChatSend` 每次轮询同时读取 `last` 与 `risk`，DOM 兜底读 `captcha`；命中后在 1～2 秒内抛出带 `err.webRisk` 的明确错误：**「千问网页端要求安全验证（滑块/验证码），本次消息没有送出，不是接口无响应…请不要连续重试…」**，不再等 4 分钟，不再走 `webHang` 自动刷新重发。
+- `webChatSend` 每次轮询同时读取 `last` 与 `risk`，DOM 兜底读 `captcha`；早期版本会立刻报「需要安全验证」。现在改为弹出可见验证遮罩（见第 9 节），不再让人去重新登录或另开首页。
 - 快照新增 `risk` / `captcha` 字段，`describeSendFailure` 直接写「网页端要求安全验证」；`logs/web-page.log` 能看到 `stage: "risk"`。
 - 修复 `isChatUrl` 按 host+path 匹配导致 `chat2-api.qianwen.com/api/v1/session/*` 被误判为聊天接口、覆盖 `state.raw` 的问题；现在只看 pathname，并排除 `session` 等辅助接口。
-- 新增 `diag-qwen-risk.js`（`npm run diag:qwen-risk`）：用本地 mock 页面验证「HTTP 200 风控 JSON」和「仅 DOM 滑块 iframe」两种路径，各约 1.6 秒报错、只提交 1 次、快照含 risk/captcha。
+- 新增 `diag-qwen-risk.js`（`npm run diag:qwen-risk`）：用本地 mock 页面验证「HTTP 200 风控 JSON」「仅 DOM 滑块 iframe」和「取消验证」三种路径。
 
-**仍需知道的边界**：千问风控是服务端行为，应用不会绕过或自动破解滑块。被拦截后请等待几分钟再发，或在可见的千问网页里完成一次滑块验证；不要连续点重试，否则会延长风控窗口。DeepSeek / Kimi 的既有流程不受本次改动影响。
+**边界**：千问风控是服务端行为，应用不会绕过或自动破解滑块；滑块必须由用户自己拖动。DeepSeek / Kimi 的既有流程不受本次改动影响。
 
 **已解决**：发送（真实点击 + 粘贴 + `insertText` 通道）、登录态识别与刷新、工具调用循环、回复抓取（网络 hook + DOM 兜底）、副作用工具确认、历史落盘、风控识别与可读报错。
 
@@ -226,6 +226,28 @@ MiniBrowser 的智能体支持两种登录方式：
 3. 千问改用本机 `write_file` 工具块 → 确认卡片允许后，临时工作区真的出现 15.6 KB 的 `知乎问答总结_2026年程序员是否真要失业.md`，首行/章节/来源均来自当前知乎页面，最终回复的文件名和大小与落盘一致。
 
 注意：`write_file` 属于副作用工具，仍会弹确认卡片，需点「允许」后才会写入；这是既有的安全确认，不是失败。
+
+## 9. 2026-12-17 三次反馈：「已登录」仍然提示安全验证
+
+用户已在 MiniBrowser 登录千问，且「检测登录状态」显示「已登录：千问-阿里 AI 助手」，但发消息仍提示安全验证。
+
+原因：
+
+- **登录态 ≠ 风控验证**。登录只代表账号会话有效；`FAIL_SYS_USER_VALIDATE` 是千问对某一次聊天请求的服务端风控，需要完成这次请求对应的滑块。
+- 旧提示让用户点「打开网页登录」：那只会打开 `www.qianwen.com` 首页，这个新标签页不会显示隐藏 webview 里那张与当前请求绑定的滑块；而且验证通过后也不会自动重放原请求。
+- 隐藏 webview 一直在屏幕外且 `opacity:0`。用户无法直接拖动其中的滑块，所以即使照着旧提示操作，也无法解除当前阻塞。
+
+修复（`renderer.js`）：
+
+- 新增 `showWebChatVerifyOverlay` / `waitForWebChatVerification` / `closeWebChatVerifyOverlay`。
+- 检测到风控时不立即报错：用固定定位把**同一个隐藏 webview** 临时移到窗口中央（`opacity:1; pointer-events:auto`），上方加说明栏「千问需要完成安全验证 / 请按住滑块，拖到最右边；验证通过后会自动继续刚才的请求」以及「取消验证」按钮；窗口 resize 时同步重排。
+- 轮询 `captcha`：滑块 iframe 消失（验证通过）后恢复 webview 离屏样式并继续原 `webChatSend` 轮询。千问的 TMD 安全 SDK 会在验证通过后自动重放被拦截的请求，所以不需要用户重新发送或重新登录。
+- 每轮最多弹出 2 次；用户点取消则立刻关闭并提示「已取消安全验证，本次消息没有送出」，不会自动刷新重发；最长等待 3 分钟。停止生成也会关闭遮罩。
+
+验证：
+
+- `npm run diag:qwen-risk` 15 项全过：hook 侧 200 风控、仅 DOM 滑块 iframe 两条路径都会弹出遮罩；模拟 iframe 消失后自动收到回答、遮罩关闭、webview 恢复离屏，全程只提交一次；点取消会收场并留 `stage=risk` 快照。
+- 隔离实例真实千问复核：触发滑块后用真实拖拽事件拖到最右边，TMD 自动重放原请求，页面显示「验证测试」回答——证明「验证完成后继续原请求」这条链路成立。
 
 **相关文件**
 
