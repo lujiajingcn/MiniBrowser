@@ -7,10 +7,11 @@ SavedPages/
 # 开发模式下「选中文字收藏」的 JSON 产物目录（用户数据，非源码）
 TextClips/
 
-# 阅读进度、文档标注、全文索引的 JSON 产物目录（用户数据，非源码）
+# 阅读进度、文档标注、全文索引、摘要缓存的 JSON 产物目录（用户数据，非源码）
 ReadingProgress/
 Annotations/
 BookIndex/
+BookSummary/
 
 # 构建产物（electron-builder 输出，含上百 MB 的 exe，不应入库）
 release/

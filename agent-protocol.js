@@ -70,6 +70,10 @@ const SYSTEM_PROMPT = [
   '不要据此回答内容，也不要改用自己的知识冒充书中原文。',
   '【整本书视野】read_current_page 只覆盖当前页及相邻几页。当用户问「总结这本书」「第几章讲什么」「书里关于 X 怎么说的」这类跨越全文的问题时，',
   '先用 book_outline 看目录结构、search_book 全文检索关键词、read_book_pages 按页范围分段读，综合后回答。',
+  '若用户要的是「总结这本书」「全书讲什么」「大致内容」，优先用 book_digest 读已缓存的整书摘要，',
+  '若问「第几章讲什么」「某部分主要观点」，优先用 book_summary 按页码范围或主题读已缓存的分块摘要；',
+  '这些摘要由后台预先生成并缓存，命中时零成本；若返回「摘要尚未建立/正在构建」，改用 book_outline/search_book/read_book_pages 回答，',
+  '并如实告诉用户摘要还在后台生成。',
   '这三个工具针对当前打开的本地 PDF：若返回「索引尚未建立/正在建立」，如实告诉用户全文索引还在后台构建、请稍后再问，',
   '绝不能拿当前一两页冒充全书，也不要用自己的知识编造书里没有的章节。',
   '若结果里标注某些页是图片页，说明这些页没有文字层，涉及它们时要提醒用户核对原页。',
@@ -92,6 +96,8 @@ const TOOL_RISK = {
   search_book: 'safe',
   read_book_pages: 'safe',
   book_outline: 'safe',
+  book_digest: 'safe',
+  book_summary: 'safe',
   search_web: 'safe',
   list_dir: 'safe',
   read_file: 'safe',
@@ -160,6 +166,34 @@ const TOOL_DEFINITIONS = [
       parameters: {
         type: 'object',
         properties: {},
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'book_digest',
+      description: '读取当前打开本地 PDF 的整书摘要（后台已缓存，零成本）：全书讲了什么、各章概览。用户问「总结这本书」「全书主要讲什么」时优先用。返回 digest 摘要正文与 chapters 各章概览。若摘要尚未建立会说明，可改用 book_outline/search_book/read_book_pages。',
+      parameters: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'book_summary',
+      description: '读取当前打开本地 PDF 的分块摘要（已缓存，零成本）。按页码范围或主题关键词取某几章的摘要，回答「第几章讲什么」「某部分主要观点」。参数 start/end 为页码范围（可选），topic 为主题关键词（可选）；都不传则返回全书分块摘要列表。',
+      parameters: {
+        type: 'object',
+        properties: {
+          start: { type: 'number', description: '起始页码（可选）' },
+          end: { type: 'number', description: '结束页码（可选）' },
+          topic: { type: 'string', description: '主题关键词，在摘要中匹配（可选）' }
+        },
         additionalProperties: false
       }
     }
@@ -510,8 +544,29 @@ function parseToolArguments(name, raw) {
     if (end - start + 1 > 40) return { ok: false, error: '单次最多读 40 页' };
     return { ok: true, args: { start, end } };
   }
-  if (name === 'book_outline') {
+  if (name === 'book_outline' || name === 'book_digest') {
     return { ok: true, args: {} };
+  }
+  if (name === 'book_summary') {
+    const out = {};
+    if (args.start !== undefined && args.start !== null && args.start !== '') {
+      let start = parseInt(args.start, 10);
+      if (!Number.isFinite(start)) return { ok: false, error: '起始页码必须是数字' };
+      out.start = Math.max(1, Math.min(1000000, start));
+    }
+    if (args.end !== undefined && args.end !== null && args.end !== '') {
+      let end = parseInt(args.end, 10);
+      if (!Number.isFinite(end)) return { ok: false, error: '结束页码必须是数字' };
+      out.end = Math.max(1, Math.min(1000000, end));
+    }
+    if (out.start !== undefined && out.end !== undefined && out.end < out.start) {
+      return { ok: false, error: '结束页不能小于起始页' };
+    }
+    if (args.topic !== undefined && args.topic !== null) {
+      const topic = String(args.topic).trim().slice(0, 100);
+      if (topic) out.topic = topic;
+    }
+    return { ok: true, args: out };
   }
   if (name === 'open_tab' || name === 'search_web') {
     if (name === 'open_tab') {

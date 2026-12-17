@@ -123,6 +123,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   bookIndexReadPages: (payload) => ipcRenderer.invoke('mb-book-index-read-pages', payload),
   bookIndexOutline: (docKey) => ipcRenderer.invoke('mb-book-index-outline', docKey),
   bookIndexClear: (docKey) => ipcRenderer.invoke('mb-book-index-clear', docKey),
+  // 摘要缓存：分块摘要 + 整书概览，命中缓存零模型成本
+  bookSummaryStatus: (payload) => ipcRenderer.invoke('mb-book-summary-status', payload),
+  bookSummaryBuild: (payload) => ipcRenderer.invoke('mb-book-summary-build', payload),
+  bookSummaryEnsure: (payload) => ipcRenderer.invoke('mb-book-summary-ensure', payload),
+  bookSummaryDigest: (docKey) => ipcRenderer.invoke('mb-book-summary-digest', docKey),
+  bookSummaryBlocks: (payload) => ipcRenderer.invoke('mb-book-summary-blocks', payload),
+  bookSummaryClear: (docKey) => ipcRenderer.invoke('mb-book-summary-clear', docKey),
   // 划词翻译/词典：离线查词 + AI 兜底翻译
   dictLookup: (word) => ipcRenderer.invoke('mb-dict-lookup', word),
   dictStatus: () => ipcRenderer.invoke('mb-dict-status'),
@@ -268,6 +275,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-book-index-ui-script';
       s.src = 'book-index-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 摘要状态 UI 独立注入：打开本地 PDF 时显示后台摘要的构建进度与缓存就绪状态。
+(function injectBookSummaryUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-book-summary-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-book-summary-ui-script';
+      s.src = 'book-summary-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

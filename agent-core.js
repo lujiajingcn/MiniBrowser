@@ -23,6 +23,7 @@ const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
 const PDF = require('./pdf-text.js');
 const BOOK = require('./book-index.js');
+const SUMMARY = require('./book-summary.js');
 const TOOLS = require('./agent-tools-core.js');
 const { McpClient } = require('./agent-mcp-client.js');
 
@@ -1197,6 +1198,66 @@ async function executeTool(name, args, ctrl) {
       ...(r.note ? { note: r.note } : {})
     };
   }
+  if (name === 'book_digest') {
+    const key = await currentBookKey(ctrl);
+    if (!key.ok) return { ok: false, error: key.error };
+    const ready = await ensureBookReady(key.docKey, key.filePath);
+    if (!ready.ready) return { ok: true, notReady: true, text: bookNotReadyText(ready.status) };
+    // 摘要依赖全文索引；未建则后台触发，等一小会儿，仍没有就如实告知。
+    const ss = SUMMARY.getStatus(key.docKey, key.filePath);
+    if (ss.status === 'none' || ss.status === 'stale') {
+      SUMMARY.ensureSummary({ docKey: key.docKey, filePath: key.filePath });
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 200));
+        const cur = SUMMARY.getStatus(key.docKey, key.filePath);
+        if (cur.status === 'ready') break;
+        if (Date.now() >= deadline) {
+          return { ok: true, notReady: true, text: '整书摘要正在后台生成（不阻塞阅读），请稍后再问；期间可以先用 book_outline / search_book 回答。' };
+        }
+      }
+    }
+    const r = SUMMARY.getDigest(key.docKey);
+    if (!r.ok) return { ok: true, notReady: true, text: r.error || '整书摘要尚未就绪' };
+    return {
+      ok: true,
+      title: r.title,
+      totalPages: r.totalPages,
+      digest: r.digest,
+      digestMode: r.digestMode,
+      builtAt: r.builtAt,
+      stats: r.stats,
+      chapters: r.chapters,
+      note: '摘要由后台预先生成并缓存；抽取式摘要（extractive）是未配置模型时的原文节选，细节请对照原页。'
+    };
+  }
+  if (name === 'book_summary') {
+    const key = await currentBookKey(ctrl);
+    if (!key.ok) return { ok: false, error: key.error };
+    const ready = await ensureBookReady(key.docKey, key.filePath);
+    if (!ready.ready) return { ok: true, notReady: true, text: bookNotReadyText(ready.status) };
+    const ss = SUMMARY.getStatus(key.docKey, key.filePath);
+    if (ss.status === 'none' || ss.status === 'stale') {
+      SUMMARY.ensureSummary({ docKey: key.docKey, filePath: key.filePath });
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 200));
+        const cur = SUMMARY.getStatus(key.docKey, key.filePath);
+        if (cur.status === 'ready') break;
+        if (Date.now() >= deadline) {
+          return { ok: true, notReady: true, text: '分块摘要正在后台生成，请稍后再问；期间可以先用 read_book_pages 读原文。' };
+        }
+      }
+    }
+    const r = SUMMARY.getBlockSummary(key.docKey, args);
+    if (!r.ok) return { ok: true, notReady: true, text: r.error || '分块摘要尚未就绪' };
+    return {
+      ok: true,
+      totalPages: r.totalPages,
+      blocks: r.blocks,
+      ...(r.note ? { note: r.note } : {})
+    };
+  }
   if (name === 'search_web') {
     // 搜索不再打开可见标签：渲染层隐藏 webview 读取结果正文后回传，
     // 用户浏览位置不变，模型也终于能拿到搜索结果而不是一条裸 URL。
@@ -1367,6 +1428,43 @@ async function translateText(text, opts) {
   );
   return String((r && r.content) || '').trim();
 }
+
+/**
+ * 摘要缓存的轻量摘要调用（book-summary.js 通过 setDeps 注入）。
+ * kind='block' 生成分块摘要，kind='digest' 把各块摘要汇总成整书概览。
+ * 复用 callModel 但不带工具、不入会话历史；未配置模型时抛错，由 book-summary 退抽取式兜底。
+ */
+async function summarizeBookText(text, kind) {
+  const cfg = loadConfig();
+  if (!cfg.baseUrl) throw new Error('未配置模型接口');
+  const local = /^https?:\/\/(localhost|127\.0\.0\.1)(:|$)/i.test(cfg.baseUrl || '');
+  if (!cfg.apiKey && !local) throw new Error('未配置 API key');
+  const src = String(text || '').trim();
+  if (!src) return '';
+  const system = kind === 'digest'
+    ? [
+      '你是读书助手。下面是一本 PDF 各章节的摘要。',
+      '请把它们整合成一份连贯的整书概览：先说全书主题，再按逻辑顺序概述主要内容和结论。',
+      '用中文，500 字以内，只输出概览正文，不要标题、不要解释、不要编造摘要里没有的内容。'
+    ].join('\n')
+    : [
+      '你是读书助手。下面是某本书连续若干页的正文。',
+      '请用中文写一段摘要：抓住核心观点、关键概念、重要结论和专有名词。',
+      '300 字以内，忠实原文，只输出摘要正文，不要标题、不要解释。'
+    ].join('\n');
+  const ctrl = {};
+  const r = await callModel(
+    cfg,
+    [{ role: 'user', content: src }],
+    ctrl,
+    () => {},
+    { noTools: true, systemPrompt: system, maxTokens: kind === 'digest' ? 900 : 600 }
+  );
+  return String((r && r.content) || '').trim();
+}
+
+// 把轻量摘要函数注入 book-summary（函数声明已提升，可安全放在模块顶层）。
+SUMMARY.setDeps({ bookIndex: BOOK, summarize: summarizeBookText });
 
 /**
  * delegate_to_agent：把子任务交给指定角色，用独立 system prompt 跑一次非流式最小调用。
@@ -1553,7 +1651,16 @@ async function startChat(payload, win) {
     const askUrl = String(ctx.url || '');
     if (PDF.isPdfUrl(askUrl)) {
       const askPath = PDF.localPathOf(askUrl);
-      if (askPath) BOOK.ensureIndex({ docKey: BOOK.computeDocKey(askUrl), filePath: askPath });
+      if (askPath) {
+        const askKey = BOOK.computeDocKey(askUrl);
+        BOOK.ensureIndex({ docKey: askKey, filePath: askPath });
+        // 摘要依赖全文索引：索引已就绪时顺带后台预热，用户问「总结这本书」即可命中缓存。
+        // 索引仍在构建时不触发，交由 book_digest/book_summary 工具在就绪后兜底。
+        try {
+          const ist = BOOK.getStatus(askKey, askPath);
+          if (ist.status === 'ready') SUMMARY.ensureSummary({ docKey: askKey, filePath: askPath });
+        } catch (_) { /* 摘要预热失败不影响对话 */ }
+      }
     }
   } catch (_) { /* 索引预建失败不影响对话主流程 */ }
   // PDF（Chromium 内置阅读器）：正文画在插件画布里，渲染层拿不到文字，
@@ -1873,6 +1980,8 @@ module.exports = {
   startChat,
   stopChat,
   translateText,
+  summarizeBookText,
+  SUMMARY,
   testConfig,
   requestApproval,
   abortController,

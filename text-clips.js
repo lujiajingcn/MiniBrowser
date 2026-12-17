@@ -265,6 +265,8 @@ function setupTextClips() {
   require('./reading-progress').setupReadingProgress();
   // 全文视野索引同理，聚在这里注册。
   require('./book-index').setupBookIndex();
+  // 摘要缓存与增量索引同理，聚在这里注册。
+  require('./book-summary').setupBookSummary();
   // 划词翻译/词典同理，聚在这里注册。
   require('./dictionary').setupDictionary();
 }
