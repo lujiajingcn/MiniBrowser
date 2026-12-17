@@ -38,7 +38,7 @@ function matchSimple(el, sel) {
     idx = tag[1].length;
   }
   const tail = sel.slice(idx);
-  const re = /\.([\w-]+)|\[([\w-]+)(?:([*^$]?=)("[^"]*"|'[^']*'|[^\]]*))?\]/g;
+  const re = /\.([\w-]+)|\[([\w-]+)(?:([*^$~]?=)("[^"]*"|'[^']*'|[^\]]*))?\]/g;
   let m;
   while ((m = re.exec(tail)) !== null) {
     if (m[1]) {
@@ -57,6 +57,8 @@ function matchSimple(el, sel) {
         if (String(attr) !== val) return false;
       } else if (op === '*=') {
         if (String(attr === undefined ? '' : attr).indexOf(val) < 0) return false;
+      } else if (op === '~=') {
+        if (String(attr === undefined ? '' : attr).split(/\s+/).filter(Boolean).indexOf(val) < 0) return false;
       } else {
         return false;
       }
@@ -217,7 +219,9 @@ function runGuest(providerId, mode, arg, elements) {
     ? W.buildSendScript(providerId, arg)
     : mode === 'read'
       ? W.buildReadScript(providerId, arg)
-      : W.buildProbeScript(providerId);
+      : mode === 'ready'
+        ? W.buildReadyScript(providerId)
+        : W.buildProbeScript(providerId);
   const doc = mkDoc(elements);
   const win = {
     innerHeight: 800,
@@ -342,6 +346,50 @@ test('发送：没有发送按钮时回退用 Enter', () => {
   assert.ok(input.events.some((e) => e.type === 'keydown' && e.key === 'Enter'));
 });
 
+test('ready：DOM 有字但发送按钮被禁用 → 标记 buttonDisabled（首页编辑器不认粘贴的病灶）', () => {
+  const input = decorate(mkEl('div', {
+    isContentEditable: true,
+    attrs: { contenteditable: 'true', placeholder: '向千问提问' },
+    children: ['总结当前页面中的内容'],
+    rect: { top: 700, left: 20, width: 600, height: 50, bottom: 750 }
+  }));
+  const send = decorate(mkEl('button', {
+    disabled: true,
+    attrs: { 'aria-label': '发送消息' },
+    rect: { top: 700, left: 640, width: 32, height: 32, bottom: 732 }
+  }));
+  const r = runGuest('qwen', 'ready', '', [input, send]);
+  assert.equal(r.ok, true);
+  assert.equal(r.hasText, true);
+  assert.equal(r.buttonFound, true);
+  assert.equal(r.buttonDisabled, true);
+});
+
+test('ready：按钮可用 / 输入框为空时不误报', () => {
+  const input = decorate(mkEl('div', {
+    isContentEditable: true,
+    attrs: { contenteditable: 'true', placeholder: '向千问提问' },
+    children: ['总结当前页面中的内容'],
+    rect: { top: 700, left: 20, width: 600, height: 50, bottom: 750 }
+  }));
+  const send = decorate(mkEl('button', {
+    attrs: { 'aria-label': '发送消息' },
+    rect: { top: 700, left: 640, width: 32, height: 32, bottom: 732 }
+  }));
+  const r = runGuest('qwen', 'ready', '', [input, send]);
+  assert.equal(r.ok, true);
+  assert.equal(r.buttonFound, true);
+  assert.equal(r.buttonDisabled, false);
+  const empty = decorate(mkEl('div', {
+    isContentEditable: true,
+    attrs: { contenteditable: 'true', placeholder: '向千问提问' },
+    rect: { top: 700, left: 20, width: 600, height: 50, bottom: 750 }
+  }));
+  const e = runGuest('qwen', 'ready', '', [empty]);
+  assert.equal(e.ok, true);
+  assert.equal(e.hasText, false);
+});
+
 test('读回答：取最后一条回答正文', () => {
   const old = decorate(mkEl('div', { className: 'ds-markdown', children: ['上一轮的回答'] }));
   const now = decorate(mkEl('div', { className: 'ds-markdown', children: ['这是本轮的回答'] }));
@@ -402,6 +450,64 @@ test('diffText：内容被整体改写时整段替换', () => {
   const r = W.diffText('旧答案', '新答案');
   assert.equal(r.full, '新答案');
   assert.equal(r.delta, '新答案');
+});
+
+test('isChatApiUrl：千问首页的辅助接口不能被当成聊天请求', () => {
+  // 真机证据（12-17 web-page.log）：这三条 POST 都 200，但都是页面初始化辅助接口。
+  // 宽泛的 /chat|completion/ 会把前两条当成聊天请求 —— 自救被永久跳过、签名误报。
+  assert.equal(W.isChatApiUrl('https://member.qianwen.com/api/member/level/query?biz_id=ai_qwen&chat_client=h5&device=pc'), false);
+  assert.equal(W.isChatApiUrl('https://aide.qianwen.com/assistant/api/main/chat/effect/helper/get?biz_id=ai_qwen&chat_client=h5'), false);
+  assert.equal(W.isChatApiUrl('https://qwen-live.qianwen.com/api/web/v1/user/voice/helper/query?chid=abc&biz_id=ai_qwen'), false);
+  // 真正的聊天补全接口必须认出来（千问 /api/v2/chat、DeepSeek/Kimi 的补全路径）
+  assert.equal(W.isChatApiUrl('https://chat2.qianwen.com/api/v2/chat?biz_id=ai_qwen&chat_client=h5&nonce=1&timestamp=2'), true);
+  assert.equal(W.isChatApiUrl('https://chat2.qianwen.com/api/v2/chat/hang?biz_id=ai_qwen&chat_client=h5'), true);
+  assert.equal(W.isChatApiUrl('https://chat.deepseek.com/api/v0/chat/completion?token=x'), true);
+  assert.equal(W.isChatApiUrl('https://www.kimi.com/apiv2/kimi/chat?robot=x'), true);
+  assert.equal(W.isChatApiUrl('https://api.openai.com/v1/chat/completions'), true);
+  assert.equal(W.isChatApiUrl(''), false);
+  assert.equal(W.isChatApiUrl(null), false);
+});
+
+test('detectWebRisk：千问 HTTP 200 的 FAIL_SYS_USER_VALIDATE 不能当正常回答', () => {
+  const body = JSON.stringify({
+    ret: ['FAIL_SYS_USER_VALIDATE', 'RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后重试'],
+    data: { url: 'https://chat2.qianwen.com:443//api/v2/chat/_____tmd_____/punish?x5step=2&action=captcha' }
+  });
+  const r = W.detectWebRisk(body, { status: 200, bxpunish: '1' });
+  assert.equal(r.blocked, true);
+  assert.equal(r.code, 'FAIL_SYS_USER_VALIDATE');
+  assert.equal(r.reason, '哎哟喂,被挤爆啦,请稍后重试');
+  assert.ok(r.verifyUrl.indexOf('_____tmd_____') >= 0);
+  assert.equal(r.status, 200);
+  // 只看响应头也能识别：有些 SDK 会吞掉 body，轮询只能看到 bxpunish。
+  assert.equal(W.detectWebRisk('{}', { status: 200, bxpunish: '1' }).blocked, true);
+  assert.equal(W.detectWebRisk('<html><title>验证码拦截</title><div id="baxia-punish"></div></html>', {}).blocked, true);
+});
+
+test('detectWebRisk：正常 SSE / 普通 JSON 回答不会被误判', () => {
+  const sse = 'data: {"choices":[{"delta":{"content":"被挤爆啦，请稍后重试"}}]}\n\ndata: [DONE]\n';
+  assert.equal(W.detectWebRisk(sse, { status: 200, bxpunish: '' }).blocked, false);
+  assert.equal(W.detectWebRisk('{"answer":"正常回答"}', { status: 200 }).blocked, false);
+  assert.equal(W.detectWebRisk('', {}).blocked, false);
+});
+
+test('读回答：页面出现千问滑块验证 iframe 时必须报告 captcha', () => {
+  const frame = decorate(mkEl('iframe', {
+    attrs: { src: 'https://chat2.qianwen.com//api/v2/chat/_____tmd_____/punish?x5step=2&action=captcha' },
+    rect: { top: 290, left: 390, width: 420, height: 320, bottom: 610 }
+  }));
+  const r = runGuest('qwen', 'read', '问题', [frame]);
+  assert.equal(r.ok, true);
+  assert.equal(r.captcha, true);
+  const plain = decorate(mkEl('div', { className: 'ds-markdown', children: ['正常回答'] }));
+  assert.equal(runGuest('qwen', 'read', '问题', [plain]).captcha, false);
+});
+
+test('hook 源码：语法合法且带 state.risk 风控容器', () => {
+  const src = W.buildHookSource();
+  assert.ok(src.indexOf('detectWebRisk') >= 0 || src.indexOf('FAIL_SYS_USER_VALIDATE') >= 0);
+  assert.ok(src.indexOf('risk: null') >= 0);
+  assert.doesNotThrow(() => new Function('return ' + src));
 });
 
 test('回复捕获：SSE 增量（OpenAI / DeepSeek 风格）拼成完整回复', () => {
@@ -524,6 +630,29 @@ test('hook：埋点 / 事件上报地址不会被当成聊天请求', () => {
   const keys = Object.keys(state.bufs);
   assert.equal(keys.some((k) => k.indexOf('event/report') >= 0), false, '埋点地址被当成了聊天请求：' + keys.join(','));
   assert.equal(keys.some((k) => k.indexOf('chat/completion') >= 0), true, '聊天地址没被识别：' + keys.join(','));
+});
+
+test('hook：chat2-api 的会话辅助接口不能因域名含 chat 被当成聊天接口', () => {
+  const src = W.buildHookSource();
+  const win = {
+    fetch: function () {
+      return Promise.resolve({
+        status: 200,
+        headers: { get: function () { return ''; } },
+        clone: function () { return { body: null, text: function () { return Promise.resolve(''); } }; }
+      });
+    },
+    dispatchEvent: function () {}
+  };
+  function XHR() {}
+  XHR.prototype = { open: function () {}, send: function () {} };
+  const fn = new Function('window', 'location', 'XMLHttpRequest', 'TextDecoder', 'CustomEvent', 'return ' + src);
+  fn(win, { href: 'https://www.qianwen.com/chat/x' }, XHR, function () {}, function () {});
+  win.fetch('https://chat2-api.qianwen.com/api/v1/session/read?biz_id=ai_qwen&chat_client=h5', { method: 'POST' });
+  win.fetch('https://chat2.qianwen.com/api/v2/chat?biz_id=ai_qwen&chat_client=h5', { method: 'POST' });
+  const keys = Object.keys(win.__mbWebChat.bufs);
+  assert.equal(keys.some((k) => k.indexOf('/session/read') >= 0), false, '会话接口被当成了聊天请求：' + keys.join(','));
+  assert.equal(keys.some((k) => k.indexOf('/api/v2/chat?') >= 0), true, '真正的聊天接口没被识别：' + keys.join(','));
 });
 
 test('pickPayloadText：带 fragments 路径的 APPEND 片段是正文（不能丢）', () => {

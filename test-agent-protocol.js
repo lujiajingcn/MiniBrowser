@@ -238,6 +238,10 @@ test('网页端：buildWebToolPrompt 带上工具清单与协议', () => {
   assert.ok(p.includes('search_web'));
   assert.ok(p.includes('save_text_clip'));
   assert.ok(p.includes('[工具结果]'));
+  // 千问实测会反问「需要我…吗」而不动手，提示词必须明确禁止反问。
+  assert.ok(p.includes('不要反问用户'));
+  // 用户已要求保存时，不能只输出总结再追问是否保存。
+  assert.ok(p.includes('不要先给内容再追问是否保存'));
 });
 
 test('网页端：formatWebToolResults 拼出可回传的结果文本', () => {

@@ -1112,10 +1112,12 @@
   const WEB_TOOL_CORRECT_LIMIT = 2;
   // 模型说「已保存」但一个写入工具都没跑时的纠正语：多半是用了网页自带的文件生成 / 办公技能，
   // 文件只存在于网页那边，工作区里什么都没有。
+  // 也覆盖另一种失败形态：千问被网页自带的搜索/办公技能带偏，只给总结并反问
+  // 「需要我保存到工作区吗？」——用户已经明确要求保存，不能再等一个不会来的回复。
   const WEB_FILE_CORRECTION = '（上一条回复没有调用本机工具，文件并没有保存到工作区。'
-    + '网页自带的文件生成 / 办公 / 下载卡片功能在这里不可用。'
-    + '要保存文件，只输出一个 minibrowser_tool 代码块（name 填 write_file，arguments 里给 path 和 content），'
-    + '然后停下等待工具结果。）';
+    + '用户已经明确要求保存，不要再反问「需要我…吗」或等待确认；网页自带的搜索 / 文件生成 / 办公 / 下载卡片功能在这里不可用，也不要使用它们或猜测当前页面内容。'
+    + '如果上下文中还没有当前页面正文，先调用 read_current_page；拿到结果后只输出一个 minibrowser_tool 代码块'
+    + '（name 填 write_file，arguments 里给 path 和 content），然后停下等待工具结果。）';
 
   /**
    * 判断回复是不是「网页自带动作」的标签，而不是最终回答或工具调用。
@@ -1163,8 +1165,9 @@
       } catch (_) { prompt = ''; }
     }
 
-    // 用户这次是不是要「保存成文件」；用来识别「模型说已完成、其实一个写入工具都没跑」。
-    const wantsFile = /保存|存为|存成|写入|导出/.test(text) && /文件|json|文档|表格/i.test(text);
+    // 用户这次是不是要「保存成文件」；用来识别没调用写入工具（谎报完成或只反问）。
+    const wantsFile = /保存|存为|存成|写入|导出/.test(text) &&
+      /文件|文档|表格|json|markdown|\.md\b|\.txt\b|\.csv\b|excel|ppt|word/i.test(text);
     let wroteFile = false;
 
     for (let round = 0; round < WEB_MAX_ROUNDS; round++) {
@@ -1226,10 +1229,15 @@
         // 用户要的是「保存成文件」，模型却说「已完成」，而本轮一个写入工具都没跑过：
         // 先纠正一次；纠正完还是这样，就必须明说文件没保存，不能让用户以为存好了。
         const claimsSaved = /已完成|已保存|已生成|保存成功|已写入/.test(reply) &&
-          /文件|json|文档|表格/i.test(reply);
-        if (wantsFile && !wroteFile && claimsSaved && round < WEB_TOOL_CORRECT_LIMIT) {
+          /文件|json|markdown|文档|表格/i.test(reply);
+        // 关键：不能只在「模型声称已保存」时才纠正。
+        // 千问常只回一句「需要我把这份总结保存到工作区吗？」——既没保存，也没声称完成；
+        // 如果因此跳过纠正，就只剩一句红字提醒，用户的任务实际没有执行。
+        if (wantsFile && !wroteFile && round < WEB_TOOL_CORRECT_LIMIT) {
           question = text + '\n\n' + WEB_FILE_CORRECTION;
-          note('模型没有调用写入工具，文件并未保存，已让它改用 write_file', 'muted');
+          note(claimsSaved
+            ? '模型没有调用写入工具，文件并未保存，已让它改用 write_file'
+            : '模型没有调用写入工具（只追问、未执行保存），已要求它直接调用 write_file', 'muted');
           continue;
         }
         if (wantsFile && !wroteFile) {

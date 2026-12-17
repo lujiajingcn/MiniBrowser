@@ -43,6 +43,7 @@
     "diag:agent-phase3": "electron --disable-gpu --no-sandbox diag-agent-phase3.js",
     "diag:agent-web": "electron --disable-gpu --no-sandbox diag-agent-web-login.js",
     "diag:agent-web-chat": "electron --disable-gpu --no-sandbox diag-agent-web-chat.js",
+    "diag:qwen-risk": "node start.js diag-qwen-risk.js",
     "diag:agent-web-tools": "electron --disable-gpu --no-sandbox diag-agent-web-tools.js",
     "diag:agent-web-tools-dom": "electron --disable-gpu --no-sandbox diag-agent-web-tools-dom.js",
     "test:anno": "node test-annotations.js",

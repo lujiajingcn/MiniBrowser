@@ -627,20 +627,61 @@ app.whenReady().then(() => {
   // 往网页端输入框「真实粘贴」一段文字。
   // 网页版聊天多是 React 受控组件，合成 input 事件常被忽略；
   // 走系统剪贴板 + 真实 Ctrl+V 按键事件（isTrusted=true）才稳。
-  ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text) => {
+  // mode='type' 时改走「输入法通道」：真实点击编辑器 → 全选已有内容 → insertText。
+  // 它产生 beforeinput(insertText, isTrusted)（Ctrl+V 是 insertFromPaste），
+  // beforeinput 驱动的编辑器（千问首页新版）只认这种输入 —— 粘贴与 execCommand
+  // 都只改 DOM、不改编辑器模型，发送按钮会一直禁用。
+  ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text, mode) => {
     const id = Number(webContentsId) || 0;
     const wc = webContents.fromId(id);
     if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
     const value = String(text == null ? '' : text);
     if (!value) return { ok: false, error: '内容为空' };
+    // 通道意图由渲染层通过 guest 侧标记传进来：preload 的 webviewPaste 桥只转发
+    // (webContentsId, text) 两个参数，多余的参数会被丢掉，所以不能在函数签名上传。
+    // 渲染层要 type 模式时会先写 window.__mbPasteMode='type'。
+    let how = String(mode || '');
+    if (!how) {
+      try {
+        how = String((await wc.executeJavaScript('(window.__mbPasteMode || "paste")', true)) || 'paste');
+      } catch (_) { how = 'paste'; }
+    }
     try {
-      clipboard.writeText(value);
       wc.focus();
+      // 粘贴前先补一个真实鼠标点击（isTrusted=true）。千问首页的新编辑器实测：
+      // 只做 JS focus() 时，Ctrl+V 的文字会进 DOM，但编辑器自己的模型收不到
+      // input 事件，发送按钮一直禁用（回车也没人理）。真实点击会走完整的
+      // pointer/mouse 流程，编辑器才会建立选区与监听。坐标由 guest 的
+      // prepare 模式记在 window.__mbEditorRect。
+      try {
+        const pt = await wc.executeJavaScript('(window.__mbEditorRect || null)', true);
+        if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+          await new Promise((resolve) => setTimeout(resolve, 120));
+        }
+      } catch (_) { /* 点不到就照常粘贴 */ }
+      if (how === 'type') {
+        // 全选编辑器现有内容再提交，避免和粘贴留下的文字叠加；
+        // 只在焦点确实在可编辑元素上时才动选区（点击没落进编辑器就什么也不做，
+        // insertText 对不可编辑元素同样不生效，不会破坏页面）。
+        try {
+          await wc.executeJavaScript(
+            '(function(){var e=document.activeElement;' +
+            'if(!e||!e.isContentEditable)return false;' +
+            'var s=getSelection();if(!s)return false;' +
+            'var r=document.createRange();r.selectNodeContents(e);' +
+            's.removeAllRanges();s.addRange(r);return true;})()', true);
+        } catch (_) { /* 忽略 */ }
+        await wc.insertText(value);
+        return { ok: true, via: 'type' };
+      }
+      clipboard.writeText(value);
       wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control' });
       wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
       wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
       wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control' });
-      return { ok: true };
+      return { ok: true, via: 'paste' };
     } catch (e) {
       return { ok: false, error: (e && e.message) || String(e) };
     }
@@ -679,6 +720,20 @@ app.whenReady().then(() => {
       return { ok: false, error: (e && e.message) || String(e) };
     }
   });
+
+  // 网页端「网络层证据」：渲染层的 fetch hook 只能证明「页面调了 fetch」，
+  // 分不出请求到底有没有出网、卡在连接还是等响应头。session 层旁路把千问域名的
+  // 真实请求按阶段记进 logs/web-net.log（只读，不改任何请求）——
+  // 「消息已发出但几分钟零响应」这类问题以这份日志为准。
+  // 实现在 web-net-tap.js：可被诊断脚本复用测试，且刻意不占用
+  // onBeforeSendHeaders / onHeadersReceived（video-sniff.js 已挂，同事件只留最后一个监听器）。
+  try {
+    require('./web-net-tap').installWebNetTap({
+      session: session.defaultSession,
+      fs, path,
+      dir: path.join(app.getPath('userData'), 'logs')
+    });
+  } catch (_) { /* 旁路记录失败不影响主流程 */ }
 
   ipcMain.handle('mb-open-local-file', openLocalFile);
   // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。

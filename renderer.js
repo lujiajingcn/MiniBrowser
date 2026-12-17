@@ -5638,6 +5638,11 @@ const WEB_CHAT_ACTION_GRACE_MS = 20000;  // 回复像「读取当前网页内容
 const WEB_ACTION_LABEL_RE = /^(读取|搜索|浏览|联网|查询|打开|访问|正在)[^\n]{0,24}$/;
 const WEB_CHAT_READY_MS = 25000;      // 等网页端首屏加载/SPA 水合
 const WEB_CHAT_NO_POST_MS = 45000;   // 页面一条请求都没发、也没有新回答：判死，不再干等 4 分钟
+// 聊天请求已经发出、但连响应头都拿不到（hook 里 status 一直是 null）时判「接口被挂起」。
+// 千问网关对可疑请求不回 4xx，而是把连接晾着 —— 表现和「模型思考很久」很像，
+// 区别是后者页面会进入生成态。不早点判死，每轮都要白等满 4 分钟。
+const WEB_CHAT_HANG_MS = 45000;
+const WEB_CHAT_HANG_PROBE_MS = 3000; // 挂起探测的最小间隔：别每 900ms 都去读一次页面
 const webChatSessions = new Map();    // providerId -> { provider, wv, ready, error, aborted }
 let lastWebSendMeta = null;            // 最近一次发送实际走的通道，随快照一起落盘（排查用）
 
@@ -5884,6 +5889,7 @@ async function webChatFill(sess, providerId, text) {
   if (!prep || prep.__timeout || !prep.ok) {
     throw new Error((prep && prep.error) || '网页端未找到输入框（页面结构可能已变化）');
   }
+  let via = 'fill';
   let pasted = false;
   if (window.electronAPI && window.electronAPI.webviewPaste && typeof sess.wv.getWebContentsId === 'function') {
     try {
@@ -5903,13 +5909,54 @@ async function webChatFill(sess, providerId, text) {
     const check = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
     const got = String((check && check.value) || '');
     const head = String(text || '').slice(0, 24);
-    if (got && head && got.indexOf(head) >= 0) return { ok: true, via: 'paste' };
+    if (got && head && got.indexOf(head) >= 0) via = 'paste';
   }
-  const filled = await webExec(sess.wv, P.buildFillScript(providerId, text), 8000);
-  if (!filled || filled.__timeout || !filled.ok) {
-    throw new Error('网页端输入框写入失败');
+  if (via !== 'paste') {
+    // 粘贴没落地：兜底填值。contenteditable 富文本编辑器用 execCommand 走编辑器认的
+    // beforeinput/input 通道；普通输入框走原生 setter + input 事件。
+    const filled = await webExec(sess.wv, P.buildFillScript(providerId, text), 8000);
+    if (!filled || filled.__timeout || !filled.ok) {
+      throw new Error('网页端输入框写入失败');
+    }
   }
-  return { ok: true, via: 'fill' };
+  // 「DOM 里有字、编辑器模型却是空的」修复阶梯（千问首页新编辑器的病灶）：
+  //  1) execCommand 重填最多两轮 —— 有的框架只是水合慢，第二轮就认下；
+  //  2) 仍禁用 → 输入法通道（insertText）。浏览器实测 execCommand 只产生 input
+  //     事件、没有 beforeinput，beforeinput 驱动的编辑器（千问首页）把这种输入
+  //     整个丢掉；insertText 发的是和真实打字一致的 beforeinput(insertText,
+  //     isTrusted)，是这类编辑器唯一认的通道。
+  // 通道意图经 guest 标记传给主进程：preload 的 webviewPaste 桥只转发两个参数，
+  // 多余的 mode 参数会被丢掉，所以不能在函数签名上传。
+  let ready = null;
+  try {
+    ready = await webExec(sess.wv, P.buildReadyScript(providerId), 5000);
+    for (let i = 0; ready && ready.ok && ready.hasText && ready.buttonDisabled && i < 2; i++) {
+      await webExec(sess.wv, P.buildFillScript(providerId, text), 8000);
+      await webSleep(i === 0 ? 250 : 1200);
+      ready = await webExec(sess.wv, P.buildReadyScript(providerId), 5000);
+    }
+    if (ready && ready.ok && ready.hasText && ready.buttonDisabled &&
+        window.electronAPI && window.electronAPI.webviewPaste &&
+        typeof sess.wv.getWebContentsId === 'function') {
+      try {
+        await webExec(sess.wv, "window.__mbPasteMode='type'", 3000);
+        const tr = await Promise.race([
+          window.electronAPI.webviewPaste(sess.wv.getWebContentsId(), text),
+          new Promise((resolve) => { setTimeout(() => resolve(null), 8000); })
+        ]);
+        if (tr && tr.ok) {
+          await webSleep(300);
+          ready = await webExec(sess.wv, P.buildReadyScript(providerId), 5000);
+        }
+      } catch (e) { /* type 通道失败不阻断，按原流程发送 */ }
+      try { await webExec(sess.wv, "window.__mbPasteMode=''", 2000); } catch (e) { /* 忽略 */ }
+    }
+  } catch (e) { /* 就绪检测失败不阻断，按原流程发送 */ }
+  return {
+    ok: true,
+    via,
+    buttonDisabled: !!(ready && ready.ok && ready.hasText && ready.buttonDisabled)
+  };
 }
 
 /**
@@ -5937,6 +5984,10 @@ function webPageSnapshotFn(cfg) {
       ph = n.getAttribute('placeholder') || n.getAttribute('data-placeholder') || '';
       aria = n.getAttribute('aria-label') || '';
     } catch (e) { /* 忽略 */ }
+    // 占位符被渲染成真实文本节点的编辑器（千问）：空编辑器会读出「向千问提问」，
+    // 剥掉零宽字符后若正好等于占位符，就按空内容记录，否则快照永远显示「有内容」。
+    var btext = String(n.textContent || '').replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, '');
+    if (ph && btext.trim() === String(ph).trim()) btext = '';
     return {
       tag: String(n.tagName || ''),
       placeholder: String(ph || ''),
@@ -5945,7 +5996,7 @@ function webPageSnapshotFn(cfg) {
       editable: !!n.isContentEditable,
       disabled: !!n.disabled,
       visible: vis(n),
-      text: String(n.textContent || '').slice(0, 80),
+      text: btext.slice(0, 80),
       value: (n.tagName === 'TEXTAREA' || n.tagName === 'INPUT') ? String(n.value || '').slice(0, 80) : '',
       html: html
     };
@@ -6009,10 +6060,44 @@ function webPageSnapshotFn(cfg) {
   out.answers = answers;
   out.hookInstalled = !!(window.__mbWebChat && typeof window.__mbWebChat.reset === 'function');
   out.seen = (window.__mbWebChat && Array.isArray(window.__mbWebChat.seen)) ? window.__mbWebChat.seen.slice(0, 12) : [];
+  // 每个 POST 的下落（状态码 / 字节数 / 失败原因）：
+  // 区分「消息没发出去」和「发出去了但服务端一直没有回音」的唯一证据。
+  out.net = (window.__mbWebChat && Array.isArray(window.__mbWebChat.net))
+    ? window.__mbWebChat.net.slice(-12).map(function (r) {
+        return {
+          // 长一点：千问把签名参数（nonce/timestamp/sign）拼在 query 末尾，
+          // 截短了看不出「发出去的请求到底有没有签名」。
+          url: String((r && r.url) || '').slice(0, 600),
+          status: (r && r.status) || null,
+          bytes: (r && r.bytes) || 0,
+          ct: String((r && r.ct) || '').slice(0, 60),
+          err: String((r && r.err) || ''),
+          at: (r && r.at) || 0
+        };
+      })
+    : [];
   var bodyText = '';
   try { bodyText = String((document.body && document.body.innerText) || '').slice(0, 6000); } catch (e) { bodyText = ''; }
   out.bodyLen = bodyText.length;
   out.hasStopButton = /停止生成|停止回答|中止生成/.test(bodyText);
+  // 风控证据：网络 hook 看到的结构化响应 + 页面里真实出现的滑块/验证码。
+  // 只有「发出去没回复」时这些字段能区分模型慢、接口挂起与安全验证。
+  var riskRec = (window.__mbWebChat && window.__mbWebChat.risk) || null;
+  out.risk = (riskRec && riskRec.blocked) ? {
+    blocked: true,
+    code: String(riskRec.code || ''),
+    reason: String(riskRec.reason || '').slice(0, 200),
+    status: Number(riskRec.status) || 0,
+    at: Number(riskRec.at) || 0
+  } : null;
+  var captchaNow = false;
+  try {
+    captchaNow = !!document.querySelector(
+      'iframe[src*="_____tmd_____"],iframe[src*="action=captcha"],[id="nocaptcha"],[class*="baxia-punish"]'
+    );
+  } catch (e) { captchaNow = false; }
+  if (!captchaNow) captchaNow = /请按住滑块|向右滑动验证|拖动下方滑块完成验证/.test(bodyText);
+  out.captcha = captchaNow;
 
   // —— 发送环节专项：定位「按钮没点中」还是「回车没送到输入框」——
   var inputEl = null;
@@ -6143,9 +6228,49 @@ function describeSendFailure(snap) {
   } else if (Array.isArray(snap.seen) && !snap.seen.length) {
     parts.push('页面没有发出任何 POST 请求');
   }
+  // POST 的下落比 URL 列表有用得多：status=null 说明发出后服务端一直没回音
+  // （挂起 / 风控黑洞），有 status 才能看出被拒了（4xx/5xx）还是正常返回。
+  const net = Array.isArray(snap.net) ? snap.net : [];
+  if (net.length) {
+    const fates = net.slice(-4).map((r) => {
+      const short = String(r.url || '').replace(/^https?:\/\/[^/]+/i, '').slice(0, 60) || '(相对路径)';
+      if (r.err) return short + ' → 失败(' + r.err + ')';
+      if (r.status) return short + ' → HTTP ' + r.status + (r.bytes ? '，' + r.bytes + ' 字节' : '');
+      return short + ' → 发出后无响应（' +
+        Math.max(1, Math.round((Date.now() - (r.at || Date.now())) / 1000)) + ' 秒）';
+    });
+    parts.push('POST 下落：' + fates.join(' ; '));
+    // 千问的聊天接口要求请求带本地安全 SDK 生成的签名参数（nonce/timestamp/sign）。
+    // 签名失败时前端不报错，照样把未签名的请求发出去 —— 网关对这类请求不是回 4xx，
+    // 而是把连接挂起（表现就是「发出后无响应」）。这条判断把两种病分开。
+    // 必须用精确的聊天接口判定：千问首页的辅助接口（assistant/api/main/chat/effect/
+    // helper/get）也带 /chat，用宽泛匹配会把它们误判成「未签名的聊天请求」。
+    const P2 = webProviders();
+    const isChatApi = P2 && typeof P2.isChatApiUrl === 'function' ? P2.isChatApiUrl : null;
+    const unsigned = !isChatApi ? [] : net.filter((r) => {
+      const u = String((r && r.url) || '');
+      return /qianwen\.com|qwen\.com/i.test(u) && isChatApi(u) &&
+        !/[?&](nonce|timestamp|sign)=/.test(u);
+    });
+    if (unsigned.length) {
+      parts.push('聊天请求没带签名参数（本地安全 SDK 没完成签名），网关多半会把这种请求挂起');
+    }
+  }
+  if (snap.risk && snap.risk.blocked) {
+    parts.push('网页端要求安全验证（滑块/验证码）' +
+      (snap.risk.reason ? '：' + snap.risk.reason : '') + '，本次消息没有送达模型');
+  } else if (snap.captcha) {
+    parts.push('页面出现滑块/验证码验证框');
+  }
   const meta = snap.sendMeta || {};
   if (meta.via === 'enter') {
-    parts.push('发送脚本没找到发送按钮，只发了合成回车（富文本编辑器通常不认）');
+    // 「按钮找到了但被禁用」和「根本没有发送按钮」是两种病：前者是编辑器没认下文字，
+    // 后者是选择器过期。sendProbe 里带着匹配到的按钮的禁用态，能分开。
+    const probe = Array.isArray(snap.sendProbe) ? snap.sendProbe : [];
+    const disabledBtn = probe.some((b) => b && b.matched && b.disabled);
+    parts.push(disabledBtn
+      ? '发送按钮被禁用（页面没认下输入框里的文字），只发了合成回车'
+      : '发送脚本没找到发送按钮，只发了合成回车（富文本编辑器通常不认）');
   } else if (meta.via === 'button') {
     parts.push('已点击发送按钮');
   }
@@ -6239,7 +6364,7 @@ async function webChatSend(providerId, question, handlers) {
   } catch (e) {
     baseline = '';
   }
-  await webChatFill(sess, providerId, question);
+  const fillRes = await webChatFill(sess, providerId, question);
   const sent = await webExec(sess.wv, P.buildSendScript(providerId, question), 12000);
   if (!sent || sent.__timeout) throw new Error('网页端发送超时（页面可能未加载完成或被拦截）');
   if (!sent.ok) throw new Error((sent && sent.error) || '网页端发送失败');
@@ -6251,6 +6376,10 @@ async function webChatSend(providerId, question, handlers) {
   const sendMeta = {
     via: String((sent && sent.via) || ''),
     buttonDisabled: !!(sent && sent.buttonDisabled),
+    // 填充通道与「编辑器认没认下」：快照里能直接看出走到哪一环
+    // （paste=真实粘贴 / fill=execCommand 兜底 / 自救会覆盖这里）。
+    fillVia: String((fillRes && fillRes.via) || ''),
+    fillButtonDisabled: !!(fillRes && fillRes.buttonDisabled),
     submitted: true,
     keySent: false,
     keyOk: null
@@ -6278,7 +6407,7 @@ async function webChatSend(providerId, question, handlers) {
     } catch (e) { submitted = true; }
   }
   // 注意：不能因为「输入框里还留着文字」就立刻判死 —— 有的网页发出去后输入框并不清空，
-  // 那样会把正常对话误杀。是否真的没发出去，交给下面轮询里的「页面有没有发出请求」判断。
+  // 那样会把正常对话误杀。是否真的没发出去，交给下面轮询里的请求 / 生成态证据判断。
   // 发送尝试完立刻留一份真实页面快照：输入框里还有没有字、发送按钮是不是还禁用、
   // hook 到底装没装上。失败时只看结果猜不出原因。
   sendMeta.submitted = submitted;
@@ -6291,6 +6420,9 @@ async function webChatSend(providerId, question, handlers) {
   let stable = 0;
   let finishedAt = 0;      // 最近一次「流已结束」的时刻
   let hasNewAnswer = false; // 本轮是否已经出现过与基线不同的新回答
+  let hangProbedAt = 0;    // 上次做「接口挂起」探测的时刻
+  let lastRescueAt = 0;    // 上次「没发出去」自救的时刻
+  let rescueCount = 0;     // 已自救次数（上限 2，避免空转）
   const started = Date.now();
   while (Date.now() - started < WEB_CHAT_TIMEOUT_MS) {
     await webSleep(WEB_CHAT_POLL_MS);
@@ -6302,14 +6434,21 @@ async function webChatSend(providerId, question, handlers) {
     let text = '';
     let streamFinished = false; // hook 明确收到流结束（强信号）
     let domIdle = false;        // DOM 说没有「停止生成」按钮（弱信号）
+    let riskNow = null;         // 风控/滑块验证：本轮没有真正到达模型
     try {
-      const cap = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.last) || null)', 5000);
-      if (cap && !cap.__timeout && cap.text) {
-        text = String(cap.text || '');
-        streamFinished = !!cap.finished;
+      const st = await webExec(sess.wv,
+        '((window.__mbWebChat && {last:window.__mbWebChat.last||null,risk:window.__mbWebChat.risk||null}) || null)',
+        5000);
+      if (st && !st.__timeout) {
+        if (st.risk && st.risk.blocked) riskNow = st.risk;
+        const cap = st.last;
+        if (cap && cap.text) {
+          text = String(cap.text || '');
+          streamFinished = !!cap.finished;
+        }
       }
     } catch (e) { /* 忽略 */ }
-    if (!text) {
+    if (!text && !riskNow) {
       // 兜底：从 DOM 读。
       let r = null;
       try {
@@ -6318,8 +6457,36 @@ async function webChatSend(providerId, question, handlers) {
       } catch (e) {
         r = null;
       }
-      text = String((r && r.text) || '');
-      domIdle = !!(r && !r.generating);
+      if (r && r.captcha) {
+        // 千问风控时 XHR 可能被安全 SDK 接管，fetch/XHR hook 看不到响应也拿不到
+        // state.risk；页面里的滑块 iframe 是最早、最可靠的信号。
+        riskNow = {
+          blocked: true,
+          code: 'BAXIA_CAPTCHA',
+          reason: '页面出现滑块/验证码验证框',
+          at: Date.now(),
+          status: 0
+        };
+      } else {
+        text = String((r && r.text) || '');
+        domIdle = !!(r && !r.generating);
+      }
+    }
+    if (riskNow) {
+      // 这不是模型慢，也不是接口挂起，而是服务端用 HTTP 200 返回了风控拦截。
+      // 立刻收场并说明原因：再等 4 分钟、刷新隐藏页重发都会反复撞风控。
+      const snap = await collectWebSnapshot(sess, providerId, question, 'risk');
+      if (handlers.onEnd) handlers.onEnd('risk');
+      const label = String(provider.label || providerId).replace(/（[^）]*）/g, '').trim() || String(providerId);
+      const why = String(riskNow.reason || '').trim();
+      const err = new Error(
+        label + '网页端要求安全验证（滑块/验证码），本次消息没有送出，不是接口无响应。' +
+        (why ? '服务端原因：' + why + '。' : '') +
+        '请不要连续重试：稍等几分钟后再试，或点设置里的「打开网页登录」，在可见的' + label + '页面完成滑块验证。'
+      );
+      err.webRisk = riskNow;
+      err.webRiskSnapshot = snap;
+      throw err;
     }
     if (text && text !== last) {
       // 文本变了：可能是新回答开始出现，也可能只是页面重新渲染了一遍。
@@ -6334,6 +6501,81 @@ async function webChatSend(providerId, question, handlers) {
       // 连续多轮文本不变 → 生成结束。
       stable++;
     }
+    // 「一条聊天请求都没出网 + 输入框有字但发送按钮仍禁用」：首页编辑器水合慢时，
+    // 第一次粘贴/填字可能没被框架认下（DOM 有字、编辑器模型为空、按钮灰着）。
+    // 判死前给两次自救：重新走 ready 检测 → execCommand 重填 → 再点一次发送。
+    if (!hasNewAnswer && hooked && rescueCount < 2 &&
+        Date.now() - started > 8000 && Date.now() - lastRescueAt > 6000) {
+      lastRescueAt = Date.now();
+      let netNow = [];
+      try {
+        const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.net) || [])', 5000);
+        if (Array.isArray(s)) netNow = s;
+      } catch (e) { /* 忽略 */ }
+      // 只要已经有一条聊天请求出网（哪怕被挂起），就不能再点一次发送 —— 会重复提问。
+      // 必须用精确的聊天接口判定：千问首页的辅助接口（member/level/query?chat_client、
+      // assistant/api/main/chat/effect/helper/get）都带 chat 字样，宽泛匹配会把
+      // 自救永久卡死在「请求已出网」上（12-17 实测：自救一次都没跑过）。
+      const chatOut = netNow.filter((r) => P.isChatApiUrl(String((r && r.url) || '')));
+      if (chatOut.length) {
+        rescueCount = 2;
+      } else {
+        let ready = null;
+        try { ready = await webExec(sess.wv, P.buildReadyScript(providerId), 5000); } catch (e) { ready = null; }
+        if (ready && ready.ok && ready.hasText && ready.buttonDisabled) {
+          rescueCount++;
+          try {
+            // 自救要走完整通道（真实点击 + 粘贴 + execCommand + insertText），
+            // 单发 execCommand 重填救不了千问首页的编辑器（12-16/17 两轮实测）。
+            const fr = await webChatFill(sess, providerId, question);
+            sendMeta.fillVia = String((fr && fr.via) || '');
+            sendMeta.fillButtonDisabled = !!(fr && fr.buttonDisabled);
+            await webSleep(150);
+            const again = await webExec(sess.wv, P.buildSendScript(providerId, question), 12000);
+            if (again && again.ok && !again.__timeout) {
+              // 发送通道变了就更新证据：错误信息里能看出自救过几次、最后走的哪条路。
+              sendMeta.via = String(again.via || '');
+              sendMeta.buttonDisabled = !!(again.buttonDisabled);
+              sendMeta.rescue = rescueCount;
+              lastWebSendMeta = sendMeta;
+            }
+          } catch (e) { /* 自救失败，交给后面的判死 */ }
+        } else {
+          // 按钮已点亮 / 输入框没字：不是这种病，交给正常判死。
+          rescueCount = 2;
+        }
+      }
+    }
+    // 接口被服务端挂起：聊天请求发出去 45 秒连响应头都没有（status 一直是 null），
+    // 页面又没进入生成态。这是「网关把请求晾着」，不是模型慢，干等 4 分钟没有意义。
+    // 交给上层刷新隐藏页重发一次 —— 新文档会重新走一遍安全 SDK 初始化与签名。
+    if (!hasNewAnswer && Date.now() - started > WEB_CHAT_HANG_MS &&
+        Date.now() - hangProbedAt > WEB_CHAT_HANG_PROBE_MS) {
+      hangProbedAt = Date.now();
+      let netNow = [];
+      try {
+        const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.net) || [])', 5000);
+        if (Array.isArray(s)) netNow = s;
+      } catch (e) { /* 忽略 */ }
+      // 只盯聊天接口：埋点 / 心跳接口挂起不影响对话，不能据此判死。
+      // 用精确的聊天接口判定，宽泛的 /chat|completion/ 会命中千问的辅助接口。
+      const stuck = netNow.filter((r) => r && !r.status && !r.err && r.at &&
+        (Date.now() - r.at) >= WEB_CHAT_HANG_MS && P.isChatApiUrl(String((r && r.url) || '')));
+      if (stuck.length) {
+        let generating = false;
+        try {
+          const rr = await webExec(sess.wv, P.buildReadScript(providerId, question), 8000);
+          generating = !!(rr && !rr.__timeout && rr.generating);
+        } catch (e) { generating = false; }
+        if (!generating) {
+          const snap = await collectWebSnapshot(sess, providerId, question, 'hang');
+          if (handlers.onEnd) handlers.onEnd('hang');
+          const err = new Error('网页端没有返回新回答（' + describeSendFailure(snap) + '）');
+          err.webHang = true;
+          throw err;
+        }
+      }
+    }
     // 页面一条请求都没发、也没有任何新回答：消息肯定没送出去，不必再干等 4 分钟。
     // hook 记录的是本轮所有 POST（不只是聊天接口），一条都没有就说明页面压根没提交。
     if (hooked && !hasNewAnswer && Date.now() - started > WEB_CHAT_NO_POST_MS) {
@@ -6342,10 +6584,31 @@ async function webChatSend(providerId, question, handlers) {
         const s = await webExec(sess.wv, '((window.__mbWebChat && window.__mbWebChat.seen) || [])', 5000);
         if (Array.isArray(s)) seenNow = s;
       } catch (e) { /* 忽略 */ }
-      if (!seenNow.length) {
+      // Kimi 这类站点永远有埋点 POST，seen 不会空，上面的判断救不了它；
+      // 但「输入框里还留着我们发的内容 + 页面没有在生成」同样能证明消息没发出去。
+      let dead = !seenNow.length;
+      if (!dead) {
+        let inputLeft = false;
+        let generating = false;
+        try {
+          const leftNow = await webExec(sess.wv, P.buildInputValueScript(providerId), 5000);
+          inputLeft = String((leftNow && leftNow.value) || '').trim().length > 0;
+        } catch (e) { inputLeft = false; }
+        if (inputLeft) {
+          try {
+            const r = await webExec(sess.wv, P.buildReadScript(providerId, question), 8000);
+            generating = !!(r && !r.__timeout && r.generating);
+          } catch (e) { generating = false; }
+        }
+        dead = inputLeft && !generating;
+      }
+      if (dead) {
         const snap = await collectWebSnapshot(sess, providerId, question, 'no-post');
         if (handlers.onEnd) handlers.onEnd('no-post');
-        throw new Error('网页端没有返回新回答（页面 45 秒内没有发出任何 POST 请求；' + describeSendFailure(snap) + '）');
+        const why = seenNow.length
+          ? '输入框里还留着要发送的内容，且页面没有在生成'
+          : '页面 45 秒内没有发出任何 POST 请求';
+        throw new Error('网页端没有返回新回答（消息没发出去：' + why + '；' + describeSendFailure(snap) + '）');
       }
     }
 
@@ -6394,14 +6657,50 @@ async function webChatSend(providerId, question, handlers) {
     const why = !hooked
       ? '网络 hook 未装上，无法确认消息是否发出'
       : (submitted ? '消息已发出，但没抓到回复' : '输入框里还留着文字，多半没发出去');
-    const detail = seen.length
-      ? ('；本轮 POST：' + seen.slice(-4).join(' , '))
-      : (hooked ? '；没有捕获到任何 POST 请求' : '');
+    // 快照里有 POST 下落（状态码 / 无响应秒数）时就不必再罗列原始 URL：
+    // 那串 query 又长又看不出结果，「POST 下落」一行才是人能读的。
+    const netRecs = Array.isArray(snap.net) ? snap.net : [];
+    const detail = netRecs.length
+      ? ''
+      : (seen.length
+        ? ('；本轮 POST：' + seen.slice(-4).join(' , '))
+        : (hooked ? '；没有捕获到任何 POST 请求' : ''));
     throw new Error('网页端没有返回新回答（' + why + detail +
       (rawHead ? '；原始负载开头：' + rawHead : '') + '；' + describeSendFailure(snap) + '）');
   }
   if (handlers.onTimeout) handlers.onTimeout(last);
   return last;
+}
+
+/**
+ * 带一次自愈的发送。
+ * 千问网关偶发把聊天请求挂起（发出后连响应头都拿不到，45 秒零响应）：
+ * 这种状态下页面本身多半已经坏了（安全 SDK 没完成签名 / 长连接被黑洞），
+ * 原地继续等没有意义。刷新隐藏页换一个新文档重发一次，新文档会重新走
+ * 一遍安全 SDK 初始化与签名，这也是「第一轮失败的请求，重开页面后能发出去」的原因。
+ * 只对「接口挂起」重试，且只重试一次 —— 其它失败重发只会放大问题。
+ */
+async function webChatSendRecovered(providerId, question, handlers) {
+  try {
+    return await webChatSend(providerId, question, handlers);
+  } catch (e) {
+    if (!e || !e.webHang) throw e;
+    const sess = webChatSessions.get(providerId);
+    if (!sess) throw e;
+    await reloadWebChatSession(sess);
+    if (!sess.ready) throw e;
+    try {
+      return await webChatSend(providerId, question, handlers);
+    } catch (e2) {
+      if (e2 && e2.webHang) {
+        e2.message = e2.message.replace(
+          '网页端没有返回新回答',
+          '网页端没有返回新回答（接口两次都把请求挂起，已自动刷新隐藏页重发过一次）'
+        );
+      }
+      throw e2;
+    }
+  }
 }
 window.mbAgentHost = {
   getContext: async () => {
@@ -6485,7 +6784,7 @@ window.mbAgentHost = {
     providers: () => (webProviders() ? webProviders().listProviders() : []),
     openLogin: (id) => webChatOpenLogin(id),
     probe: (id) => webChatProbe(id),
-    send: (id, question, handlers) => webChatSend(id, question, handlers || {}),
+    send: (id, question, handlers) => webChatSendRecovered(id, question, handlers || {}),
     abort: (id) => webChatAbort(id),
     logout: (id) => webChatLogout(id)
   },

@@ -9,17 +9,47 @@ const { app, BrowserWindow, ipcMain, webContents, clipboard } = require('electro
 
 // 诊断只加载 agent-core，不加载 main.js，这里按 main.js 的实现补上两个「真实输入」通道，
 // 否则渲染层拿不到 webviewPaste / webviewKey，千问形态的用例就走不到真实按键兜底。
-ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text) => {
+// 注意：mb-webview-paste 必须和 main.js 的同名 handler 保持一致（真实点击 + type 模式），
+// 否则诊断测出来的路径和真机不一致。
+ipcMain.handle('mb-webview-paste', async (_e, webContentsId, text, mode) => {
   const wc = webContents.fromId(Number(webContentsId) || 0);
   if (!wc || wc.isDestroyed()) return { ok: false, error: '目标页面不可用' };
+  const value = String(text == null ? '' : text);
+  if (!value) return { ok: false, error: '内容为空' };
+  let how = String(mode || '');
+  if (!how) {
+    try {
+      how = String((await wc.executeJavaScript('(window.__mbPasteMode || "paste")', true)) || 'paste');
+    } catch (_) { how = 'paste'; }
+  }
   try {
-    clipboard.writeText(String(text == null ? '' : text));
     wc.focus();
+    try {
+      const pt = await wc.executeJavaScript('(window.__mbEditorRect || null)', true);
+      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        wc.sendInputEvent({ type: 'mouseDown', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        wc.sendInputEvent({ type: 'mouseUp', x: pt.x, y: pt.y, button: 'left', clickCount: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      }
+    } catch (_) { /* 点不到就照常粘贴 */ }
+    if (how === 'type') {
+      try {
+        await wc.executeJavaScript(
+          '(function(){var e=document.activeElement;' +
+          'if(!e||!e.isContentEditable)return false;' +
+          'var s=getSelection();if(!s)return false;' +
+          'var r=document.createRange();r.selectNodeContents(e);' +
+          's.removeAllRanges();s.addRange(r);return true;})()', true);
+      } catch (_) { /* 忽略 */ }
+      await wc.insertText(value);
+      return { ok: true, via: 'type' };
+    }
+    clipboard.writeText(value);
     wc.sendInputEvent({ type: 'keyDown', keyCode: 'Control' });
     wc.sendInputEvent({ type: 'keyDown', keyCode: 'V', modifiers: ['control'] });
     wc.sendInputEvent({ type: 'keyUp', keyCode: 'V', modifiers: ['control'] });
     wc.sendInputEvent({ type: 'keyUp', keyCode: 'Control' });
-    return { ok: true };
+    return { ok: true, via: 'paste' };
   } catch (e) { return { ok: false, error: (e && e.message) || String(e) }; }
 });
 ipcMain.handle('mb-webview-key', async (_e, webContentsId, keyCode) => {
@@ -65,8 +95,9 @@ function finish(o) {
   setTimeout(() => app.exit(0), 300);
 }
 log('script loaded ' + new Date().toISOString());
-// H / I 两题要等「页面没有任何 POST」的提前报错（各约 50 秒），看门狗放宽到 5 分钟。
-setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 300000);
+// H / I / K 三题各要等约 50 秒的提前报错，L 还有一次完整发送 + M 的请求下落验证，
+// 看门狗放宽到 9 分钟（真出问题也要能报出来，而不是无声挂死）。
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 540000);
 
 const CHAT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock DeepSeek</title></head>
 <body>
@@ -204,6 +235,40 @@ const SILENT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Moc
   <\/script>
 </body></html>`;
 
+// Kimi 真机形态的「假发送」：点按钮会发一条埋点 POST（真机永远有遥测请求，seen 不会空），
+// 但消息根本没提交 —— 输入框一直留着文字，也不会出现停止按钮。
+// 验证埋点请求骗不过判死逻辑，仍要在 45 秒左右报「没发出去」，而不是干等 4 分钟。
+const KIMI_DEAD_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock Kimi 假发送</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" class="chat-input-editor" contenteditable="true" role="textbox"
+         data-placeholder="给 Kimi 发消息" style="width:600px;height:40px"></div>
+    <div id="send" class="send-button-container disabled" style="width:36px;height:36px"><svg width="16" height="16"></svg></div>
+  </div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    function refresh() {
+      btn.className = 'send-button-container' + (String(ed.textContent || '').trim() ? '' : ' disabled');
+    }
+    function fakeSend() {
+      var q = String(ed.textContent || '').trim();
+      if (!q) return;
+      // 只有埋点请求，没有真正的消息提交；输入框不清空，也没有 stop 态。
+      fetch('/track?from=mock', { method: 'POST' });
+      window.__fakeSent = (window.__fakeSent || 0) + 1;
+    }
+    ed.addEventListener('input', refresh);
+    ed.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' || e.shiftKey) return;
+      if (!e.isTrusted) return; // 真机忽略合成按键，这里也一样
+      fakeSend();
+    });
+    btn.addEventListener('click', function () { fakeSend(); });
+    refresh();
+  <\/script>
+</body></html>`;
+
 let statefulLoggedIn = false;
 const STATEFUL_LOGGED_OUT = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问（未登录）</title></head>
 <body>
@@ -213,13 +278,198 @@ const STATEFUL_LOGGED_OUT = `<!doctype html><html><head><meta charset="utf-8"><t
   <button title="登录">登录</button>
 </body></html>`;
 
+// 千问真机形态：占位符「\ufeff向千问提问」是编辑器里的一个真实文本节点。
+// 空编辑器也会被读成「有内容」——发出去之后被误判成「输入框里还留着文字、没发出去」。
+const QWEN_PH_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 千问（占位符）</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" contenteditable="true" role="textbox" data-placeholder="向千问提问" style="width:600px;height:40px"></div>
+    <button id="send" class="icon-btn send-button" disabled><svg width="16" height="16"></svg></button>
+  </div>
+  <div id="log"></div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    var model = '';
+    function realText() {
+      // 占位符是装饰，真实内容里不算数（真机就是这种行为）
+      var t = String(ed.textContent || '').replace(/[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g, '');
+      return t.replace('向千问提问', '');
+    }
+    function ensurePH() { if (!realText()) ed.textContent = '\\ufeff向千问提问'; }
+    function send() {
+      if (!model.trim()) return;
+      var box = document.createElement('div');
+      box.className = 'ds-markdown';
+      box.textContent = '收到：' + model;
+      document.getElementById('log').appendChild(box);
+      model = '';
+      ed.textContent = '';
+      ensurePH();
+      btn.disabled = true;
+    }
+    ed.addEventListener('input', function () {
+      model = realText();
+      btn.disabled = !model.trim();
+    });
+    btn.addEventListener('click', function () { send(); });
+    ensurePH();
+  <\/script>
+</body></html>`;
+
+// POST 下落证据页：点一下发三个请求 ——
+//   会员接口（query 带 chat_client=h5，800ms 后回 200）：绝不能被当成聊天接口污染 raw；
+//   真聊天接口 /api/v2/chat（带 query 立即回 SSE）：必须被识别并抓到回复；
+//   语音接口（永远不回）：net 里必须记成「发出后无响应（status=null）」。
+const HANG_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 请求下落</title></head>
+<body>
+  <button id="go">go</button>
+  <script>
+    document.getElementById('go').addEventListener('click', function () {
+      try { fetch('/api/member/level/query?chat_client=h5', { method: 'POST', body: 'a' }); } catch (e) {}
+      try { fetch('/api/v2/chat?biz_id=ai_qwen', { method: 'POST', body: 'b' }); } catch (e) {}
+      try { fetch('/api/web/v1/user/voice/helper/query?chat_client=h5', { method: 'POST', body: 'c' }); } catch (e) {}
+    });
+  <\/script>
+</body></html>`;
+
+// 接口被网关挂起的聊天页（千问真机故障形态）：点发送会真的发一条聊天 POST，
+// 但服务端永远不回（连响应头都拿不到）。页面会清空输入框 —— 所以「没发出去」的
+// 判死逻辑不会触发，必须靠「发出后 45 秒无响应头」这条新规则识别。
+const HANG_CHAT_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 挂起聊天</title></head>
+<body>
+  <div class="composer">
+    <textarea placeholder="给 DeepSeek 发消息" style="width:600px;height:60px"></textarea>
+    <button aria-label="发送" onclick="send()">发送</button>
+  </div>
+  <script>
+    function send() {
+      var ta = document.querySelector('textarea');
+      var q = ta.value;
+      ta.value = '';
+      try { fetch('/api/v2/chat/hang?biz_id=ai_qwen&chat_client=h5', { method: 'POST', body: q }); } catch (e) {}
+    }
+  <\/script>
+</body></html>`;
+
+// 固执首页页（千问首页新编辑器的真机故障形态)：第一次 input（真实粘贴）只进 DOM，
+// 「框架」不认 —— 发送按钮仍禁用；第二次 input（execCommand 重填）才点亮。
+// 验证 webChatFill 的 ready 检测 + 重填，以及发送轮询里的自救兜底。
+const STUBBORN_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 固执首页</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" contenteditable="true" role="textbox" data-placeholder="向千问提问" style="width:600px;height:40px"></div>
+    <button id="send" aria-label="发送消息" data-session-switch-target="send-query" disabled><svg width="16" height="16"></svg></button>
+  </div>
+  <div id="log"></div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    var inputs = 0;
+    var model = '';
+    function realText() {
+      var t = String(ed.textContent || '').replace(/[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g, '');
+      return t.replace('向千问提问', '');
+    }
+    function send() {
+      if (!model.trim()) return;
+      var box = document.createElement('div');
+      box.className = 'ds-markdown';
+      box.textContent = '收到：固执首页';
+      document.getElementById('log').appendChild(box);
+      model = '';
+      ed.textContent = '';
+      btn.disabled = true;
+      inputs = 0;
+      try { fetch('/api/v2/chat?biz_id=ai_qwen&chat_client=h5', { method: 'POST', body: 'go' }); } catch (e) {}
+    }
+    ed.addEventListener('input', function () {
+      inputs++;
+      model = realText();
+      if (inputs >= 2) btn.disabled = !model.trim();
+    });
+    btn.addEventListener('click', function () { send(); });
+  <\/script>
+</body></html>`;
+
+// 水合陷阱首页（千问首页新编辑器的真机故障形态，12-16/17 两轮实测复刻）：
+//  - 真实粘贴（beforeinput insertFromPaste）：框架整个丢掉 —— DOM 有字、模型为空；
+//  - execCommand('insertText')：浏览器实测只产生 input 事件、没有 beforeinput
+//    （见 inspect-input-events 微实验），beforeinput 驱动的框架同样不认 ——
+//    重填多少次按钮都禁用；
+//  - webContents.insertText（输入法通道）：beforeinput(insertText, isTrusted)，
+//    和真实打字一致 —— 框架认、按钮点亮。这是 fill 阶梯的最后一环。
+const HYDRATE_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Mock 水合陷阱首页</title></head>
+<body>
+  <div class="composer">
+    <div id="ed" contenteditable="true" role="textbox" data-placeholder="向千问提问" style="width:600px;height:40px"></div>
+    <button id="send" aria-label="发送消息" data-session-switch-target="send-query" disabled><svg width="16" height="16"></svg></button>
+  </div>
+  <div id="log"></div>
+  <script>
+    var ed = document.getElementById('ed');
+    var btn = document.getElementById('send');
+    var model = '';
+    function realText() {
+      var t = String(ed.textContent || '').replace(/[\\u200b\\u200c\\u200d\\u2060\\ufeff]/g, '');
+      return t.replace('向千问提问', '');
+    }
+    function send() {
+      if (!model.trim()) return;
+      var box = document.createElement('div');
+      box.className = 'ds-markdown';
+      box.textContent = '收到：水合首页';
+      document.getElementById('log').appendChild(box);
+      model = '';
+      ed.textContent = '';
+      btn.disabled = true;
+      try { fetch('/api/v2/chat?biz_id=ai_qwen&chat_client=h5', { method: 'POST', body: 'go' }); } catch (e) {}
+    }
+    ed.addEventListener('beforeinput', function (ev) {
+      if (ev.inputType === 'insertFromPaste') return;   // 框架丢掉粘贴：模型不动
+      if (ev.inputType === 'insertText') {
+        setTimeout(function () { model = realText(); btn.disabled = !model.trim(); }, 0);
+      }
+    });
+    btn.addEventListener('click', function () { send(); });
+  <\/script>
+</body></html>`;
+
 function startServer() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
+      // 接口路由必须放在页面名路由前面：'/api/v2/chat?biz_id=ai_qwen' 里含有 'qwen'，
+      // 先匹配页面名的话会被当成 qwen 页面返回 HTML（和千问真机 query 污染同款事故）。
+      if (req.url.indexOf('/api/member/') >= 0) {
+        // 故意慢于聊天接口：老代码里它的响应体会覆盖 state.raw（真机踩过的坑）
+        setTimeout(() => { res.setHeader('Content-Type', 'application/json'); res.end('{"ok":1,"voice_name":"沐阳"}'); }, 800);
+        return;
+      }
+      if (req.url.indexOf('/api/v2/chat/hang') >= 0) {
+        // 故意永不响应：模拟千问聊天接口被网关挂起（发出后连响应头都拿不到）。
+        // 必须放在 '/api/v2/chat' 分支前面，否则会被 SSE 路由抢先回掉。
+        return;
+      }
+      if (req.url.indexOf('/api/v2/chat') >= 0) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end('data: {"choices":[{"delta":{"content":"你好"}}]}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      if (req.url.indexOf('/api/web/v1/user/voice') >= 0) {
+        // 故意不回：模拟千问聊天接口发出后一直没有响应
+        return;
+      }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       if (req.url.indexOf('login') >= 0) res.end(LOGIN_PAGE);
       else if (req.url.indexOf('stateful') >= 0) res.end(statefulLoggedIn ? CHAT_PAGE : STATEFUL_LOGGED_OUT);
+      // 注意 qwenph 包含 qwen，必须放在 qwen 分支前面
+      else if (req.url.indexOf('qwenph') >= 0) res.end(QWEN_PH_PAGE);
       else if (req.url.indexOf('qwen') >= 0) res.end(QWEN_PAGE);
+      else if (req.url.indexOf('hangposts') >= 0) res.end(HANG_PAGE);
+      else if (req.url.indexOf('hangchat') >= 0) res.end(HANG_CHAT_PAGE);
+      else if (req.url.indexOf('stubborn') >= 0) res.end(STUBBORN_PAGE);
+      else if (req.url.indexOf('hydrate') >= 0) res.end(HYDRATE_PAGE);
+      else if (req.url.indexOf('kimidead') >= 0) res.end(KIMI_DEAD_PAGE);
       else if (req.url.indexOf('kimi') >= 0) res.end(KIMI_PAGE);
       else if (req.url.indexOf('nosend') >= 0) res.end(NOSEND_PAGE);
       else if (req.url.indexOf('silent') >= 0) res.end(SILENT_PAGE);
@@ -409,7 +659,8 @@ async function main() {
 
   // H. 发送按钮和回车都不做事（输入框一直留着文字）：必须报「没发出去」并且不等满 4 分钟。
   //    注意不能因为「输入框还留着文字」就立刻判死 —— 有的网页发出去后并不清空输入框，
-  //    那样会把正常对话误杀（基础用例 B 就是这种页面），所以判死只依据「页面有没有发出请求」。
+  //    那样会把正常对话误杀（基础用例 B 就是这种页面）。判死证据是「页面没有任何 POST」，
+  //    或者「输入框留着文字 + 页面没有在生成」（Kimi 这类总有埋点请求的站点，见用例 K）。
   await point(base + '/nosend.html');
   const tH = Date.now();
   const sent3 = await jsT("window.mbAgentHost.webChat.send('deepseek','发不出去测试',{})" +
@@ -441,6 +692,134 @@ async function main() {
     snapBody.indexOf('sendButtons') >= 0 && snapBody.indexOf('"inputs"') >= 0 &&
     snapBody.indexOf('allInputs') >= 0 && snapBody.indexOf('inputSelHits') >= 0,
     snapBody.slice(-240));
+
+  // K. Kimi 真机形态的「假发送」：页面有埋点 POST（seen 不会空），但消息没提交 ——
+  //    输入框留着我们的话、页面没有在生成。这种也必须提前报「没发出去」，
+  //    不能因为埋点请求就把判死条件整个跳过、干等 4 分钟。
+  await js("(function(){const p=window.MBWebProviders.listProviders().find(x=>x.id==='kimi');" +
+    "p.url=" + JSON.stringify(base + '/kimidead.html') + ";return !!p;})()");
+  const tK = Date.now();
+  const sent5 = await jsT("window.mbAgentHost.webChat.send('kimi','假发送测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 150000, 'Kimi 假发送');
+  const costK = Date.now() - tK;
+  log('step: Kimi 假发送 ' + JSON.stringify(sent5) + ' 耗时=' + costK);
+  check('Kimi 形态：埋点请求骗不过判死，没发出去照样提前报错',
+    !!(sent5 && sent5.ok === false && /没发出去/.test(String(sent5.error || '')) && costK < 120000),
+    JSON.stringify(sent5) + ' 耗时=' + costK);
+
+  // L. 千问真机形态：占位符「\ufeff向千问提问」是编辑器里的真实文本节点。
+  //    空编辑器必须被读成空（否则发送后永远误判「输入框里还留着文字、没发出去」）。
+  await point(base + '/qwenph.html');
+  // 把 deepseek 的隐藏页（上一用例停在 silent.html，kimi 的不动）导航到占位符页面。
+  await jsT("(async function(){for(const wv of document.querySelectorAll('webview.agent-hidden-webview')){" +
+    "try{const u=String(await wv.executeJavaScript('location.href',true));" +
+    "if(u.indexOf('kimi')<0){wv.src=" + JSON.stringify(base + '/qwenph.html') + ";return 'nav:' + u;}}catch(e){}}" +
+    "return 'not-found';})()", 15000, '导航到占位符页');
+  const readInputValue = "(async function(){const code=window.MBWebProviders.buildInputValueScript('deepseek');" +
+    "for(let i=0;i<15;i++){for(const wv of document.querySelectorAll('webview.agent-hidden-webview')){" +
+    "try{const u=String(await wv.executeJavaScript('location.href',true));" +
+    "if(u.indexOf('qwenph')>=0){const v=await wv.executeJavaScript(code,true);if(v&&v.ok)return v;}}catch(e){}}" +
+    "await new Promise(function(r){setTimeout(r,300);});}" +
+    "return {ok:false,error:'没有找到指向 qwenph 的隐藏页'};})()";
+  const phProbe = await jsT(readInputValue, 20000, '占位符读值');
+  log('step: 占位符读值 ' + JSON.stringify(phProbe));
+  check('千问占位符形态：空编辑器（只有占位符文本节点）读成空',
+    !!(phProbe && phProbe.ok === true && String(phProbe.value || '') === ''), JSON.stringify(phProbe));
+  const sentPH = await jsT("window.mbAgentHost.webChat.send('deepseek','占位符形态测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 120000, '占位符形态发送');
+  log('step: 占位符形态发送 ' + JSON.stringify(sentPH));
+  check('千问占位符形态：发送后输入框被读成空（不再误判没发出去）',
+    sentPH && sentPH.ok && String(sentPH.text || '').indexOf('占位符形态测试') >= 0,
+    JSON.stringify(sentPH).slice(0, 240));
+  const phProbe2 = await jsT(readInputValue, 20000, '发送后读值');
+  check('千问占位符形态：发送完成后再读仍是空（占位符不算内容）',
+    !!(phProbe2 && phProbe2.ok === true && String(phProbe2.value || '') === ''), JSON.stringify(phProbe2));
+
+  // M. hook 证据链（千问真机踩过的两个坑）：
+  //    1) query 带 chat_client=h5 的会员/语音接口不能被当成聊天接口污染 raw；
+  //    2) 每个 POST 的下落（状态码 / 无响应）必须记进 net，超时报错才有据可依。
+  const hookSrc = await js("window.MBWebProviders.buildHookSource()");
+  const hangWv = await jsT("(function(){var wv=document.createElement('webview');" +
+    "wv.className='webview agent-diag-webview';" +
+    "wv.style.cssText='position:absolute;left:0;top:0;width:900px;height:700px;';" +
+    "document.body.appendChild(wv);window.__diagWv=wv;" +
+    "wv.src=" + JSON.stringify(base + '/hangposts.html') + ";return 'created';})()", 10000, '建下落测试页');
+  await wait(1800);
+  const hangReady = await jsT("(async function(){var wv=window.__diagWv;if(!wv)return 'no-wv';" +
+    "for(var i=0;i<40;i++){try{var h=await wv.executeJavaScript('document.readyState',true);" +
+    "if(h==='complete')return 'ready';}catch(e){}await new Promise(function(r){setTimeout(r,250);});}return 'not-ready';})()",
+    20000, '下落页就绪');
+  const instHook = await jsT("window.__diagWv.executeJavaScript(" + JSON.stringify(hookSrc) + ", true).then(function(){return 'ok';}, function(e){return 'err:' + e;})", 8000, '注入hook');
+  log('step: 下落页 ' + JSON.stringify(hangReady) + ' hook=' + instHook);
+  await jsT("window.__diagWv.executeJavaScript('document.getElementById(\"go\").click(), 1', true)", 8000, '点go');
+  await wait(2200);
+  const netDump = await jsT("window.__diagWv.executeJavaScript('(function(){var s=window.__mbWebChat||{};return {net:(s.net||[]),raw:String(s.raw||\"\")};})()', true)", 8000, '读POST下落');
+  log('step: POST 下落 ' + JSON.stringify(netDump).slice(0, 600));
+  const netArr = netDump && Array.isArray(netDump.net) ? netDump.net : [];
+  const recOf = (frag) => netArr.find((r) => String(r.url || '').indexOf(frag) >= 0) || null;
+  const member = recOf('/api/member/');
+  const chatRec = recOf('/api/v2/chat');
+  const voice = recOf('/voice/');
+  check('POST 下落：正常返回的请求记录到状态码',
+    !!(member && member.status === 200), JSON.stringify(member));
+  check('POST 下落：一直没有响应的请求记成「无响应（status=null）」',
+    !!(voice && voice.status === null && !voice.err), JSON.stringify(voice));
+  check('POST 下落：真正的聊天接口被识别并抓到回复',
+    !!(chatRec && chatRec.status === 200 && netDump && String(netDump.raw || '').indexOf('你好') >= 0),
+    JSON.stringify({ chatRec, raw: String((netDump && netDump.raw) || '').slice(0, 80) }));
+  check('查询串不再把会员接口当成聊天接口（raw 不被覆盖）',
+    !!(netDump && String(netDump.raw || '').indexOf('voice_name') < 0 && String(netDump.raw || '').indexOf('你好') >= 0),
+    String((netDump && netDump.raw) || '').slice(0, 160));
+
+  // N. 接口被网关挂起（千问真机的核心故障形态）：聊天请求发出后连响应头都拿不到。
+  //    不能干等 4 分钟：约 45 秒判「接口挂起」，自动刷新隐藏页重发一次；
+  //    重发仍被挂起才报错，错误里必须带「发出后无响应」的 POST 下落和重发说明。
+  await point(base + '/hangchat.html');
+  const tN = Date.now();
+  const sentHang = await jsT("window.mbAgentHost.webChat.send('deepseek','挂起测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 220000, '接口挂起');
+  const costN = Date.now() - tN;
+  log('step: 接口挂起 ' + JSON.stringify(sentHang).slice(0, 400) + ' 耗时=' + costN);
+  check('接口挂起：约 45 秒识别，自动重发一次后报错（总耗时远小于两个 4 分钟）',
+    !!(sentHang && sentHang.ok === false && costN > 70000 && costN < 200000),
+    JSON.stringify(sentHang).slice(0, 240) + ' 耗时=' + costN);
+  check('接口挂起：报错带上「发出后无响应」的 POST 下落',
+    !!(sentHang && sentHang.ok === false && /发出后无响应/.test(String(sentHang.error || ''))),
+    JSON.stringify(sentHang).slice(0, 300));
+  check('接口挂起：报错说明已自动刷新隐藏页重发过一次',
+    !!(sentHang && sentHang.ok === false && /重发过一次/.test(String(sentHang.error || ''))),
+    JSON.stringify(sentHang).slice(0, 300));
+  let hangLog = '';
+  try { hangLog = fs.readFileSync(snapLog, 'utf8'); } catch (e) { hangLog = ''; }
+  check('接口挂起：落盘 stage=hang 快照（含 net 下落）',
+    hangLog.indexOf('"stage": "hang"') >= 0 && hangLog.indexOf('"net"') >= 0,
+    hangLog.slice(-200));
+
+  // O. 首页「固执编辑器」：第一次输入（真实粘贴）只进 DOM，框架不认、发送按钮禁着。
+  //    粘贴后的 ready 检测要用 execCommand 重填一次把它点亮；就算这步错过，
+  //    发送轮询里 8 秒后的自救也会补上。无论如何不能拖到 45 秒判死。
+  await point(base + '/stubborn.html');
+  const tO = Date.now();
+  const sentStub = await jsT("window.mbAgentHost.webChat.send('deepseek','固执首页测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 120000, '固执首页');
+  const costO = Date.now() - tO;
+  log('step: 固执首页 ' + JSON.stringify(sentStub).slice(0, 400) + ' 耗时=' + costO);
+  check('固执首页：粘贴没被框架认下时能自动重填并发出（远早于 45 秒判死）',
+    !!(sentStub && sentStub.ok === true && /你好|固执首页/.test(String(sentStub.text || '')) && costO < 40000),
+    JSON.stringify(sentStub).slice(0, 240) + ' 耗时=' + costO);
+
+  // P. 水合陷阱首页（12-17 真机故障的精确复刻）：粘贴被框架丢掉、execCommand 只有
+  //    input 没有 beforeinput 也不认，只有 insertText（输入法通道）能点亮发送按钮。
+  //    验证 fill 阶梯会自动升级到 type 通道，把这条真机死路走通。
+  await point(base + '/hydrate.html');
+  const tP = Date.now();
+  const sentHyd = await jsT("window.mbAgentHost.webChat.send('deepseek','水合陷阱测试',{})" +
+    ".then(t=>({ok:true,text:String(t||'')}), e=>({ok:false,error:String(e&&e.message||e)}))", 120000, '水合陷阱首页');
+  const costP = Date.now() - tP;
+  log('step: 水合陷阱首页 ' + JSON.stringify(sentHyd).slice(0, 400) + ' 耗时=' + costP);
+  check('水合陷阱首页：粘贴与 execCommand 都被丢掉时 insertText 通道能救回',
+    !!(sentHyd && sentHyd.ok === true && /你好|水合首页/.test(String(sentHyd.text || '')) && costP < 40000),
+    JSON.stringify(sentHyd).slice(0, 240) + ' 耗时=' + costP);
 
   try { server.close(); } catch (_) { /* ignore */ }
   finish(out);

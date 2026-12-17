@@ -395,6 +395,34 @@
       return false;
     }
 
+    // 页面里是否出现了风控滑块 / 验证码。
+    // 千问被风控时，原聊天请求的 Promise 可能永远不 settle（网络 hook 看不到响应），
+    // 但页面会立刻插入一个 chat2.qianwen.com/.../_____tmd_____/punish 的 iframe；
+    // 这条 DOM 证据是比「等 4 分钟抓不到回答」更早、也更可靠的判据。
+    function hasRiskChallenge() {
+      let frames = [];
+      try {
+        frames = Array.prototype.slice.call(document.querySelectorAll('iframe'));
+      } catch (e) { frames = []; }
+      for (let i = 0; i < frames.length; i++) {
+        let src = '';
+        try {
+          src = String((frames[i].getAttribute && frames[i].getAttribute('src')) || frames[i].src || '');
+        } catch (e) { src = ''; }
+        if (/_____tmd_____|action=captcha|baxia[^"']*punish/i.test(src)) return true;
+      }
+      let boxes = [];
+      try {
+        boxes = Array.prototype.slice.call(document.querySelectorAll(
+          '[id="nocaptcha"],[class*="baxia-punish"],[class*="nc-container"],[class*="captcha-slider"]'
+        ));
+      } catch (e) { boxes = []; }
+      for (const b of boxes) {
+        if (isVisible(b)) return true;
+      }
+      return false;
+    }
+
     function hasLoginEntry() {
       let nodes = [];
       try {
@@ -425,10 +453,22 @@
     }
 
     // 输入框里的文字（textarea 取 value，contenteditable 取 textContent）。
+    // 千问这类编辑器把占位符（「向千问提问」）渲染成真实文本节点，前面还垫一个
+    // 零宽字符（U+FEFF）：空编辑器因此被读成「有内容」，发送后被误判成
+    // 「输入框里还留着文字、没发出去」。这里剥掉零宽字符；剩下的若恰好是
+    // 占位符本身，也按空处理。
     function inputText(input) {
       if (!input) return '';
-      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') return String(input.value || '');
-      return String(input.textContent || '');
+      let t;
+      if (input.tagName === 'TEXTAREA' || input.tagName === 'INPUT') t = String(input.value || '');
+      else t = String(input.textContent || '');
+      t = t.replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, '');
+      let ph = '';
+      try {
+        ph = String(input.getAttribute('placeholder') || input.getAttribute('data-placeholder') || '');
+      } catch (e) { ph = ''; }
+      if (ph && t.trim() === ph.trim()) return '';
+      return t;
     }
 
     if (mode === 'prepare') {
@@ -436,6 +476,18 @@
       const input = findInput();
       if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
       try { input.focus(); } catch (e) { /* 忽略 */ }
+      // 记下输入框中心坐标：主进程粘贴前会先发一个真实鼠标点击（isTrusted），
+      // 把富文本编辑器「点活」——千问首页编辑器只做 JS focus 时，粘贴只进 DOM，
+      // 编辑器自己的模型收不到，发送按钮一直禁用。
+      try {
+        const r = input.getBoundingClientRect();
+        if (r && r.width >= 24 && r.height >= 12) {
+          window.__mbEditorRect = {
+            x: Math.round(r.left + r.width / 2),
+            y: Math.round(r.top + r.height / 2)
+          };
+        }
+      } catch (e) { /* 忽略 */ }
       return { ok: true, value: inputText(input) };
     }
 
@@ -471,6 +523,22 @@
       return { ok: true, value: inputText(input) };
     }
 
+    if (mode === 'ready') {
+      // 「DOM 里有字、页面框架却没认下」检测：发送按钮仍禁用就说明编辑器模型是空的
+      // （千问首页新编辑器、页面水合未完时都会这样——粘贴只改了 DOM，没人监听 input）。
+      const input = findInput();
+      if (!input) return { ok: false, error: '网页端未找到输入框（页面结构可能已变化）' };
+      const btn = findSendButton(input, true);
+      let btnDisabled = false;
+      if (btn) {
+        const cls = typeof btn.className === 'string' ? btn.className : '';
+        btnDisabled = !!btn.disabled
+          || (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true')
+          || /(^|\s)disabled(\s|$)/i.test(cls);
+      }
+      return { ok: true, hasText: !!inputText(input), buttonFound: !!btn, buttonDisabled: btnDisabled };
+    }
+
     if (mode === 'send') {
       const question = String(arg == null ? '' : arg);
       const input = findInput();
@@ -500,7 +568,13 @@
     if (mode === 'read') {
       const question = String(arg == null ? '' : arg);
       const text = readAnswer(question);
-      return { ok: true, text: text, generating: isGenerating(), found: !!text };
+      return {
+        ok: true,
+        text: text,
+        generating: isGenerating(),
+        captcha: hasRiskChallenge(),
+        found: !!text
+      };
     }
 
     if (mode === 'probe') {
@@ -614,24 +688,97 @@ function parseReplyBody(body, pick) {
   return { text: full, done: sawData ? finished : true };
 }
 
-/**
- * 注入网页的「网络拦截 hook」：
- * 网页版聊天是通过 fetch/XHR 发请求的，hook 住响应就能拿到完整回复文本，
- * 比从 DOM 里扒文字可靠得多（DOM 只有渲染后的 markdown，还可能带「深度思考」块）。
- * 参数 pick / parse 由 buildHookSource 注入，避免本页依赖外层作用域。
- */
-function webHook(pick, parse) {
-  if (window.__mbWebChat) return;
-  // seen：本轮见过的所有 POST 地址。回复抓不到时，它能区分「消息压根没发出去」
-  // 和「发出去了但接口地址 / 负载格式没被认出来」。
-  const state = { last: { text: '', finished: false, at: 0 }, bufs: {}, raw: '', seen: [] };
-  state.reset = function () {
-    state.last = { text: '', finished: false, at: Date.now() };
-    state.bufs = {};
-    state.raw = '';
-    state.seen = [];
-  };
-  window.__mbWebChat = state;
+  /**
+   * 识别「HTTP 200，但业务上被风控/验证码拦截」的聊天响应。
+   *
+   * 千问的真实响应（12-17 抓包验证）：
+   *   HTTP/1.1 200 OK
+   *   bxpunish: 1
+   *   {"ret":["FAIL_SYS_USER_VALIDATE","RGV587_ERROR::SM::哎哟喂,被挤爆啦,请稍后重试"],
+   *    "data":{"url":"https://chat2.qianwen.com/.../_____tmd_____/punish?...&action=captcha"}}
+   *
+   * 之后页面里会出现 420×320 的滑块验证 iframe。对调用方来说这既不是回答，
+   * 也不是「接口没响应」，必须单独识别，不能让网页端空等满 4 分钟。
+   */
+  function detectWebRisk(body, meta) {
+    const m = (meta && typeof meta === 'object') ? meta : {};
+    const text = String(body == null ? '' : body);
+    const bx = String(m.bxpunish == null ? (m.bx == null ? '' : m.bx) : m.bxpunish).trim();
+    let blocked = false;
+    let code = '';
+    let reason = '';
+    let verifyUrl = '';
+
+    if (/^\s*\{/.test(text)) {
+      let obj = null;
+      try { obj = JSON.parse(text); } catch (_) { obj = null; }
+      if (obj && typeof obj === 'object') {
+        const ret = Array.isArray(obj.ret)
+          ? obj.ret.map((x) => String(x == null ? '' : x))
+          : [];
+        const dataUrl = (obj.data && typeof obj.data.url === 'string') ? obj.data.url : '';
+        const codes = ret.concat([String(obj.code || ''), String(obj.errorCode || '')]).join(' ');
+        if (/FAIL_SYS_USER_VALIDATE|RGV587_ERROR/i.test(codes)) {
+          blocked = true;
+          code = 'FAIL_SYS_USER_VALIDATE';
+        }
+        if (/_____tmd_____|\/punish(?:\?|$)|action=captcha/i.test(dataUrl)) {
+          blocked = true;
+          code = code || 'BAXIA_CAPTCHA';
+          verifyUrl = dataUrl;
+        }
+        if (blocked) {
+          const rawReason = ret.find((x) => /RGV587_ERROR/i.test(x)) ||
+            ret[1] || ret[0] || obj.message || obj.msg || '';
+          reason = String(rawReason)
+            .replace(/^RGV587_ERROR(?:::[A-Za-z0-9_]+)*::/i, '')
+            .trim() || '触发安全验证';
+        }
+      }
+    }
+    // bxpunish 是服务端风控命中的明确响应头；即使负载不是标准 JSON 也不能当正常回答。
+    if (!blocked && (bx === '1' || /^bxpunish/i.test(bx))) {
+      blocked = true;
+      code = 'BAXIA_CAPTCHA';
+      reason = '触发安全验证';
+      const hit = text.match(/https?:\/\/[^\s"']*_____tmd_____[^\s"']*/);
+      if (hit) verifyUrl = hit[0];
+    }
+    if (!blocked && /<title[^>]*>\s*验证码拦截|id=["']baxia-punish|class=["'][^"']*baxia-punish/i.test(text)) {
+      blocked = true;
+      code = 'BAXIA_CAPTCHA';
+      reason = '触发安全验证';
+    }
+    if (!blocked) return { blocked: false };
+    return {
+      blocked: true,
+      code: code || 'BAXIA_CAPTCHA',
+      reason: reason || '触发安全验证',
+      verifyUrl,
+      status: Number(m.status) || 0
+    };
+  }
+
+  /**
+   * 注入网页的「网络拦截 hook」：
+   * 网页版聊天是通过 fetch/XHR 发请求的，hook 住响应就能拿到完整回复文本，
+   * 比从 DOM 里扒文字可靠得多（DOM 只有渲染后的 markdown，还可能带「深度思考」块）。
+   * 参数 pick / parse 由 buildHookSource 注入，避免本页依赖外层作用域。
+   */
+function webHook(pick, parse, detectRisk) {
+    if (window.__mbWebChat) return;
+    // seen：本轮见过的所有 POST 地址。回复抓不到时，它能区分「消息压根没发出去」
+    // 和「发出去了但接口地址 / 负载格式没被认出来」。
+    const state = { last: { text: '', finished: false, at: 0 }, bufs: {}, raw: '', seen: [], net: [], risk: null };
+    state.reset = function () {
+      state.last = { text: '', finished: false, at: Date.now() };
+      state.bufs = {};
+      state.raw = '';
+      state.seen = [];
+      state.net = [];
+      state.risk = null;
+    };
+    window.__mbWebChat = state;
 
   function publish(text, finished) {
     state.last = { text: String(text || ''), finished: !!finished, at: Date.now() };
@@ -651,21 +798,76 @@ function webHook(pick, parse) {
     }
     if (!/^https?:/i.test(u)) return false;
     if (method && String(method).toUpperCase() !== 'POST') return false;
-    if (!/chat|completion|conversation|message|reply|generate|response/i.test(u)) return false;
-    if (/share|history|title|avatar|upload|config|setting|model\/list/i.test(u)) return false;
+    // 只看 pathname：千问所有接口的 query 里都带 chat_client=h5，域名本身
+    // 也叫 chat2-api.qianwen.com；按整串或 host+path 匹配会把
+    // /session/get、/session/read、会员 / 语音 / 埋点接口都认成聊天接口，
+    // 它们的响应会覆盖 state.raw、把真正的聊天负载冲掉。
+    let core = '';
+    try {
+      const o = new URL(u);
+      core = o.pathname || '';
+    } catch (e) {
+      const q = u.indexOf('?');
+      if (q >= 0) core = u.slice(0, q);
+      core = core.replace(/^https?:\/\/[^/]+/i, '');
+    }
+    if (!/chat|completion|conversation|message|reply|generate|response/i.test(core)) return false;
+    if (/share|history|title|avatar|upload|config|setting|model\/list/i.test(core)) return false;
     // 埋点 / 事件上报的地址里也常带 chat 字样，抓回来只会污染原始负载日志。
-    if (/event|report|feedback|track|beacon|metric|telemetry/i.test(u)) return false;
+    if (/event|report|feedback|track|beacon|metric|telemetry|helper|voice|effect|level|member|session/i.test(core)) return false;
     return true;
   }
 
-  function consume(url, chunkText) {
+  // 最近的 POST 及其「下落」：请求发出后一直不回来（服务端挂起 / 风控黑洞）时，
+  // 光看 seen 分不出「没发出去」和「发出去了但没回音」。net 记录每个 POST 的
+  // 状态码 / 字节数 / 失败原因，快照和超时报错里据此把话说死。
+  function notePost(url) {
+    if (state.net.length >= 30) return null;
+    // 这里保留长 URL：千问的签名参数（nonce / timestamp / sign）是拼在 query 末尾的，
+    // 截断到 160 字符就看不到「到底签没签上名」—— 「发出后无响应」和「根本没带签名」是两种病。
+    const rec = { url: String(url || '').slice(0, 800), at: Date.now(), status: null };
+    state.net.push(rec);
+    return rec;
+  }
+  function noteBytes(url, n) {
+    const u = String(url || '').slice(0, 800);
+    for (let i = state.net.length - 1; i >= 0; i--) {
+      if (state.net[i].url === u) { state.net[i].bytes = (state.net[i].bytes || 0) + n; return; }
+    }
+  }
+
+  function noteRisk(url, body, meta) {
+    let r = null;
+    try { r = detectRisk(body, meta || {}); } catch (_) { r = null; }
+    if (!r || !r.blocked) return false;
+    const at = Date.now();
+    state.risk = {
+      blocked: true,
+      at: at,
+      url: String(url || '').slice(0, 800),
+      code: String(r.code || 'BAXIA_CAPTCHA'),
+      reason: String(r.reason || '触发安全验证').slice(0, 240),
+      verifyUrl: String(r.verifyUrl || '').slice(0, 2000),
+      status: Number(r.status) || 0
+    };
+    state.last = { text: '', finished: true, at: at, risk: true };
+    try { window.dispatchEvent(new CustomEvent('mb-web-risk', { detail: state.risk })); } catch (_) { /* 忽略 */ }
+    return true;
+  }
+
+  function consume(url, chunkText, meta) {
     const next = (state.bufs[url] || '') + chunkText;
     state.bufs[url] = next;
+    noteBytes(url, chunkText.length);
+    // 风控响应也是 HTTP 200 + JSON。必须在水合进 last/raw 之前截住，否则页面
+    // 只会把空回答当「流结束」，轮询一直等到 4 分钟超时。
+    if (noteRisk(url, next, meta)) return true;
     // 留一份原始负载：网页端模型自带动作时（DeepSeek 会先回「读取当前网页内容」），
     // 只有原始负载能看出它到底发了什么，落盘给排查用。
     state.raw = next.length > 8000 ? next.slice(next.length - 8000) : next;
     const r = parse(next, pick);
     if (r && r.text) publish(r.text, false);
+    return false;
   }
 
   const origFetch = window.fetch;
@@ -677,8 +879,21 @@ function webHook(pick, parse) {
         const init = arguments[1] || {};
         const url = (typeof input === 'string') ? input : ((input && input.url) || '');
         const method = init.method || (input && input.method) || 'GET';
-        if (String(method).toUpperCase() === 'POST' && state.seen.length < 40) {
-          state.seen.push(String(url || '').slice(0, 160));
+        let rec = null;
+        if (String(method).toUpperCase() === 'POST') {
+          if (state.seen.length < 40) state.seen.push(String(url || '').slice(0, 160));
+          rec = notePost(url);
+        }
+        if (rec) {
+          // 请求很可能永远等不到响应（风控挂起）：只要 then/catch 一直不触发，
+          // net 里这条就一直是 status=null，超时后据此能断定「发了没回」。
+          p.then((res) => {
+            rec.status = res.status;
+            try {
+              rec.ct = String(res.headers.get('content-type') || '').slice(0, 60);
+              rec.bx = String(res.headers.get('bxpunish') || '').slice(0, 20);
+            } catch (_) { /* 忽略 */ }
+          }).catch((e) => { rec.err = String((e && e.message) || e).slice(0, 80); });
         }
         if (isChatUrl(url, method)) {
           state.bufs[url] = ''; // 新一轮：丢掉上一轮的残留
@@ -687,14 +902,21 @@ function webHook(pick, parse) {
               const clone = res.clone();
               const reader = clone.body && clone.body.getReader ? clone.body.getReader() : null;
               if (!reader) {
-                clone.text().then((t) => { consume(url, t); publish(state.last.text, true); }).catch(() => {});
+                clone.text().then((t) => {
+                  if (!consume(url, t, rec)) publish(state.last.text, true);
+                }).catch(() => {});
                 return;
               }
               const decoder = new TextDecoder();
               (function pump() {
                 reader.read().then((chunk) => {
-                  if (chunk.done) { publish(state.last.text, true); return; }
-                  consume(url, decoder.decode(chunk.value, { stream: true }));
+                  if (chunk.done) {
+                    const tail = decoder.decode();
+                    if (tail) consume(url, tail, rec);
+                    if (!state.risk) publish(state.last.text, true);
+                    return;
+                  }
+                  consume(url, decoder.decode(chunk.value, { stream: true }), rec);
                   pump();
                 }).catch(() => {});
               })();
@@ -717,17 +939,29 @@ function webHook(pick, parse) {
     XMLHttpRequest.prototype.send = function () {
       try {
         const url = this.__mbUrl;
-        if (String(this.__mbMethod || '').toUpperCase() === 'POST' && state.seen.length < 40) {
-          state.seen.push(String(url || '').slice(0, 160));
+        let rec = null;
+        if (String(this.__mbMethod || '').toUpperCase() === 'POST') {
+          if (state.seen.length < 40) state.seen.push(String(url || '').slice(0, 160));
+          rec = notePost(url);
+        }
+        if (rec) {
+          this.addEventListener('load', () => {
+            rec.status = this.status;
+            try {
+              rec.ct = String(this.getResponseHeader('content-type') || '').slice(0, 60);
+              rec.bx = String(this.getResponseHeader('bxpunish') || '').slice(0, 20);
+            } catch (_) { /* 忽略 */ }
+          });
+          this.addEventListener('error', () => { rec.err = 'error'; });
+          this.addEventListener('timeout', () => { rec.err = 'timeout'; });
+          this.addEventListener('abort', () => { rec.err = 'abort'; });
         }
         if (isChatUrl(url, this.__mbMethod)) {
           state.bufs[url] = '';
           this.addEventListener('load', () => {
             try {
               const body = String(this.responseText || '');
-              state.raw = body.length > 8000 ? body.slice(body.length - 8000) : body;
-              const r = parse(body, pick);
-              if (r && r.text) publish(r.text, true);
+              if (!consume(url, body, rec)) publish(state.last.text, true);
             } catch (_) { /* 忽略 */ }
           });
         }
@@ -739,7 +973,8 @@ function webHook(pick, parse) {
 
 /** 生成 hook 源码（注入网页主世界）。 */
 function buildHookSource() {
-  return '(' + webHook.toString() + ')(' + pickPayloadText.toString() + ',' + parseReplyBody.toString() + ');';
+  return '(' + webHook.toString() + ')(' + pickPayloadText.toString() + ',' +
+    parseReplyBody.toString() + ',' + detectWebRisk.toString() + ');';
 }
   /** 生成注入 guest 的表达式：'(' + fn + ')(' + cfg + ',' + mode + ',' + arg + ')' */
   function buildScript(providerId, mode, arg) {
@@ -773,6 +1008,24 @@ function buildHookSource() {
 
   function buildInputValueScript(providerId) {
     return buildScript(providerId, 'inputValue', '');
+  }
+
+  function buildReadyScript(providerId) {
+    return buildScript(providerId, 'ready', '');
+  }
+
+  /**
+   * 「聊天补全接口」的精确判定。不能写宽泛的 /chat|completion/：
+   * 千问首页会先打一批带 chat 字样的辅助接口（member/level/query?chat_client=h5、
+   * assistant/api/main/chat/effect/helper/get），宽正则会把它们误当成聊天请求 ——
+   * 自救因此被跳过（以为请求已出网）、签名诊断也因此误报。
+   * 判定 = 路径里有 chat / completion 段，且不是辅助接口的段。
+   * 允许 chat 后面还有子路径（/api/v2/chat/hang 这类，挂起用例靠它）。
+   */
+  function isChatApiUrl(url) {
+    const u = String(url == null ? '' : url);
+    if (!/\/(chat|completion|completions)(\/|\?|$)/i.test(u)) return false;
+    return !/\/(helper|effect|voice|level|member|history|title|share|config|setting|upload)(\/|\?|$)/i.test(u);
   }
 
   /**
@@ -813,11 +1066,14 @@ function buildHookSource() {
     buildPrepareScript,
     buildFillScript,
     buildInputValueScript,
+    buildReadyScript,
     buildHookSource,
+    detectWebRisk,
     pickPayloadText,
     parseReplyBody,
     extractReplyFromBody,
     diffText,
-    looksLikeWebAction
+    looksLikeWebAction,
+    isChatApiUrl
   };
 });
