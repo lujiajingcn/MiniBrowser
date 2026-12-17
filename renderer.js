@@ -151,10 +151,32 @@ function setButtonIcon(el, symbol) {
     '"></use></svg>';
 }
 
+function isPdfViewerUrl(url) {
+  const api = window.electronAPI;
+  return !!(api && api.pdfIsViewUrl && api.pdfIsViewUrl(url));
+}
+
+/** 地址栏展示：本地 PDF 阅读器 URL 解码回 file:// 路径，其余原样。 */
+function displayUrlOf(url) {
+  const s = String(url || '');
+  if (!isPdfViewerUrl(s)) return s;
+  const api = window.electronAPI;
+  const fileUrl = api && api.pdfFileUrlOf ? api.pdfFileUrlOf(s) : '';
+  return fileUrl || s;
+}
+
 function normalizeUrl(input) {
   const url = (input || '').trim();
   if (!url) return '';
-  if (/^(https?:\/\/|about:|file:|data:|mailto:)/i.test(url)) return url;
+  if (/^(mb-view:\/\/|https?:\/\/|about:|file:|data:|mailto:)/i.test(url)) {
+    // 地址栏粘贴 file://...pdf 时路由到自带阅读器（可用 MB_PDF_VIEWER=0 关闭）。
+    if (/^file:\/\//i.test(url)) {
+      const api = window.electronAPI;
+      const p = api && api.pdfFilePathOf ? api.pdfFilePathOf(url) : '';
+      if (p && api.buildPdfViewUrl) return api.buildPdfViewUrl(p);
+    }
+    return url;
+  }
   if (url.includes('.') || url.includes(':') || url.includes('/')) return 'https://' + url;
   return searchUrl() + encodeURIComponent(url);
 }
@@ -358,7 +380,7 @@ function setActiveTab(id) {
   if (typeof scheduleVideoBadgeRefresh === 'function') scheduleVideoBadgeRefresh();
   const t = activeTab();
   if (!t) return;
-  urlInput.value = t.url;
+  urlInput.value = displayUrlOf(t.url);
   updateLock(t.url);
   document.title = (t.title && t.title !== '新标签页' ? t.title + ' - ' : '') + 'MiniBrowser';
   if (t.favicon) showFavicon(t.favicon);
@@ -1542,7 +1564,7 @@ function wireWebview(tab) {
     if (isTransparent()) applyPageTransparent(tab.webview, true, true);
     if (isFullTransparent()) applyPageFullTransparent(tab.webview, true, true);
     if (tab.id === activeTabId) {
-      urlInput.value = e.url;
+      urlInput.value = displayUrlOf(e.url);
       updateLock(e.url);
       refreshBookmarkStar();
     }
@@ -1552,7 +1574,7 @@ function wireWebview(tab) {
   wv.addEventListener('did-navigate-in-page', (e) => {
     tab.url = e.url;
     if (tab.id === activeTabId) {
-      urlInput.value = e.url;
+      urlInput.value = displayUrlOf(e.url);
       refreshBookmarkStar();
     }
   });
@@ -1585,7 +1607,7 @@ function wireWebview(tab) {
     e.preventDefault();
     // e.referrer 是 Electron 的 Referrer 对象（部分版本没有该字段），有就带给新标签。
     const referrer = (e.referrer && e.referrer.url) || '';
-    if (/^(https?:|about:|file:)/i.test(e.url)) openUrlFromPage(e.url, referrer);
+    if (/^(https?:|about:|file:|mb-view:)/i.test(e.url)) openUrlFromPage(e.url, referrer);
     else openExternalUrl(e.url);
   });
   // 接收 webview-preload.js 通过 sendToHost 转发的新窗口请求 / 右键菜单
@@ -1594,7 +1616,7 @@ function wireWebview(tab) {
       const payload = e.args && e.args[0] ? e.args[0] : {};
       const url = payload.url;
       if (!url) return;
-      if (/^(https?:|about:|file:)/i.test(url)) openUrlFromPage(url, payload.referrer || '');
+      if (/^(https?:|about:|file:|mb-view:)/i.test(url)) openUrlFromPage(url, payload.referrer || '');
       else openExternalUrl(url);
       return;
     }
@@ -1685,7 +1707,7 @@ function wireWebview(tab) {
   });
   wv.addEventListener('will-navigate', (e) => {
     const u = e.url;
-    if (!/^(https?:|about:|file:)/i.test(u)) {
+    if (!/^(https?:|about:|file:|mb-view:)/i.test(u)) {
       e.preventDefault();
       openExternalUrl(u);
     }
@@ -2190,8 +2212,9 @@ function renderBookmarks() {
     // 删除按钮的 click 里有 stopPropagation，不会误触发导航。
     item.addEventListener('click', () => {
       const wv = activeWebview();
-      if (wv) wv.src = node.url;
-      urlInput.value = node.url;
+      const target = normalizeUrl(node.url);
+      if (wv) wv.src = target;
+      urlInput.value = displayUrlOf(target);
     });
 
     const del = document.createElement('span');
@@ -2759,7 +2782,10 @@ function bmDeleteFolder(folder) {
 }
 
 function bmAddCurrent() {
-  const url = urlInput.value;
+  const cur = activeTab();
+  // 地址栏展示的是 PDF 的 file:// 路径，收藏要存标签真实 URL（阅读器 URL），
+  // 这样再次打开仍走自带阅读器。
+  const url = (cur && cur.url) || urlInput.value;
   if (!url) {
     toast('当前没有可收藏的页面');
     closeBookmarksPopover();
@@ -2802,8 +2828,9 @@ function bmAddCurrent() {
 
 function bmOpenBookmark(node) {
   const wv = activeWebview();
-  if (wv) wv.src = node.url;
-  urlInput.value = node.url;
+  const target = normalizeUrl(node.url);
+  if (wv) wv.src = target;
+  urlInput.value = displayUrlOf(target);
   closeBookmarksPopover();
 }
 
@@ -7025,9 +7052,10 @@ window.mbAgentHost = {
         'return JSON.stringify({text:x.slice(0,20000),aLen:a.length,cLen:c.length,' +
         'bodyLen:b?b.innerHTML.length:0,ready:document.readyState,url:location.href,' +
         'title:document.title||"",' +
-        // PDF（Chromium 内置阅读器）：DOM 里只有 <embed>，正文取不到，
-        // 标记出来让主进程按「阅读器当前页」解析。
-        'isPdf:!!document.querySelector(\'embed[type="application/pdf"]\')});})()',
+        // PDF：Chromium 内置阅读器 DOM 里只有 <embed>；自带 pdf.js 阅读器有
+        // window.__mbPdfViewer。正文都交给主进程按「当前页」解析。
+        'isPdf:!!document.querySelector(\'embed[type="application/pdf"]\'),' +
+        'isPdfViewer:!!window.__mbPdfViewer});})()',
         false
       ).then((v) => {
         try { return JSON.parse(v || '{}'); } catch (_) { return { text: String(v || '') }; }
@@ -7045,9 +7073,13 @@ window.mbAgentHost = {
       } else {
         ctx.pageText = String((r && r.text) || '');
         // PDF 由主进程按「阅读器当前页」解析，这里只做标记。
-        ctx.isPdf = !!(r && r.isPdf);
-        // 带上诊断，便于区分「空壳页」与「有 DOM 但无文本」。
-        if (!ctx.pageText) {
+        ctx.isPdf = !!(r && (r.isPdf || r.isPdfViewer));
+        if (ctx.isPdf) {
+          // 自带阅读器的文本层包含全书文本，不能当「当前页正文」；交给主进程取当前页。
+          ctx.pageText = '';
+          ctx.pageTextError = '';
+        } else if (!ctx.pageText) {
+          // 带上诊断，便于区分「空壳页」与「有 DOM 但无文本」。
           ctx.pageTextError = '正文为空（DOM ' + (r && r.bodyLen || 0) +
             ' 字符，innerText ' + (r && r.aLen || 0) + '，textContent ' + (r && r.cLen || 0) +
             '，ready=' + ((r && r.ready) || '?') + '）';

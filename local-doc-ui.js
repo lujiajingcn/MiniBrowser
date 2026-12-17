@@ -21,6 +21,32 @@
   const DOC_EXT = /\.(pdf|txt|text|md|markdown|epub|mobi|azw|azw3|docx|xlsx|pptx|rtf|csv)$/i;
   const EVENT = 'mb-local-doc-change';
 
+  function pdfApi(name) {
+    const api = window.electronAPI;
+    return api && typeof api[name] === 'function' ? api[name] : null;
+  }
+
+  function isPdfViewUrl(url) {
+    const fn = pdfApi('pdfIsViewUrl');
+    if (fn) return !!fn(url);
+    return /^mb-view:\/\/pdf\//i.test(String(url || ''));
+  }
+
+  function pdfFilePathOf(url) {
+    const fn = pdfApi('pdfFilePathOf');
+    return fn ? fn(url) : '';
+  }
+
+  function pdfFileUrlOf(url) {
+    const fn = pdfApi('pdfFileUrlOf');
+    return fn ? fn(url) : '';
+  }
+
+  function pdfDocKeyOf(url) {
+    const fn = pdfApi('pdfDocKeyOf');
+    return fn ? fn(url) : docKeyOf(url);
+  }
+
   function isLocalDocumentUrl(url) {
     const s = String(url || '');
     if (/^mb-view:\/\//i.test(s)) return true;
@@ -33,6 +59,7 @@
   }
 
   function isLocalPdfUrl(url) {
+    if (isPdfViewUrl(url)) return true;
     return /^file:\/\//i.test(String(url || '')) && /\.pdf(?:[#?]|$)/i.test(String(url || ''));
   }
 
@@ -60,6 +87,8 @@
 
   function docKeyOf(url) {
     if (!url) return '';
+    // 本地 PDF（自建阅读器）统一回落到 file:// docKey，兼容历史进度/标注/索引。
+    if (isPdfViewUrl(url)) return pdfDocKeyOf(url);
     try {
       const u = new URL(url);
       u.hash = '';
@@ -171,6 +200,11 @@
     EVENT,
     isLocalDocumentUrl,
     isLocalPdfUrl,
+    isPdfViewUrl,
+    pdfFilePathOf,
+    pdfFileUrlOf,
+    pdfDocKeyOf,
+    docKeyOf,
     activeWebview,
     snapshot,
     subscribe,

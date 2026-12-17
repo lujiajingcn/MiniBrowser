@@ -106,9 +106,13 @@
     try { return String(wv.getURL() || ''); } catch (_) { return ''; }
   }
   function isLocalPdf(url) {
+    if (API.pdfIsViewUrl && API.pdfIsViewUrl(url)) return true;
     return /^file:\/\//i.test(String(url || '')) && /\.pdf(?:[#?]|$)/i.test(String(url || ''));
   }
   function normalizeKey(url) {
+    if (API.pdfIsViewUrl && API.pdfIsViewUrl(url) && API.pdfDocKeyOf) {
+      return API.pdfDocKeyOf(url);
+    }
     try {
       const u = new URL(url);
       u.hash = '';
@@ -123,8 +127,12 @@
     return LD.activeWebview({ pdfOnly: true }) || null;
   }
   function toFilePath(fileUrl) {
+    if (API.pdfFilePathOf && API.pdfIsViewUrl && API.pdfIsViewUrl(fileUrl)) {
+      const p = API.pdfFilePathOf(fileUrl);
+      if (p) return p;
+    }
     // 和主进程 pdf-text.js 的 localPathOf 对齐的轻量实现（仅 file:// 绝对 Windows 路径）
-    let s = String(fileUrl || '').replace(/^file:\/\//i, '');
+    let s = String(fileUrl || '').split('#')[0].split('?')[0].replace(/^file:\/\//i, '');
     try { s = decodeURIComponent(s); } catch (_) { /* ignore */ }
     s = s.replace(/^\/+/, '').replace(/\//g, '\\');
     return s;

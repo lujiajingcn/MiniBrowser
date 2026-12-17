@@ -48,29 +48,28 @@ function anTextOf(root) {
   }
 }
 
-/** 计算 DOM 节点+偏移在 root.textContent 中的全局字符位置；找不到返回 -1。 */
+/**
+ * 计算 DOM 边界点（node + offset）在 root.textContent 中的全局字符位置。
+ *
+ * 用 Range 计算而不是只遍历文本节点：鼠标划词/整行选择时，Range 的边界可能落在
+ * **元素节点**上（例如 pdf.js 文本层整行 span，nodeType=1，offset 是子节点索引）。
+ * 旧实现只匹配文本节点，这类选区会直接返回 -1，表现为「划词没有菜单」。
+ */
 function anOffsetOf(root, node, offset) {
   if (!root || !node) return -1;
-  let total = 0;
-  let found = false;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || !doc.createRange) return -1;
   try {
-    const walker = (root.ownerDocument || document).createTreeWalker(
-      root, NodeFilter.SHOW_TEXT, null, false
-    );
-    while (walker.nextNode()) {
-      const n = walker.currentNode;
-      if (n === node) {
-        found = true;
-        break;
-      }
-      total += (n.nodeValue || '').length;
-    }
+    const max = node.nodeType === 3
+      ? (node.nodeValue || '').length
+      : (node.childNodes ? node.childNodes.length : 0);
+    const range = doc.createRange();
+    range.setStart(root, 0);
+    range.setEnd(node, Math.max(0, Math.min(Number(offset) || 0, max)));
+    return range.toString().length;
   } catch (_) {
     return -1;
   }
-  if (!found) return -1;
-  // offset 是 node 内的字符位置；元素节点时 offset 是子节点索引，这里只处理文本节点
-  return total + (node.nodeType === 3 ? offset : 0);
 }
 
 /**
@@ -371,8 +370,8 @@ function anCaptureBookmark(root) {
   if (!root) return null;
   const full = anTextOf(root);
   const scrollY = (typeof window !== 'undefined' && window.scrollY) || 0;
-  let heading = '';
   const doc = root.ownerDocument;
+  let heading = '';
   try {
     const hs = doc.querySelectorAll('h1,h2,h3,h4,h5,h6');
     for (const h of hs) {
@@ -380,17 +379,41 @@ function anCaptureBookmark(root) {
       if (r.top < 200) heading = String(h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     }
   } catch (_) { /* ignore */ }
-  // 用视口顶部附近的一小段文字做定位锚（不依赖精确 offset）
-  const probe = full.slice(0, 200000);
+
+  // PDF 文本层没有 h1-h6：用「视口顶部附近的第一段正文」做锚点，
+  // 否则书签会全部锚到文档开头。
+  let start = 0;
+  let anchorText = '';
+  try {
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+    let total = 0;
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      const txt = n.nodeValue || '';
+      const parent = n.parentElement;
+      const r = parent && parent.getBoundingClientRect
+        ? parent.getBoundingClientRect() : null;
+      const visible = r && r.bottom > 8 && r.top < 140;
+      const lead = txt.search(/\S/);
+      if (visible && lead >= 0) {
+        start = total + lead;
+        anchorText = txt.trim().slice(0, 40);
+        break;
+      }
+      total += txt.length;
+    }
+  } catch (_) { /* ignore */ }
+
   return {
-    start: 0,
-    end: 0,
-    text: heading || '书签',
-    prefix: '',
-    suffix: '',
+    start,
+    end: start + (anchorText ? anchorText.length : 0),
+    text: heading || anchorText || '书签',
+    prefix: full.slice(Math.max(0, start - AN_PREFIX_LEN), start),
+    suffix: full.slice(start + (anchorText ? anchorText.length : 0),
+      start + (anchorText ? anchorText.length : 0) + AN_PREFIX_LEN),
     scrollY,
     heading,
-    probe: probe.slice(0, 120)
+    probe: full.slice(0, 120)
   };
 }
 

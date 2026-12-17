@@ -193,6 +193,17 @@ app.whenReady().then(async () => {
         '(function(){var a=window.mbAnnotations&&window.mbAnnotations.getAnchor&&window.mbAnnotations.getAnchor();' +
         'return a?{start:a.start,end:a.end,text:a.text}:null;})()'
       );
+      // 选区上报后，宿主应弹出标注工具栏（划词菜单）
+      result.toolbarShown = await win.webContents.executeJavaScript(`(function(){
+        const t = document.getElementById('mb-anno-toolbar');
+        if (!t) return { ok: false, reason: 'missing' };
+        const cs = getComputedStyle(t);
+        const r = t.getBoundingClientRect();
+        return { ok: !t.classList.contains('hidden') && cs.display !== 'none' && r.width > 10 && r.height > 10,
+          hidden: t.classList.contains('hidden'), display: cs.display,
+          w: Math.round(r.width), h: Math.round(r.height),
+          localDocState: !!(window.MbLocalDocUI && window.MbLocalDocUI.activeWebview && window.MbLocalDocUI.activeWebview()) };
+      })()`);
     } catch (e) { result.errors.push('选区: ' + e.message); }
 
     // 4. 保存一条标注 → 重新加载 webview → 自动恢复

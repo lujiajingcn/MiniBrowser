@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!-- 阅读器需要脚本与 worker；与 Markdown 文档的 script-src 'none' 不同。 -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self'">
+  <title></title>
+  <link rel="stylesheet" href="mb-view://pdf/__asset__/pdf-viewer.css">
+</head>
+<body>
+  <!-- 注意：正文区只能有 PDF 页面本身。标注锚点按 document.body 文本偏移计算，
+       页码/提示用 CSS ::before + data 属性渲染，不产生文本节点。 -->
+  <div id="mbPdfPages" class="pages"></div>
+  <div id="mbPdfHud" class="hud" aria-hidden="true"></div>
+  <script src="mb-view://pdf/__asset__/pdf.js"></script>
+  <script src="mb-view://pdf/__asset__/pdf-viewer.js"></script>
+</body>
+</html>

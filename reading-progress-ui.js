@@ -307,6 +307,11 @@
   // ---------------- 工具函数 ----------------
   function normalizeDocKey(url) {
     if (!url) return '';
+    // 本地 PDF（自建阅读器）统一回落 file:// docKey，历史进度记录继续命中。
+    if (LD.pdfDocKeyOf && LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
+      const key = LD.pdfDocKeyOf(url);
+      if (key) return key;
+    }
     try {
       const u = new URL(url);
       u.hash = '';
@@ -326,6 +331,8 @@
   }
 
   function isPdfUrl(url) {
+    if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) return true;
+    if (window.electronAPI && window.electronAPI.pdfIsViewUrl && window.electronAPI.pdfIsViewUrl(url)) return true;
     return /\.pdf(?:[#?]|$)/i.test(String(url || ''));
   }
 
@@ -504,6 +511,13 @@
 
     const savedPage = Number(record.page) || 0;
     if (record.mode === 'page' && savedPage > 1) {
+      if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
+        // 自建阅读器：不整页重载（会重建全部文本层），等就绪后直接跳页。
+        gotoPdfPage(wv, savedPage).then((ok) => {
+          if (ok) toast('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+        });
+        return;
+      }
       const next = withPageHash(url, savedPage);
       if (next !== url) {
         try {
@@ -571,9 +585,12 @@
   }
 
   function onGuestMessage(wv, e) {
-    if (!isLocalDocumentUrl(safeGetUrl(wv))) return;
+    const wvUrl = safeGetUrl(wv);
+    if (!isLocalDocumentUrl(wvUrl)) return;
     const ch = e.channel;
     const payload = (e.args && e.args[0]) || {};
+    // 自建 PDF 阅读器用页码记进度；页面滚动的通用上报会覆盖成 scroll 模式。
+    if (ch === 'mb-progress-report' && isPdfUrl(wvUrl)) return;
     if (ch === 'mb-progress-report') {
       savePosition(wv, {
         mode: 'scroll',
@@ -591,7 +608,33 @@
     }
   }
 
-  // PDF 页码：Guest 侧读不到 Chromium 阅读器内部状态，交给主进程探测。
+  // PDF 页码：自建阅读器直接问 guest；Chromium 内置阅读器交给主进程探测。
+  async function pdfViewerState(wv) {
+    try {
+      const st = await wv.executeJavaScript(
+        'window.__mbPdfViewer && window.__mbPdfViewer.getState ? window.__mbPdfViewer.getState() : null'
+      );
+      return st && st.total ? { ok: true, page: Number(st.page) || 0, total: Number(st.total) || 0 } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** 等阅读器文本层就绪后跳页；期间不重载页面。 */
+  async function gotoPdfPage(wv, page) {
+    const n = Math.max(1, Math.floor(Number(page) || 1));
+    for (let i = 0; i < 20; i++) {
+      try {
+        const ok = await wv.executeJavaScript(
+          '(() => { const v = window.__mbPdfViewer; if (!v || !v.ready) return false; v.goToPage(' + n + '); return true; })()'
+        );
+        if (ok) return true;
+      } catch (_) { /* 页面还没加载好 */ }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return false;
+  }
+
   async function pollPdf() {
     const wv = activeWebview();
     if (!wv) return;
@@ -602,7 +645,11 @@
 
     let st;
     try {
-      st = await API.progressPdfState({ url, totalPages: currentRecord && currentRecord.totalPages });
+      if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
+        st = await pdfViewerState(wv);
+      } else {
+        st = await API.progressPdfState({ url, totalPages: currentRecord && currentRecord.totalPages });
+      }
     } catch (_) { return; }
     if (!st || !st.ok || !st.page) return;
 
@@ -694,10 +741,17 @@
       const rec = currentRecord;
       if (!wv || !rec) return;
       if (rec.mode === 'page' && rec.page > 1) {
-        try {
-          wv.loadURL(withPageHash(safeGetUrl(wv), rec.page));
-          toast('已跳转到第 ' + rec.page + ' 页');
-        } catch (_) { /* ignore */ }
+        const wvUrl = safeGetUrl(wv);
+        if (LD.isPdfViewUrl && LD.isPdfViewUrl(wvUrl)) {
+          gotoPdfPage(wv, rec.page).then((ok) => {
+            if (ok) toast('已跳转到第 ' + rec.page + ' 页');
+          });
+        } else {
+          try {
+            wv.loadURL(withPageHash(wvUrl, rec.page));
+            toast('已跳转到第 ' + rec.page + ' 页');
+          } catch (_) { /* ignore */ }
+        }
       } else if (rec.mode === 'scroll') {
         try {
           wv.send('mb-progress-restore', {

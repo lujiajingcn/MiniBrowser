@@ -30,6 +30,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const PDFURL = require('./pdf-url.js');
 const { ipcMain, app, shell } = require('electron');
 
 const DIR_NAME = 'BookIndex';
@@ -73,10 +74,11 @@ function indexFilePath(docKey) {
   return path.join(getIndexDir(), docKeyToFileName(docKey));
 }
 
-/** 去掉 # 片段与查询串，得到稳定 docKey（PDF 用 file:// URL）。 */
+/** 去掉 # 片段与查询串，得到稳定 docKey（本地 PDF 统一回落 file:// URL）。 */
 function computeDocKey(url) {
   const s = String(url || '').trim();
-  return s.split('#')[0].split('?')[0];
+  const mapped = PDFURL.docKeyOf(s);
+  return String(mapped || s).split('#')[0].split('?')[0];
 }
 
 /** 规范化索引记录；损坏字段退回安全值。 */
@@ -276,8 +278,8 @@ async function buildIndex(opts) {
   const key = o.docKey || computeDocKey(o.url);
   const url = o.url || key;
   let fp = o.filePath || '';
-  if (!fp && /^file:\/\//i.test(url)) {
-    try { fp = pdf().localPathOf(url); } catch (_) { /* ignore */ }
+  if (!fp) {
+    try { fp = PDFURL.filePathOf(url) || ''; } catch (_) { /* ignore */ }
   }
   if (!fp) return { ok: false, error: '全文索引目前仅支持本地 PDF 文件' };
 
@@ -388,8 +390,8 @@ function ensureIndex(opts) {
   const key = o.docKey || computeDocKey(o.url);
   const url = o.url || key;
   let fp = o.filePath || '';
-  if (!fp && /^file:\/\//i.test(url)) {
-    try { fp = pdf().localPathOf(url); } catch (_) { /* ignore */ }
+  if (!fp) {
+    try { fp = PDFURL.filePathOf(url) || ''; } catch (_) { /* ignore */ }
   }
   if (!fp) return { ok: false, started: false, error: '仅支持本地 PDF' };
   const st = getStatus(key, fp);

@@ -2,7 +2,62 @@
 
 const { contextBridge, shell, ipcRenderer } = require('electron');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+
+// 本地 PDF 阅读器 URL 工具。
+// 【为什么内联】<webview>/preload 的沙箱不能 require 本地模块（会直接让 preload
+// 崩溃，页面表现为 ERR_FAILED）；主进程侧的同名实现见 pdf-url.js，两边保持同步。
+const PDF_VIEW_RE = /^mb-view:\/\/pdf\//i;
+const PDF_DATA_PREFIX = '__data__';
+const PDF_ASSET_PREFIX = '__asset__';
+
+function pdfIsViewUrl(url) {
+  return PDF_VIEW_RE.test(String(url || ''));
+}
+
+function pdfParseViewUrl(url) {
+  if (!pdfIsViewUrl(url)) return null;
+  const raw = String(url || '').split('#')[0].split('?')[0]
+    .replace(/^mb-view:\/\/[^/]+\/?/i, '');
+  if (!raw) return null;
+  const segs = raw.split('/');
+  if (segs[0] === PDF_DATA_PREFIX || segs[0] === PDF_ASSET_PREFIX) return null;
+  let decoded = '';
+  try { decoded = decodeURIComponent(raw); } catch (_) { return null; }
+  if (!/\.pdf$/i.test(decoded)) return null;
+  return { filePath: path.resolve(decoded) };
+}
+
+function pdfFilePathOf(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  if (pdfIsViewUrl(s)) {
+    const p = pdfParseViewUrl(s);
+    return p ? p.filePath : '';
+  }
+  if (/^file:\/\//i.test(s)) {
+    try {
+      const p = fileURLToPath(s.split('#')[0].split('?')[0]);
+      return /\.pdf$/i.test(p) ? p : '';
+    } catch (_) { return ''; }
+  }
+  return '';
+}
+
+function pdfFileUrlOf(url) {
+  const p = pdfFilePathOf(url);
+  return p ? pathToFileURL(p).href : '';
+}
+
+function pdfDocKeyOf(url) {
+  const fu = pdfFileUrlOf(url);
+  if (fu) return fu;
+  return String(url || '').split('#')[0].split('?')[0];
+}
+
+function buildPdfViewUrl(filePath) {
+  return 'mb-view://pdf/' + encodeURIComponent(path.resolve(String(filePath || '')));
+}
 
 // 允许交给系统处理器的协议白名单。
 // 【为什么必须在这里校验】renderer.js 会把网页里 new-window / ipc-message /
@@ -53,6 +108,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
   // 旧接口保留为别名（内部已走同一条通用通道）
   openLocalPdf: () => ipcRenderer.invoke('mb-open-local-file'),
+  // 本地 PDF 阅读器 URL 工具：渲染层统一用它判断 PDF、还原文件路径、
+  // 生成历史一致的 docKey（file:// 形式）。
+  pdfIsViewUrl: (url) => pdfIsViewUrl(url),
+  pdfIsLocalPdf: (url) => !!pdfFilePathOf(url),
+  pdfFilePathOf: (url) => pdfFilePathOf(url),
+  pdfFileUrlOf: (url) => pdfFileUrlOf(url),
+  pdfDocKeyOf: (url) => pdfDocKeyOf(url),
+  buildPdfViewUrl: (filePath) => buildPdfViewUrl(filePath),
   // 下载事件推送：added / updated / done
   onDownloadEvent: (cb) => {
     const listener = (_e, payload) => cb(payload);

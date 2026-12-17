@@ -18,8 +18,19 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const contentConvert = require('./content-convert');
+const PDFURL = require('./pdf-url.js');
 
 const SCHEME = 'mb-view';
+
+// PDF 阅读器页面与静态资源（白名单，路径固定，避免成为任意文件读取通道）。
+const PDF_VIEWER_DIR = path.join(__dirname, 'vendor', 'pdfjs', 'viewer');
+const PDF_ASSETS = new Map([
+  ['pdf-viewer.html', { file: path.join(PDF_VIEWER_DIR, 'pdf-viewer.html'), mime: 'text/html' }],
+  ['pdf-viewer.js', { file: path.join(PDF_VIEWER_DIR, 'pdf-viewer.js'), mime: 'text/javascript' }],
+  ['pdf-viewer.css', { file: path.join(PDF_VIEWER_DIR, 'pdf-viewer.css'), mime: 'text/css' }],
+  ['pdf.js', { file: path.join(__dirname, 'vendor', 'pdfjs', 'pdf.js'), mime: 'text/javascript' }],
+  ['pdf.worker.js', { file: path.join(__dirname, 'vendor', 'pdfjs', 'pdf.worker.js'), mime: 'text/javascript' }]
+]);
 
 /** 必须在 app.whenReady() 之前调用：声明 standard scheme，让相对 URL 正常解析。 */
 function registerPrivileges(protocol) {
@@ -45,6 +56,46 @@ function registerHandler(protocol) {
   if (!protocol || !protocol.registerBufferProtocol) return false;
 
   protocol.registerBufferProtocol(SCHEME, (request, callback) => {
+    // ---- 本地 PDF 阅读器：viewer 页面 / PDF 字节 / 静态资源 ----
+    const pdfReq = PDFURL.parsePdfUrl(request.url);
+    if (pdfReq) {
+      if (pdfReq.kind === 'asset') {
+        const asset = PDF_ASSETS.get(pdfReq.asset);
+        if (!asset) {
+          return callback({ statusCode: 403, mimeType: 'text/plain', data: Buffer.from('pdf asset not allowed') });
+        }
+        try {
+          const data = fs.readFileSync(asset.file);
+          return callback({ mimeType: asset.mime, data });
+        } catch (e) {
+          return callback({ statusCode: 404, mimeType: 'text/plain', data: Buffer.from('pdf asset missing') });
+        }
+      }
+
+      if (pdfReq.kind === 'viewer') {
+        try {
+          const st = fs.statSync(pdfReq.filePath);
+          if (!st.isFile()) throw new Error('not a file');
+        } catch (e) {
+          return callback({ statusCode: 404, mimeType: 'text/plain', charset: 'utf-8', data: Buffer.from('PDF 不存在：' + pdfReq.filePath, 'utf8') });
+        }
+        try {
+          const html = fs.readFileSync(PDF_ASSETS.get('pdf-viewer.html').file);
+          return callback({ mimeType: 'text/html', charset: 'utf-8', data: html });
+        } catch (e) {
+          return callback({ statusCode: 500, mimeType: 'text/plain', charset: 'utf-8', data: Buffer.from('viewer missing', 'utf8') });
+        }
+      }
+
+      // PDF 原始字节：异步读取，避免大文件阻塞主进程。
+      return fs.readFile(pdfReq.filePath, (err, data) => {
+        if (err) {
+          return callback({ statusCode: 404, mimeType: 'text/plain', charset: 'utf-8', data: Buffer.from('PDF 读取失败', 'utf8') });
+        }
+        callback({ mimeType: 'application/pdf', data });
+      });
+    }
+
     const parsed = contentConvert.parseViewUrl(request.url);
     if (!parsed) {
       return callback({ statusCode: 400, mimeType: 'text/plain', data: Buffer.from('bad mb-view url') });

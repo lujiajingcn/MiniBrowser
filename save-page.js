@@ -4,6 +4,7 @@ const { ipcMain, webContents } = require('electron');
 const fs = require('node:fs');
 const { uniquePath } = require('./downloads');
 const { ensureSavedPagesDir } = require('./saved-pages');
+const PDFURL = require('./pdf-url.js');
 
 // 存档目录由 saved-pages.js 统一管理：程序同级的 SavedPages/，
 // 与「下载目录」设置完全解耦（设置里改下载目录不影响这里）。
@@ -60,6 +61,21 @@ function setupSavePage() {
 
     const title = (wc.getTitle && wc.getTitle()) || wc.getURL() || 'page';
     const base = safeBaseName(title, 'page');
+
+    // 自带 PDF 阅读器是 HTML 外壳：直接复制原 PDF，别把阅读器页面存成存档。
+    const pageUrl = (wc.getURL && wc.getURL()) || '';
+    if (PDFURL.isPdfViewUrl(pageUrl)) {
+      const src = PDFURL.filePathOf(pageUrl);
+      const pdfPath = uniquePath(dir, base + '.pdf');
+      try {
+        if (!src) throw new Error('找不到原始 PDF 路径');
+        fs.copyFileSync(src, pdfPath);
+        return { ok: true, path: pdfPath, type: 'PDF' };
+      } catch (e) {
+        return { ok: false, error: (e && e.message) || String(e) };
+      }
+    }
+
     const savePath = uniquePath(dir, base + ext);
 
     // 注意：Electron 的 webContents.savePage 回调在部分环境下（包括本机 Electron 31）

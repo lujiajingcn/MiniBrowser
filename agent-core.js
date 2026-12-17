@@ -22,6 +22,7 @@ const M = require('./agent-mcp.js');
 const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
 const PDF = require('./pdf-text.js');
+const PDFURL = require('./pdf-url.js');
 const BOOK = require('./book-index.js');
 const SUMMARY = require('./book-summary.js');
 const TOOLS = require('./agent-tools-core.js');
@@ -186,10 +187,14 @@ function sessionSource(s) {
 // 同一本书/同一文档的追问应落在同一个会话，形成「某书笔记」；
 // 切换文档时语境随之切换，不再把所有文档混进一条全局历史。
 
-/** 由 URL 得到稳定 docKey：去 hash/query，与 book-index / reading-progress 同口径。 */
+/** 由 URL 得到稳定 docKey：本地 PDF 统一回落 file:// 形式（与其它模块同口径）。 */
 function docKeyOfUrl(url) {
   const s = String(url || '').trim();
   if (!s) return '';
+  if (PDF.isPdfUrl(s)) {
+    const mapped = PDFURL.docKeyOf(s);
+    if (mapped) return mapped;
+  }
   return s.split('#')[0].split('?')[0];
 }
 

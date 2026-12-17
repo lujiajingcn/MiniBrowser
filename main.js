@@ -89,6 +89,7 @@ const { pathToFileURL } = require('node:url');
 const localFile = require('./local-file');
 const contentConvert = require('./content-convert');
 const contentProtocol = require('./content-protocol');
+const PDFURL = require('./pdf-url.js');
 
 // mb-view:// 必须在 app ready 之前声明为 standard scheme，
 // 否则 Markdown 里的相对图片 URL 无法正确解析。
@@ -600,6 +601,13 @@ app.whenReady().then(() => {
       return {
         ok: true, mode: 'tab', converted: true, kind: viewKind, name,
         url: contentConvert.buildViewUrl(viewKind, filePath)
+      };
+    }
+    // 本地 PDF 走自带 pdf.js 阅读器（文本层可划词/标注）；MVB 可关闭回退 Chromium。
+    if (kind.kind === 'pdf' && process.env.MB_PDF_VIEWER !== '0') {
+      return {
+        ok: true, mode: 'tab', converted: true, kind: 'pdf', name, filePath,
+        url: PDFURL.buildPdfViewUrl(filePath)
       };
     }
     return { ok: true, mode: 'tab', url: pathToFileURL(filePath).href, name, kind: kind.kind };

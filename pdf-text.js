@@ -30,6 +30,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const OCR = require('./ocr.js');
+const PDFURL = require('./pdf-url.js');
 
 // Chromium PDF 阅读器扩展的 origin（内置，不可改）。
 const PDF_VIEWER_ORIGIN = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/';
@@ -155,23 +156,18 @@ function callParser(payload, timeoutMs) {
   });
 }
 
-/** URL 是否看起来是 PDF（本地文件或远程 .pdf）。 */
+/** URL 是否看起来是 PDF（本地文件、自建阅读器或远程 .pdf）。 */
 function isPdfUrl(url) {
   const s = String(url || '').trim();
   if (!s) return false;
+  if (PDFURL.isPdfViewUrl(s)) return true;
   const noQuery = s.split('#')[0].split('?')[0];
   return /\.pdf$/i.test(noQuery);
 }
 
-/** file:// URL → 本地路径；不是本地文件返回空串。 */
+/** URL → 本地路径；不是本地 PDF 返回空串（支持 file:// 与自建阅读器 URL）。 */
 function localPathOf(url) {
-  const s = String(url || '').trim();
-  if (!/^file:\/\//i.test(s)) return '';
-  try {
-    return fileURLToPath(s);
-  } catch (_) {
-    return '';
-  }
+  return PDFURL.filePathOf(String(url || '').trim());
 }
 
 /** 地址里的 #page=N 片段。 */
@@ -429,8 +425,36 @@ async function readViewerPage(pdfUrl, expectTotal) {
   return st.page;
 }
 
+/** 同 readViewerState：自建阅读器页面直接读取 window.__mbPdfViewer.getState()。 */
+async function readHostedViewerState(viewerUrl) {
+  const target = String(viewerUrl || '').split('#')[0].split('?')[0].toLowerCase();
+  let list = [];
+  try {
+    const { webContents } = require('electron');
+    list = webContents.getAllWebContents();
+  } catch (_) {
+    return { page: 0, source: 'none', states: [] };
+  }
+  for (const wc of list) {
+    try {
+      if (wc.getType() !== 'webview') continue;
+      const u = String(wc.getURL() || '').split('#')[0].split('?')[0].toLowerCase();
+      if (u !== target) continue;
+      const st = await wc.executeJavaScript(
+        'window.__mbPdfViewer && window.__mbPdfViewer.getState ? window.__mbPdfViewer.getState() : null'
+      );
+      if (st && Number(st.total) > 0) {
+        return { page: Number(st.page) || 0, total: Number(st.total) || 0, source: 'viewer', states: [] };
+      }
+    } catch (_) { /* 下一个 */ }
+  }
+  return { page: 0, source: 'none', states: [] };
+}
+
 /** 同 readViewerPage，但附带匹配来源与全部候选，便于诊断。 */
 async function readViewerState(pdfUrl, expectTotal) {
+  // 自建 pdf.js 阅读器不是 Chromium 扩展帧，直接问对应 webview 的阅读器状态。
+  if (PDFURL.isPdfViewUrl(pdfUrl)) return await readHostedViewerState(pdfUrl);
   const frames = findViewerFrames();
   const states = [];
   for (const f of frames) {

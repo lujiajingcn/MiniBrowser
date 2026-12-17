@@ -220,6 +220,11 @@
   // ---------------- 工具函数 ----------------
   function normalizeDocKey(url) {
     if (!url) return '';
+    // 本地 PDF（自建阅读器）的 docKey 统一回落到 file:// URL，历史标注继续命中。
+    if (LD.pdfDocKeyOf && LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
+      const key = LD.pdfDocKeyOf(url);
+      if (key) return key;
+    }
     try {
       const u = new URL(url);
       u.hash = '';
@@ -401,10 +406,16 @@
       return;
     }
     if (type === 'bookmark') {
+      // 保留 guest 捕获的位置（PDF 没有标题，靠正文偏移定位）；只补默认值。
       anchor = {
-        start: 0, end: 0, text: anchor.heading || '书签',
-        prefix: '', suffix: '', scrollY: anchor.scrollY || 0,
-        heading: anchor.heading || '', probe: anchor.probe || ''
+        start: Number(anchor.start) || 0,
+        end: Number(anchor.end) || 0,
+        text: String(anchor.text || anchor.heading || '书签'),
+        prefix: String(anchor.prefix || ''),
+        suffix: String(anchor.suffix || ''),
+        scrollY: Number(anchor.scrollY) || 0,
+        heading: String(anchor.heading || ''),
+        probe: String(anchor.probe || '')
       };
     }
     const item = {
@@ -594,6 +605,11 @@
     // 网页 / 后台标签的上报一律忽略，避免弹出标注工具栏。
     if (!isActiveLocalDoc(wv)) {
       if (ch === 'mb-anno-selection-clear') toolbar.classList.add('hidden');
+      return;
+    }
+    // PDF 阅读器的文本层建好后重新铺标注（页面加载事件早于全部页文本层完成）。
+    if (ch === 'mb-anno-text-ready') {
+      loadAndApply(wv);
       return;
     }
     if (ch === 'mb-anno-selection') {
