@@ -65,6 +65,8 @@ function buildResult() {
     uiReady: false,
     buttonReady: false,
     splitterReady: false,
+    toggleOpenOk: false,
+    toggleCloseOk: false,
     drawerOpen: false,
     placeholderOk: false,
     listCount: 0,
@@ -133,6 +135,18 @@ app.whenReady().then(async () => {
     result.buttonReady = await evaluate(win, "!!document.getElementById('mb-artifact-toggle')");
     result.splitterReady = await evaluate(win, "!!document.querySelector('.mb-artifact-resizer .mb-artifact-resizer-grip')");
 
+    // 工具栏按钮是开/关切换：第一次点开、再点收起，aria-pressed 同步。
+    await evaluate(win, "document.getElementById('mb-artifact-toggle').click(); true");
+    await sleep(500);
+    result.toggleOpenOk = await evaluate(win,
+      "!document.getElementById('mb-artifact-drawer').classList.contains('hidden')" +
+      " && document.getElementById('mb-artifact-toggle').getAttribute('aria-pressed') === 'true'");
+    await evaluate(win, "document.getElementById('mb-artifact-toggle').click(); true");
+    await sleep(400);
+    result.toggleCloseOk = await evaluate(win,
+      "document.getElementById('mb-artifact-drawer').classList.contains('hidden')" +
+      " && document.getElementById('mb-artifact-toggle').getAttribute('aria-pressed') === 'false'");
+
     await evaluate(win, 'window.mbAgentArtifactsUI.open()');
     await sleep(700);
     result.drawerOpen = await evaluate(win,
@@ -181,6 +195,8 @@ app.whenReady().then(async () => {
       result.uiReady === true &&
       result.buttonReady === true &&
       result.splitterReady === true &&
+      result.toggleOpenOk === true &&
+      result.toggleCloseOk === true &&
       result.drawerOpen === true &&
       result.placeholderOk === true &&
       result.listCount === 2 &&

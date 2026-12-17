@@ -107,6 +107,8 @@
       'border-radius:5px;cursor:pointer;font-size:15px;line-height:26px;text-align:center;padding:0}',
       '.mb-artifact-icon:hover{background:var(--hover-bg)}',
       '.mb-artifact-icon:disabled{opacity:.45;cursor:default}',
+      // 工具栏入口按钮的「已打开」状态
+      '#' + BUTTON_ID + '[aria-pressed="true"]{background:var(--hover-bg-strong);color:var(--accent)}',
       '#mb-artifact-list,#mb-artifact-detail{flex:1;min-height:0;overflow:auto;padding:8px;box-sizing:border-box}',
       '#mb-artifact-detail{display:flex;flex-direction:column;gap:8px}',
       '#mb-artifact-empty{padding:18px 8px;text-align:center;color:var(--fg-muted);font-size:12px;line-height:1.6}',
@@ -254,10 +256,30 @@
     btn.type = 'button';
     btn.title = '执行产物';
     btn.setAttribute('aria-label', '执行产物');
+    btn.setAttribute('aria-pressed', 'false');
     btn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
       '<use href="#i-artifacts"></use></svg>';
-    btn.addEventListener('click', openDrawer);
+    // 同一个入口开 / 关：面板已打开时再点就收起，不用非得去点右上角的 ×。
+    btn.addEventListener('click', () => {
+      if (isDrawerOpen()) closeDrawer();
+      else openDrawer();
+    });
     toolbar.appendChild(btn);
+  }
+
+  function isDrawerOpen() {
+    const drawer = el(DRAWER_ID);
+    return !!drawer && !drawer.classList.contains('hidden');
+  }
+
+  /** 工具栏按钮跟随面板开合状态：aria-pressed + 提示文案。 */
+  function syncTogglePressed() {
+    const btn = el(BUTTON_ID);
+    if (!btn) return;
+    const open = isDrawerOpen();
+    btn.setAttribute('aria-pressed', open ? 'true' : 'false');
+    btn.title = open ? '收起执行产物' : '执行产物';
+    btn.setAttribute('aria-label', btn.title);
   }
 
   function el(id) { return document.getElementById(id); }
@@ -452,6 +474,7 @@
     applyPanelWidth(panelW, false);
     applyListHeight(listH, false);
     resetDetail();
+    syncTogglePressed();
     loadList().then(() => {
       // 清单刷新后补一次占位文案（空列表 / 有产物两种提示）。
       if (!current) resetDetail();
@@ -462,6 +485,7 @@
     const drawer = el(DRAWER_ID);
     if (drawer) drawer.classList.add('hidden');
     releaseSidebarRoom();
+    syncTogglePressed();
   }
 
   function fmtSize(n) {
@@ -605,6 +629,7 @@
     applyPanelWidth(panelW, false);
     applyListHeight(listH, false);
     resetDetail();
+    syncTogglePressed();
     const content = el('mb-artifact-content');
     if (content) {
       content.classList.remove('placeholder');
@@ -652,6 +677,7 @@
     ensureButton();
     const drawer = ensureDrawer();
     if (drawer) drawer.classList.add('hidden');
+    syncTogglePressed();
   }
 
   boot();
