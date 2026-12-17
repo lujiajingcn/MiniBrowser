@@ -32,6 +32,8 @@ const result = {
   localDebug: null,
   web: {},
   restored: {},
+  dismissed: {},
+  reselected: {},
   errors: [],
   pass: false
 };
@@ -134,6 +136,22 @@ function fireSelection(win, id) {
   ].join(''));
 }
 
+// 文档内容区左键 mousedown：webview-preload 会经 mb-page-pointer-down 通道转发，
+// 这里直接驱动真实的 ipc-message 分支，验证词典卡片在点别处时收起。
+function firePagePointerDown(win, id) {
+  return win.webContents.executeJavaScript([
+    '(function(){',
+    '  var wv=document.getElementById(' + JSON.stringify(id) + ');',
+    '  if (!wv) return false;',
+    '  var e=new CustomEvent("ipc-message");',
+    '  e.channel="mb-page-pointer-down";',
+    '  e.args=[{}];',
+    '  wv.dispatchEvent(e);',
+    '  return true;',
+    '})()'
+  ].join(''));
+}
+
 app.whenReady().then(async () => {
   let win = null;
   try {
@@ -180,6 +198,16 @@ app.whenReady().then(async () => {
     await fireSelection(win, 'doc');
     await sleep(500);
     result.restored = await snapshot(win);
+
+    // 点文档内容区其它位置 → 词典卡片应收起（高亮/下划线工具栏走同一套外部点击收起逻辑）
+    await firePagePointerDown(win, 'doc');
+    await sleep(400);
+    result.dismissed = await snapshot(win);
+
+    // 再划一次词 → 卡片应重新弹出，确认收起不会破坏后续划词
+    await fireSelection(win, 'doc');
+    await sleep(500);
+    result.reselected = await snapshot(win);
   } catch (e) {
     result.errors.push((e && e.stack) || String(e));
   } finally {
@@ -189,6 +217,7 @@ app.whenReady().then(async () => {
       s.progress === false && s.dict === false;
     result.pass = result.helper === true &&
       shown(result.local) && hidden(result.web) && shown(result.restored) &&
+      result.dismissed.dict === false && result.reselected.dict === true &&
       result.errors.length === 0;
     try {
       fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -202,6 +231,8 @@ app.whenReady().then(async () => {
       localDebug: result.localDebug,
       web: result.web,
       restored: result.restored,
+      dismissed: result.dismissed,
+      reselected: result.reselected,
       errors: result.errors
     }));
     cleanupFixtures();

@@ -300,7 +300,14 @@
   function onGuestMessage(wv, e) {
     const ch = e.channel;
     if (ch === 'mb-anno-selection') onSelection(wv, (e.args && e.args[0]) || {});
-    else if (ch === 'mb-anno-selection-clear') {
+    else if (ch === 'mb-page-pointer-down') {
+      // 网页内容区在独立 guest 进程里，点击不会冒泡到外壳 document，
+      // 上面那个 document mousedown 监听器收不到，卡片就关不掉。
+      // webview-preload 每次左键 mousedown 都会转发这个通道，借此收起卡片；
+      // 若这次按下是为了重新划词，mouseup 后的新选区会再把卡片弹出来。
+      // 点标注工具栏/卡片本身都是外壳 DOM，不会走到这里。
+      hide();
+    } else if (ch === 'mb-anno-selection-clear') {
       // 不立刻 hide：用户点标注工具栏发 mousedown 也会触发 clear，
       // 但词典卡片应保留直到用户点别处。这里仅在选区真正为空时才隐藏由 onSelection 处理。
     }
