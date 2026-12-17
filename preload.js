@@ -368,7 +368,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   } catch (_) { /* 注入失败不影响浏览器主流程 */ }
 })();
 
-// 执行产物面板独立注入：在窗口右侧停靠一栏产物列表/预览，不改 agent-panel.js / styles.css。
+// 执行产物面板独立注入：在智能体侧边栏内、对话右侧加一栏产物列表/预览，不改 agent-panel.js / styles.css。
 (function injectAgentArtifactsUI() {
   try {
     const add = () => {

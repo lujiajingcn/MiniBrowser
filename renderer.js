@@ -1722,6 +1722,15 @@ function setSidebarWidth(width, persist = true) {
   return w;
 }
 
+// 供独立注入的面板（执行产物详情栏）临时调整侧边栏：改宽度不写 localStorage，
+// 面板关闭后可恢复原宽度。
+window.mbSidebar = {
+  width: () => currentSidebarWidth,
+  max: () => maxSidebarWidth(),
+  setWidth: (w) => setSidebarWidth(w, false),
+  setCollapsed: (on) => setSidebarCollapsed(!!on)
+};
+
 (function initSidebar() {
   let collapsed = false;
   let savedWidth = SIDEBAR_DEFAULT_W;

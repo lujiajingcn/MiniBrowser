@@ -5,9 +5,10 @@
  *
  * 验证：
  *  1. 独立 UI 注入成功，智能体工具栏出现「执行产物」入口
- *  2. 点击入口后窗口右侧的产物面板打开，并列出 write_file / save_text_clip 产物
+ *  2. 点击入口后智能体侧边栏内的产物面板打开，并列出 write_file / save_text_clip 产物
  *  3. 点击列表项能看到文本预览，IPC 读取正常
  *  4. 清单外路径被拒绝读取
+ *  5. 对话产物入口 showArtifact(rawPath) 能按相对路径定位并打开详情
  *
  * 运行：electron --disable-gpu --no-sandbox diag-agent-artifacts.js
  */
@@ -67,6 +68,7 @@ function buildResult() {
     listCount: 0,
     detailShown: false,
     previewOk: false,
+    showByPathOk: false,
     apiReadOk: false,
     blockedOutside: false,
     errors: [],
@@ -140,6 +142,14 @@ app.whenReady().then(async () => {
     result.previewOk = await evaluate(win,
       "document.getElementById('mb-artifact-content').textContent.includes('产物正文')");
 
+    // 对话里的产物入口走 showArtifact(rawPath)：相对路径应能定位到清单条目并打开详情。
+    await evaluate(win, "window.mbAgentArtifactsUI.showArtifact('report.md')");
+    await sleep(400);
+    result.showByPathOk = await evaluate(win,
+      "!document.getElementById('mb-artifact-drawer').classList.contains('hidden')" +
+      " && document.getElementById('mb-artifact-detail-name').textContent === 'report.md'" +
+      " && document.getElementById('mb-artifact-content').textContent.includes('产物正文')");
+
     result.apiReadOk = await evaluate(win,
       'window.electronAPI.agentArtifactsRead({path:' + JSON.stringify(fixture.clip) + '})' +
       '.then(function(r){return !!(r&&r.ok&&r.text&&r.text.includes("摘录"));})');
@@ -159,6 +169,7 @@ app.whenReady().then(async () => {
       result.listCount === 2 &&
       result.detailShown === true &&
       result.previewOk === true &&
+      result.showByPathOk === true &&
       result.apiReadOk === true &&
       result.blockedOutside === true &&
       result.errors.length === 0;

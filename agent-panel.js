@@ -314,6 +314,49 @@
     return n;
   }
 
+  // ---------- 对话里的产物入口 ----------
+  // 只有「会生成文件」的工具结果才在对话里列为产物；口径与主进程 agent-core.js 一致。
+  const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip']);
+  const ARTIFACT_PATH_KEYS = ['path', 'file', 'filePath', 'outputPath', 'savedPath'];
+
+  function artifactPathOf(name, content) {
+    if (!ARTIFACT_TOOLS.has(String(name || ''))) return '';
+    let result = null;
+    try { result = JSON.parse(String(content || '')); } catch (_) { return ''; }
+    if (!result || typeof result !== 'object' || result.ok === false) return '';
+    for (const key of ARTIFACT_PATH_KEYS) {
+      const v = result[key];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  }
+
+  function baseNameOf(p) {
+    const s = String(p || '').replace(/\\/g, '/');
+    return s.slice(s.lastIndexOf('/') + 1) || s;
+  }
+
+  /** 对话里的一条产物：图标 + 文件名，点击在右侧产物面板打开预览。 */
+  function artifactRow(rawPath, toolName) {
+    const row = h('div', 'ag-artifact-row');
+    const btn = h('button', 'ag-artifact-link');
+    btn.type = 'button';
+    btn.title = (toolName ? toolName + ' · ' : '') + rawPath + '\n点击在右侧产物面板查看';
+    btn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+      '<use href="#i-artifacts"></use></svg><span></span>';
+    const label = btn.querySelector('span');
+    if (label) label.textContent = baseNameOf(rawPath) || '未命名产物';
+    btn.addEventListener('click', () => {
+      const ui = window.mbAgentArtifactsUI;
+      if (ui && typeof ui.showArtifact === 'function') ui.showArtifact(rawPath);
+      else note('产物面板尚未就绪，无法打开：' + rawPath, 'muted');
+    });
+    row.appendChild(btn);
+    el.messages.appendChild(row);
+    el.messages.scrollTop = el.messages.scrollHeight;
+    return row;
+  }
+
   /** 危险工具确认卡片：显示要执行的动作，提供允许/拒绝两个按钮。 */
   function approvalCard(ev) {
     const wrap = h('div', 'ag-approval');
@@ -647,9 +690,16 @@
       if (!s) return;
       currentId = s.id;
       // 网页端模式的对话也接上：继续提问时沿用同一份内容。
+      // tool 消息必须一起带上：网页端会话落盘时用它，丢掉的话下次保存会把
+      // 「执行产物」面板依赖的工具记录抹掉，历史产物就再也扫不到了。
       webMessages = (s.messages || [])
-        .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-        .map((m) => ({ role: m.role, content: String(m.content || '') }));
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'tool'))
+        .map((m) => {
+          const out = { role: m.role, content: String(m.content || '') };
+          if (m.role === 'tool' && m.name) out.name = m.name;
+          if (m.at) out.at = m.at;
+          return out;
+        });
       el.messages.innerHTML = '';
       for (const m of s.messages || []) {
         if (m.role === 'user') bubble('user', m.displayText || m.content || '');
@@ -657,7 +707,10 @@
           const html = m.content ? await htmlOf(m.content) : null;
           bubble('assistant', html || m.content || '(工具调用)', !!html);
         } else if (m.role === 'tool') {
-          note('工具 ' + (m.name || '') + '：' + String(m.content || '').slice(0, 80), 'muted');
+          // 历史会话里也把生成的产物列成可点入口，和实时对话保持一致。
+          const artifactPath = artifactPathOf(m.name, m.content);
+          if (artifactPath) artifactRow(artifactPath, m.name);
+          else note('工具 ' + (m.name || '') + '：' + String(m.content || '').slice(0, 80), 'muted');
         }
       }
       if (!el.messages.children.length) renderWelcome();
@@ -857,8 +910,12 @@
         }
       }
     } else if (ev.type === 'tool') {
-      note((ev.ok ? '工具 ' : '工具失败 ') + (ev.name || '') + '：' +
-        String(ev.detail || '').replace(/\s+/g, ' ').slice(0, 80), 'muted');
+      // 写文件类工具：直接把产物列进对话，点击在右侧面板预览；其它工具仍用一行日志。
+      if (ev.ok && ev.artifact) artifactRow(ev.artifact, ev.name);
+      else {
+        note((ev.ok ? '工具 ' : '工具失败 ') + (ev.name || '') + '：' +
+          String(ev.detail || '').replace(/\s+/g, ' ').slice(0, 80), 'muted');
+      }
       // 工具结果到了：把还在等结果的那张确认卡片收尾。tool 事件不带 token，
       // 但审批与工具执行是串行的，优先按工具名认领，退而取最早的一张。
       let waiting = null;
@@ -1279,8 +1336,19 @@
       // 有工具调用：主进程已通过事件发出工具记录与确认卡片；
       // 这里把工具结果回填给网页端，进入下一轮。
       for (const r of (turn.results || [])) {
-        if (r && r.ok && (r.name === 'write_file' || r.name === 'save_text_clip')) wroteFile = true;
+        if (!r || !r.name) continue;
+        if (r.ok && (r.name === 'write_file' || r.name === 'save_text_clip')) wroteFile = true;
+        // 网页端会话原本只存 user/assistant，导致「执行产物」面板扫不到网页端
+        // 生成的文件（对话里点了会提示未找到）。工具结果与 API 模式一样入库。
+        webMessages.push({
+          role: 'tool',
+          name: r.name,
+          content: JSON.stringify(r.content == null ? {} : r.content),
+          at: Date.now()
+        });
       }
+      // 立即落盘一次：产物面板扫描的是磁盘上的会话文件，不落盘还看不到刚写的文件。
+      await saveWebSession();
       if (answerEl) answerEl.textContent = '';
       question = String(turn.text || '');
       note('已回传工具结果，等待网页端继续回答…', 'muted');

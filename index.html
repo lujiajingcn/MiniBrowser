@@ -177,7 +177,11 @@
     <div class="sidebar-head">
       <span class="sidebar-title">智能体</span>
     </div>
-    <div class="sidebar-body" id="sidebar-body"></div>
+    <!-- 侧边栏底部按列排布：左侧是智能体对话，右侧按需插入「执行产物」详情栏。
+         放在同一行里，产物面板打开时对话仍然可见，不会盖住聊天窗口。 -->
+    <div class="sidebar-columns" id="sidebar-columns">
+      <div class="sidebar-body" id="sidebar-body"></div>
+    </div>
   </aside>
   <!-- 侧边栏右边缘的拖拽手柄：放在 body 层，避免被 sidebar 的 overflow:hidden 裁掉 -->
   <div id="sidebar-resizer" class="sidebar-resizer" title="拖动调整侧边栏宽度" role="separator" aria-orientation="vertical" aria-label="调整侧边栏宽度">

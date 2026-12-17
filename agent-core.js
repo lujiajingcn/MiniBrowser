@@ -340,15 +340,30 @@ function saveRawSession(payload) {
     sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
     createdAt: now,
     updatedAt: now,
-    messages: msgs.map((m) => ({
-      role: m && m.role === 'assistant' ? 'assistant' : 'user',
-      content: String((m && m.content) || '').slice(0, 40000),
-      displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
-      ts: now,
-      // 网页端模式的收尾原因：排查「工具块没执行」时用来区分
-      // 「模型压根没输出工具块」和「我们提前收尾了」。
-      ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {})
-    }))
+    // 保留 tool 消息：网页端的「执行产物」面板靠扫描会话里的工具记录来列文件，
+    // 以前这里把所有非 assistant 都写成 user，工具记录落盘即丢失。
+    messages: msgs.map((m) => {
+      const role = m && m.role === 'tool'
+        ? 'tool' : (m && m.role === 'assistant' ? 'assistant' : 'user');
+      const base = {
+        role,
+        content: String((m && m.content) || '').slice(0, 40000),
+        ts: now
+      };
+      if (role === 'tool') {
+        return Object.assign(base, {
+          name: String((m && m.name) || '').slice(0, 100),
+          // at 用于产物列表的时间排序；缺省时退回本次落盘时间。
+          at: Number(m && m.at) || now
+        });
+      }
+      return Object.assign(base, {
+        displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
+        // 网页端模式的收尾原因：排查「工具块没执行」时用来区分
+        // 「模型压根没输出工具块」和「我们提前收尾了」。
+        ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {})
+      });
+    })
   };
   const r = saveSession(session);
   return r.ok ? { ok: true, sessionId: id, title } : r;
@@ -1029,7 +1044,10 @@ async function handleWebTurn(win, payload) {
           ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
           : '已执行')
         : (toolResult.error || '执行失败');
-      emit(ctrl, { type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail });
+      emit(ctrl, {
+        type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail,
+        artifact: artifactPathOf(call.name, toolResult)
+      });
       results.push({ name: call.name, ok: !!toolResult.ok, content: toolResult });
     }
     return {
@@ -1092,6 +1110,20 @@ function bookNotReadyText(status) {
 }
 
 // ---------- 工具白名单执行 ----------
+
+/** 会生成文件的工具：只有它们的成功结果才在对话里列为「可查看产物」。 */
+const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip']);
+
+/** 从工具结果里取产物路径（与 agent-artifacts.js 的字段口径保持一致）。 */
+function artifactPathOf(name, result) {
+  if (!ARTIFACT_TOOLS.has(String(name || ''))) return '';
+  if (!result || typeof result !== 'object' || result.ok === false) return '';
+  for (const key of ['path', 'file', 'filePath', 'outputPath', 'savedPath']) {
+    const v = result[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
 
 async function executeTool(name, args, ctrl) {
   if (name === 'read_current_page') {
@@ -1592,6 +1624,8 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
         requestId,
         name,
         ok: !!toolResult.ok,
+        // 渲染层据此在对话里列出「产物」入口；相对路径按当前工作区解析。
+        artifact: artifactPathOf(name, toolResult),
         detail: toolResult.ok
           ? (toolResult.note || toolResult.opened ||
             P.truncateText(toolResult.text || toolResult.path || '', 80) ||

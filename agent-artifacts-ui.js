@@ -3,8 +3,10 @@
 /**
  * 执行产物面板（宿主渲染进程，独立注入，不改 agent-panel.js / styles.css）。
  *
- * 在窗口最右侧停靠一栏产物面板：对话窗口与网页区保持可见，列表按会话分组，
- * 点击文件查看文本预览，并可交给系统程序打开或在文件管理器中定位。入口按钮放进智能体工具栏。
+ * 产物详情栏嵌在智能体侧边栏里（对话界面右侧的第二列）：
+ * 打开时对话仍然可见，侧边栏不够宽会自动加宽，关闭后恢复原宽度。
+ * 列表按会话分组，点击文件查看文本预览，并可交给系统程序打开或在文件管理器中定位。
+ * 入口有两处：智能体工具栏按钮，以及对话里生成的产物文件名（showArtifact）。
  */
 
 (function () {
@@ -17,8 +19,14 @@
   const STYLE_ID = 'mb-artifact-style';
   const DRAWER_ID = 'mb-artifact-drawer';
   const BUTTON_ID = 'mb-artifact-toggle';
+  // 面板固定宽度 + 对话最小宽度：侧边栏不够宽时按这两个值自动加宽。
+  const PANEL_W = 320;
+  const CHAT_MIN_W = 280;
   let items = [];
   let current = null;
+  // 为面板临时加宽侧边栏时记录原宽度；关闭时仅在用户没手动改过宽度的情况下恢复。
+  let autoWidth = 0;
+  let prevWidth = 0;
 
   function h(tag, cls, text) {
     const n = document.createElement(tag);
@@ -30,10 +38,10 @@
   function injectStyle() {
     if (document.getElementById(STYLE_ID)) return;
     const css = [
-      // 产物面板停靠在窗口最右侧，作为 body 的 flex 子项：左侧对话窗口和中间网页区保持可见，
-      // 面板只挤压网页区宽度，不再用 absolute 覆盖整个侧边栏。
-      '#' + DRAWER_ID + '{flex:0 1 clamp(300px,26vw,380px);width:clamp(300px,26vw,380px);',
-      'height:100%;display:flex;flex-direction:column;min-width:0;',
+      // 产物详情栏是侧边栏内部的第二列（对话在左、详情在右）：
+      // 不再覆盖对话，也不再是窗口级的独立面板。
+      '#' + DRAWER_ID + '{flex:0 0 ' + PANEL_W + 'px;width:' + PANEL_W + 'px;',
+      'height:100%;display:flex;flex-direction:column;min-width:0;min-height:0;',
       'background:var(--sidebar-bg);color:var(--fg-app);',
       'border-left:1px solid var(--surface-border)}',
       '#' + DRAWER_ID + '.hidden{display:none}',
@@ -64,7 +72,10 @@
       '.mb-artifact-actions{display:flex;gap:6px;flex:0 0 auto}',
       '.mb-artifact-actions button{flex:1;border:1px solid var(--surface-border);background:transparent;',
       'color:var(--fg-app);border-radius:6px;padding:5px 6px;cursor:pointer;font-size:12px}',
-      '.mb-artifact-actions button:hover{background:var(--hover-bg)}'
+      '.mb-artifact-actions button:hover{background:var(--hover-bg)}',
+      // 打开面板时侧边栏要一次性让到足够宽：关掉这段过渡，避免动画过程中
+      // 对话栏先被压扁再弹开。关闭时仍按侧边栏原有过渡平滑收回。
+      'body.sidebar-no-anim .sidebar,body.sidebar-no-anim .sidebar-resizer{transition:none}'
     ].join('\n');
     const style = document.createElement('style');
     style.id = STYLE_ID;
@@ -76,9 +87,10 @@
     let drawer = document.getElementById(DRAWER_ID);
     if (drawer) return drawer;
     injectStyle();
-    // 挂到 body 末尾：排在 app-main 之后，自然成为窗口最右侧的一栏；
-    // 不依赖 #sidebar 存在，收窄窗口时随 flex 一起收缩。
-    if (!document.body) return null;
+    // 挂在侧边栏的列容器里（对话右侧）。诊断宿主没有这层容器时回退到 #sidebar / body。
+    const host = document.getElementById('sidebar-columns')
+      || document.getElementById('sidebar') || document.body;
+    if (!host) return null;
 
     drawer = h('aside', 'hidden');
     drawer.id = DRAWER_ID;
@@ -120,7 +132,7 @@
     detail.append(detailName, detailMeta, content, actions);
 
     drawer.append(head, list, detail);
-    document.body.appendChild(drawer);
+    host.appendChild(drawer);
 
     close.addEventListener('click', closeDrawer);
     refresh.addEventListener('click', () => { loadList().catch(() => {}); });
@@ -158,12 +170,55 @@
     current = null;
   }
 
+  // ---------- 侧边栏宽度：打开面板时保证「对话 + 详情」两栏都放得下 ----------
+  function sidebarWidth() {
+    const api = window.mbSidebar;
+    if (api && typeof api.width === 'function') return api.width();
+    const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width'));
+    return Number.isFinite(v) ? v : 260;
+  }
+
+  function applySidebarWidth(w) {
+    const api = window.mbSidebar;
+    if (api && typeof api.setWidth === 'function') { api.setWidth(w, false); return; }
+    document.documentElement.style.setProperty('--sidebar-width', Math.round(w) + 'px');
+  }
+
+  /** 打开前确保侧边栏展开、宽度至少能同时容纳对话和详情栏。 */
+  function ensureSidebarRoom() {
+    if (document.body.classList.contains('sidebar-collapsed')) {
+      const toggle = document.getElementById('sidebar-toggle');
+      if (toggle) toggle.click();
+    }
+    // 上限与 renderer.js 的 maxSidebarWidth 一致（窗口宽度的 3/4）。
+    const need = Math.min(Math.round(window.innerWidth * 0.75), PANEL_W + CHAT_MIN_W);
+    const cur = sidebarWidth();
+    if (cur >= need) return;
+    if (!prevWidth) prevWidth = cur;
+    autoWidth = need;
+    // 一次性把宽度让到位，避免过渡动画期间对话栏先被压扁再弹开。
+    document.body.classList.add('sidebar-no-anim');
+    applySidebarWidth(need);
+    setTimeout(() => document.body.classList.remove('sidebar-no-anim'), 220);
+  }
+
+  /** 关闭时恢复到打开前的宽度；用户期间手动拖过宽度就不再覆盖用户选择。 */
+  function releaseSidebarRoom() {
+    if (!autoWidth) return;
+    const same = Math.abs(sidebarWidth() - autoWidth) <= 2;
+    const target = prevWidth;
+    autoWidth = 0;
+    prevWidth = 0;
+    if (same && target) applySidebarWidth(target);
+  }
+
   function openDrawer() {
     injectStyle();
     ensureButton();
     const drawer = ensureDrawer();
     if (!drawer) return;
     drawer.classList.remove('hidden');
+    ensureSidebarRoom();
     showList();
     loadList().catch(() => {});
   }
@@ -171,6 +226,7 @@
   function closeDrawer() {
     const drawer = el(DRAWER_ID);
     if (drawer) drawer.classList.add('hidden');
+    releaseSidebarRoom();
   }
 
   function fmtSize(n) {
@@ -253,20 +309,73 @@
     const btn = e.target && e.target.closest ? e.target.closest('.mb-artifact-item') : null;
     if (!btn) return;
     const p = btn.getAttribute('data-path');
-    current = items.find((x) => x.path === p) || null;
-    const detail = el('mb-artifact-detail');
+    openItem(items.find((x) => x.path === p) || null);
+  }
+
+  /** 打开某条产物的详情（列表点选与对话里的产物入口共用这条路径）。 */
+  function openItem(item) {
+    if (!item) return;
+    current = item;
     const name = el('mb-artifact-detail-name');
     const meta = el('mb-artifact-detail-meta');
-    if (detail) detail.classList.remove('hidden');
-    if (name) name.textContent = (current && current.name) || '产物详情';
-    if (meta) meta.textContent = current
-      ? (current.sessionTitle + ' · ' + current.tool + ' · ' + fmtSize(current.size))
-      : '';
     const content = el('mb-artifact-content');
+    if (name) name.textContent = item.name || '产物详情';
+    if (meta) meta.textContent = [item.sessionTitle, item.tool, fmtSize(item.size)]
+      .filter(Boolean).join(' · ');
     if (content) content.textContent = '正在读取…';
-    Promise.resolve(API.agentArtifactsRead({ path: p }))
+    Promise.resolve(API.agentArtifactsRead({ path: item.path }))
       .then(showDetail)
       .catch((err) => showDetail({ ok: false, error: String(err && err.message || err) }));
+  }
+
+  function normPath(p) {
+    return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+  }
+
+  function baseName(p) {
+    const s = String(p || '').replace(/\\/g, '/');
+    return s.slice(s.lastIndexOf('/') + 1) || s;
+  }
+
+  /** 在最近一次清单里按路径定位条目：绝对路径 → 展示路径 → 文件名兜底。 */
+  function findItemByPath(rawPath) {
+    const want = normPath(rawPath);
+    if (!want) return null;
+    return items.find((x) => normPath(x.path) === want)
+      || items.find((x) => normPath(x.displayPath) === want)
+      || items.find((x) => normPath(x.name) === baseName(want))
+      || null;
+  }
+
+  /**
+   * 从对话里的产物入口跳到面板详情。
+   * rawPath 可能是工作区相对路径，也可能是绝对路径；先按绝对路径匹配，
+   * 再按展示路径（相对工作区）匹配，最后才用文件名兜底（同名取最新一条）。
+   */
+  async function showArtifact(rawPath) {
+    const drawer = ensureDrawer();
+    if (!drawer) return;
+    drawer.classList.remove('hidden');
+    ensureSidebarRoom();
+    showList();
+    const content = el('mb-artifact-content');
+    if (content) content.textContent = '正在读取…';
+    await loadList();
+    let item = findItemByPath(rawPath);
+    if (!item) {
+      // 刚生成的产物可能还在落盘路上（网页端工具结果在工具回合结束后才写入会话）：
+      // 短暂等待后重新扫描一次，避免用户点了立即报「未找到」。
+      await new Promise((r) => setTimeout(r, 300));
+      await loadList();
+      item = findItemByPath(rawPath);
+    }
+    if (item) { openItem(item); return; }
+    // 文件已被删除或不在当前工作区：仍然打开详情给出可读提示，而不是静默失败。
+    const nameEl = el('mb-artifact-detail-name');
+    if (nameEl) nameEl.textContent = baseName(rawPath) || '产物详情';
+    const metaEl = el('mb-artifact-detail-meta');
+    if (metaEl) metaEl.textContent = '';
+    showDetail({ ok: false, error: '未找到该产物：' + String(rawPath || '') + '\n可能已被删除，或不在当前工作区。' });
   }
 
   async function onActionClick(e) {
@@ -304,6 +413,8 @@
     open: openDrawer,
     close: closeDrawer,
     refresh: loadList,
+    /** 打开面板并定位到指定产物（对话里的产物入口调用）。 */
+    showArtifact,
     getItems: () => items.slice(),
     isOpen: () => {
       const d = el(DRAWER_ID);

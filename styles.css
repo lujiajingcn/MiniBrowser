@@ -879,10 +879,21 @@ body.sidebar-resizing .sidebar-resizer-grip {
 }
 
 
+/* 侧边栏底部按列排布：智能体对话 +（按需）执行产物详情栏。
+   两栏共享侧边栏宽度，产物面板打开时对话保持可见。 */
+.sidebar-columns {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: row;
+  min-height: 0;
+  min-width: 0;
+}
+
 /* 侧边栏主体：占满剩余高度，背景与侧边栏外壳一致 */
 .sidebar-body {
   flex: 1 1 auto;
   min-height: 0;
+  min-width: 0;
   overflow: auto;
   background: var(--sidebar-bg);
 }
@@ -1316,6 +1327,42 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-note { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); }
 .ag-note.error { color: var(--danger); }
 .ag-note.muted { opacity: 0.8; }
+
+/* 对话里列出的执行产物：文件名按钮，点击在右侧产物面板打开预览 */
+.ag-artifact-row { display: flex; }
+.ag-artifact-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 92%;
+  padding: 4px 9px;
+  border: 1px solid var(--surface-border);
+  border-radius: 6px;
+  background: var(--btn-ghost-bg);
+  color: var(--fg-app);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-artifact-link:hover {
+  background: var(--btn-ghost-hover-bg);
+  color: var(--btn-ghost-hover-fg);
+  border-color: var(--accent);
+}
+.ag-artifact-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ag-artifact-link .icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.ag-artifact-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 危险工具确认卡片：需要用户点允许/拒绝才继续执行 */
 .ag-approval {
