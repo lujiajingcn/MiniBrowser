@@ -7,6 +7,7 @@
  *  - 监听可见 webview 的加载 / guest 滚动上报，经 IPC 落盘阅读进度
  *  - 重新打开同一文档时自动续读：PDF 跳到 #page=N，HTML 滚到上次的 scrollY
  *  - 显示进度卡片（位置、累计时长、最后阅读时间），支持手动续读与清除
+ *  - 只跟踪本地文档（mb-view:// 转换文档、file:// 文档扩展名）；网页不显示也不落盘
  *  - PDF 页码由主进程 pdf-text.js 探测（guest 侧拿不到阅读器内部状态）
  *
  * 约束：与 annotations-ui.js 一样，样式和 DOM 全内联，
@@ -33,6 +34,7 @@
   let lastSaveAt = 0;
   let lastPdfPage = 0;
   let toastTimer = 0;
+  const dismissedDocKeys = new Set(); // 本次会话内手动关闭过提示条的文档
 
   const boundWvs = new WeakSet();
   const seenWvs = new WeakSet();
@@ -52,6 +54,11 @@
       '#mb-progress-summary .mark{font-weight:700;color:#0969da}',
       '#mb-progress-summary .text{flex:1;overflow:hidden;text-overflow:ellipsis}',
       '#mb-progress-summary .time{color:#57606a;font-size:11px}',
+      '#mb-progress-summary .close{flex:0 0 auto;width:20px;height:20px;padding:0;margin-right:-4px;',
+      'border:0;border-radius:5px;background:transparent;color:#8c959f;',
+      'font:16px/20px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;',
+      'text-align:center;cursor:pointer;pointer-events:auto}',
+      '#mb-progress-summary .close:hover{background:rgba(208,215,222,.45);color:#cf222e}',
       '#mb-progress-detail{border-top:1px solid #eaeef2;padding:9px 11px;display:flex;flex-direction:column;gap:7px;cursor:default}',
       '#mb-progress-detail.hidden{display:none}',
       '#mb-progress-detail .line{color:#57606a;font-size:12px;word-break:break-all}',
@@ -68,6 +75,8 @@
       '@media(prefers-color-scheme:dark){',
       '#mb-progress-card{background:#161b22;border-color:#30363d;color:#e6edf3}',
       '#mb-progress-summary .time,#mb-progress-detail .line{color:#8b949e}',
+      '#mb-progress-summary .close{color:#8b949e}',
+      '#mb-progress-summary .close:hover{background:rgba(240,246,252,.1);color:#f85149}',
       '#mb-progress-detail{border-color:#30363d}',
       '#mb-progress-detail button{background:#21262d;border-color:#30363d;color:#e6edf3}',
       '#mb-progress-bar{background:#30363d}',
@@ -87,7 +96,8 @@
     root.innerHTML = [
       '<div id="mb-progress-card">',
       '<div id="mb-progress-summary"><span class="mark">进度</span>',
-      '<span class="text"></span><span class="time"></span></div>',
+      '<span class="text"></span><span class="time"></span>',
+      '<button class="close" type="button" title="关闭进度提示" aria-label="关闭进度提示">×</button></div>',
       '<div id="mb-progress-bar"><i></i></div>',
       '<div id="mb-progress-detail" class="hidden">',
       '<div class="line"></div>',
@@ -105,6 +115,14 @@
     root.querySelector('#mb-progress-summary').addEventListener('click', () => {
       const d = root.querySelector('#mb-progress-detail');
       d.classList.toggle('hidden');
+    });
+    // 关闭只隐藏提示条，不清除阅读进度；后续进度更新也不再把它弹出来。
+    root.querySelector('#mb-progress-summary .close').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!currentDocKey) return;
+      dismissedDocKeys.add(currentDocKey);
+      root.querySelector('#mb-progress-detail').classList.add('hidden');
+      root.classList.add('hidden');
     });
     root.querySelector('#mb-progress-detail').addEventListener('click', onDetailClick);
   }
@@ -138,6 +156,20 @@
 
   function isPdfUrl(url) {
     return /\.pdf(?:[#?]|$)/i.test(String(url || ''));
+  }
+
+  // 阅读进度只服务本地文档：mb-view:// 是内容转换通道，file:// 再看扩展名。
+  // 刻意排除 html/htm/mhtml：网页与 SavedPages 存档不应该出现读书进度条。
+  const LOCAL_DOC_EXT = /\.(pdf|txt|text|md|markdown|epub|mobi|azw|azw3|docx|xlsx|pptx|rtf|csv)$/i;
+  function isLocalDocumentUrl(url) {
+    const s = String(url || '');
+    if (/^mb-view:\/\//i.test(s)) return true;
+    if (!/^file:\/\//i.test(s)) return false;
+    let p = s;
+    try { p = new URL(s).pathname; } catch (_) { /* 保留原串继续判断 */ }
+    try { p = decodeURIComponent(p); } catch (_) { /* 非法编码时不解码 */ }
+    if (/[\\/]SavedPages[\\/]/i.test(p)) return false;
+    return LOCAL_DOC_EXT.test(p);
   }
 
   function withPageHash(url, page) {
@@ -236,6 +268,15 @@
   async function loadAndApply(wv, allowRestore) {
     if (!isRealWebview(wv)) return;
     const url = safeGetUrl(wv);
+    if (!isLocalDocumentUrl(url)) {
+      // 浏览网页时既不显示卡片，也不让旧文档的计时器继续累计。
+      currentDocKey = '';
+      currentRecord = null;
+      lastPosition = null;
+      lastTickAt = 0;
+      root.classList.add('hidden');
+      return;
+    }
     const key = normalizeDocKey(url);
     if (!key) return;
 
@@ -301,6 +342,7 @@
   function savePosition(wv, position) {
     if (!isRealWebview(wv) || !position || !currentDocKey) return;
     const url = safeGetUrl(wv);
+    if (!isLocalDocumentUrl(url)) return;
     const key = normalizeDocKey(url);
     if (!key || key !== currentDocKey) {
       // 后台标签上报时，只更新它自己的文档，不抢当前文档的焦点
@@ -330,6 +372,7 @@
   }
 
   function onGuestMessage(wv, e) {
+    if (!isLocalDocumentUrl(safeGetUrl(wv))) return;
     const ch = e.channel;
     const payload = (e.args && e.args[0]) || {};
     if (ch === 'mb-progress-report') {
@@ -354,7 +397,7 @@
     const wv = activeWebview();
     if (!wv) return;
     const url = safeGetUrl(wv);
-    if (!url || !isPdfUrl(url)) return;
+    if (!url || !isLocalDocumentUrl(url) || !isPdfUrl(url)) return;
     const key = normalizeDocKey(url);
     if (key !== currentDocKey) return;
 
@@ -395,7 +438,7 @@
 
   // ---------------- 卡片渲染 ----------------
   function renderCard() {
-    if (!currentRecord) {
+    if (!currentRecord || dismissedDocKeys.has(currentDocKey)) {
       root.classList.add('hidden');
       return;
     }
@@ -431,6 +474,7 @@
         if (r && r.ok) {
           currentRecord = null;
           lastPosition = null;
+          dismissedDocKeys.delete(key);
           renderCard();
           toast('已清除阅读进度');
         } else {
@@ -464,9 +508,12 @@
   window.mbReadingProgress = {
     getDocKey: () => currentDocKey,
     getRecord: () => currentRecord,
+    getDismissed: () => dismissedDocKeys.has(currentDocKey),
     normalizeDocKey,
     withPageHash,
     isPdfUrl,
+    isLocalDocumentUrl,
+    restoreHint: () => { dismissedDocKeys.delete(currentDocKey); renderCard(); },
     refresh: () => loadAndApply(activeWebview(), false),
     restore: () => {
       const wv = activeWebview();

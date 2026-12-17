@@ -12,13 +12,14 @@
  *  - 开发版：<main.js 所在目录>/ReadingProgress
  *  - MB_READING_PROGRESS_DIR 环境变量可覆盖（诊断/测试用）
  *
- * docKey 是去掉 hash 后的稳定 URL（由宿主 UI 计算）：
+ * docKey 是去掉 hash 后的稳定 URL（由宿主 UI 计算）。只接收本地文档：
  *  - mb-view://<kind>/<encodeURIComponent(绝对路径)>  （本地转换文档）
- *  - file:///... 或 http(s)://...                     （PDF / 网页 / 文本）
+ *  - file:///...                                     （PDF / 本地文本等文档）
+ *  网页（http(s)、html/htm/mhtml、SavedPages 存档）不显示也不落盘。
  *
  * 位置有两种形态：
  *  - page：PDF，page / totalPages（Chromium 内置阅读器用 #page=N 定位）
- *  - scroll：mb-view 转换后的 HTML / 普通网页，scrollY + ratio
+ *  - scroll：mb-view 转换后的 HTML / 本地文本，scrollY + ratio
  *
  * 安全边界与 annotations.js 相同：hash 文件名、长度上限、原子写、
  * 删除走回收站、损坏文件不静默覆盖。
