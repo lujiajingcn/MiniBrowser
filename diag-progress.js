@@ -46,8 +46,11 @@ function writeFixtures() {
   const preloadUrl = pathToFileURL(path.join(ROOT, 'webview-preload.js')).href;
   fs.writeFileSync(HOST_HTML, [
     '<!doctype html><html><head><meta charset="utf-8"><title>progress diag host</title></head><body>',
+    // 模拟真实布局：左侧智能体栏 260px，右侧文档区域 .app-main。
+    '<div class="app-main" style="position:absolute;left:260px;top:0;width:700px;height:700px">',
     '<webview id="wv" src="' + pathToFileURL(DOC_FILE).href + '" preload="' + preloadUrl + '" ',
-    'style="position:absolute;left:0;top:0;width:900px;height:700px"></webview>',
+    'style="width:100%;height:100%"></webview>',
+    '</div>',
     '</body></html>'
   ].join(''), 'utf8');
 }
@@ -96,6 +99,12 @@ function saveResult(result) {
   }
 }
 
+// 用临时 userData，避免诊断把 localStorage（提示条位置等）写进真实应用配置。
+try {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  app.setPath('userData', path.join(OUT_DIR, 'userdata'));
+} catch (_) { /* ignore */ }
+
 app.whenReady().then(async () => {
   const result = buildResult();
   const P = require('./reading-progress');
@@ -134,6 +143,10 @@ app.whenReady().then(async () => {
     await win.loadFile(HOST_HTML);
     await guestReady;
     await sleep(700);
+    // 清掉上一次诊断留下的提示条停靠位置，保证默认位置断言稳定。
+    await win.webContents.executeJavaScript(
+      "try{localStorage.removeItem('mb_progress_card_pos')}catch(e){}; true"
+    );
 
     // 1. UI 注入
     try {
@@ -181,6 +194,35 @@ app.whenReady().then(async () => {
         '(function(){var r=window.mbReadingProgress&&window.mbReadingProgress.getRecord&&' +
         'window.mbReadingProgress.getRecord();return r?{scrollY:r.scrollY,mode:r.mode}:null;})()'
       );
+
+      // 2.5 提示条位置：默认在文档区域底部；拖动后停靠左右边缘并持久化
+      result.cardPos = await win.webContents.executeJavaScript(`(function(){
+        const root = document.getElementById('mb-progress-root');
+        const main = document.querySelector('.app-main');
+        if (!root || !main || root.classList.contains('hidden')) {
+          return { ok: false, reason: 'card hidden' };
+        }
+        const rr0 = root.getBoundingClientRect(), mr = main.getBoundingClientRect();
+        const inside = (r) => r.left >= mr.left - 1 && r.right <= mr.right + 1 &&
+          r.top >= mr.top - 1 && r.bottom <= mr.bottom + 1;
+        const inside0 = inside(rr0);
+        const nearBottom = Math.abs(rr0.bottom - (mr.bottom - 16)) <= 2;
+        const sum = document.querySelector('#mb-progress-summary');
+        const x = Math.round(rr0.left + 40), y = Math.round(rr0.top + 8);
+        sum.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: x, clientY: y }));
+        window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: x + 300, clientY: y }));
+        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, clientX: x + 300, clientY: y }));
+        const rr1 = root.getBoundingClientRect();
+        const inside1 = inside(rr1);
+        const dockedRight = Math.abs(rr1.right - (mr.right - 16)) <= 2;
+        const dragged = Math.round(rr1.left - rr0.left) > 100;
+        let stored = null;
+        try { stored = JSON.parse(localStorage.getItem('mb_progress_card_pos') || 'null'); } catch (_) {}
+        return { ok: true, inside0, nearBottom, inside1, dockedRight, dragged, stored: !!stored,
+          left0: Math.round(rr0.left), top0: Math.round(rr0.top),
+          left1: Math.round(rr1.left), right1: Math.round(rr1.right),
+          mainRight: Math.round(mr.right) };
+      })()`);
 
       // 3. 关闭按钮：只隐藏提示条，不清记录，也不被进度刷新弹回
       result.closeButtonReady = await win.webContents.executeJavaScript(
@@ -265,6 +307,10 @@ app.whenReady().then(async () => {
       !!result.saved && result.saved.mode === 'scroll' && result.saved.scrollY > 800 &&
       !!result.hostRecord && result.hostRecord.scrollY > 800 &&
       result.closeButtonReady === true &&
+      result.cardPos && result.cardPos.ok === true && result.cardPos.inside0 === true &&
+      result.cardPos.nearBottom === true && result.cardPos.inside1 === true &&
+      result.cardPos.dockedRight === true && result.cardPos.dragged === true &&
+      result.cardPos.stored === true &&
       result.closeHidesCard === true &&
       result.closeKeepsProgress === true &&
       result.hintRestored === true &&
@@ -283,6 +329,7 @@ app.whenReady().then(async () => {
       saved: result.saved,
       hostRecord: result.hostRecord,
       closeButtonReady: result.closeButtonReady,
+      cardPos: result.cardPos,
       closeHidesCard: result.closeHidesCard,
       closeKeepsProgress: result.closeKeepsProgress,
       hintRestored: result.hintRestored,

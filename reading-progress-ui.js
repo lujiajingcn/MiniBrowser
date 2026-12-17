@@ -7,6 +7,7 @@
  *  - 监听可见 webview 的加载 / guest 滚动上报，经 IPC 落盘阅读进度
  *  - 重新打开同一文档时自动续读：PDF 跳到 #page=N，HTML 滚到上次的 scrollY
  *  - 显示进度卡片（位置、累计时长、最后阅读时间），支持手动续读与清除
+ *  - 卡片默认停在文档页面底部（不再压住智能体对话栏），可拖动并吸附到页面左右边缘
  *  - 只跟踪本地文档（mb-view:// 转换文档、file:// 文档扩展名）；网页不显示也不落盘
  *  - PDF 页码由主进程 pdf-text.js 探测（guest 侧拿不到阅读器内部状态）
  *
@@ -48,6 +49,11 @@
   let lastPdfPage = 0;
   let toastTimer = 0;
   const dismissedDocKeys = new Set(); // 本次会话内手动关闭过提示条的文档
+  // 提示条位置：相对文档区域（.app-main）的左上角；拖动后停靠到左右边缘并持久化。
+  const CARD_POS_KEY = 'mb_progress_card_pos';
+  let cardPos = null;
+  let dragState = null;
+  let lastDragAt = 0;
 
   const boundWvs = new WeakSet();
   const seenWvs = new WeakSet();
@@ -63,7 +69,11 @@
       '#mb-progress-root.hidden,#mb-progress-toast.hidden{display:none}',
       '#mb-progress-card{background:#fff;border:1px solid #d0d7de;border-radius:10px;',
       'box-shadow:0 4px 18px rgba(0,0,0,.14);overflow:hidden;min-width:230px;max-width:330px;cursor:pointer}',
-      '#mb-progress-summary{display:flex;align-items:center;gap:8px;padding:7px 11px;white-space:nowrap}',
+      '#mb-progress-summary{display:flex;align-items:center;gap:8px;padding:7px 11px;white-space:nowrap;cursor:grab}',
+      // 拖动中：抓手光标 + 禁止选中文字 + 轻微抬升阴影
+      '#mb-progress-root.dragging,#mb-progress-root.dragging #mb-progress-card{cursor:grabbing}',
+      '#mb-progress-root.dragging{user-select:none}',
+      '#mb-progress-root.dragging #mb-progress-card{box-shadow:0 10px 28px rgba(0,0,0,.24)}',
       '#mb-progress-summary .mark{font-weight:700;color:#0969da}',
       '#mb-progress-summary .text{flex:1;overflow:hidden;text-overflow:ellipsis}',
       '#mb-progress-summary .time{color:#57606a;font-size:11px}',
@@ -126,8 +136,15 @@
     (document.body || document.documentElement).appendChild(toast);
 
     root.querySelector('#mb-progress-summary').addEventListener('click', () => {
+      // 刚拖动结束时松手产生的 click 不当作「展开详情」。
+      if (Date.now() - lastDragAt < 250) return;
       const d = root.querySelector('#mb-progress-detail');
       d.classList.toggle('hidden');
+      // 展开/收起会改变高度，重新收敛到文档区域内。
+      if (!root.classList.contains('hidden')) {
+        const r = root.getBoundingClientRect();
+        applyCardPos(clampCardPos(r.left, r.top));
+      }
     });
     // 关闭只隐藏提示条，不清除阅读进度；后续进度更新也不再把它弹出来。
     root.querySelector('#mb-progress-summary .close').addEventListener('click', (e) => {
@@ -145,6 +162,147 @@
   const root = $('#mb-progress-root');
   const detail = $('#mb-progress-detail');
   const toastEl = $('#mb-progress-toast');
+
+  // ---------------- 卡片位置 / 拖动停靠 ----------------
+  /** 文档页面区域：优先 .app-main（浏览器主体），没有时退回整个窗口。 */
+  function docAreaRect() {
+    const main = document.querySelector('.app-main');
+    return (main || document.body || document.documentElement).getBoundingClientRect();
+  }
+
+  function cardBox() {
+    const r = root.getBoundingClientRect();
+    return { w: r.width || 260, h: r.height || 42 };
+  }
+
+  /** 把卡片限制在文档区域内部，避免盖回智能体对话栏。 */
+  function clampCardPos(left, top) {
+    const m = docAreaRect();
+    const { w, h } = cardBox();
+    const pad = 10;
+    const minLeft = Math.round(m.left + pad);
+    const minTop = Math.round(m.top + pad);
+    const maxLeft = Math.round(Math.max(minLeft, m.right - w - pad));
+    const maxTop = Math.round(Math.max(minTop, m.bottom - h - pad));
+    return {
+      left: Math.min(maxLeft, Math.max(minLeft, Math.round(left))),
+      top: Math.min(maxTop, Math.max(minTop, Math.round(top)))
+    };
+  }
+
+  function applyCardPos(pos) {
+    cardPos = { left: pos.left, top: pos.top };
+    root.style.left = pos.left + 'px';
+    root.style.top = pos.top + 'px';
+    root.style.right = 'auto';
+    root.style.bottom = 'auto';
+  }
+
+  function savedCardPos() {
+    try {
+      const o = JSON.parse(localStorage.getItem(CARD_POS_KEY) || 'null');
+      if (o && Number.isFinite(o.dx) && Number.isFinite(o.dy)) return o;
+    } catch (_) { /* 隐私模式或脏数据都按未保存处理 */ }
+    return null;
+  }
+
+  /** 首次显示：恢复上次停靠位置；没有记录就放到文档页面底部左侧。 */
+  function ensureCardPos() {
+    if (cardPos) {
+      applyCardPos(clampCardPos(cardPos.left, cardPos.top));
+      return;
+    }
+    const m = docAreaRect();
+    const saved = savedCardPos();
+    if (saved) {
+      applyCardPos(clampCardPos(m.left + saved.dx, m.top + saved.dy));
+      return;
+    }
+    const { h } = cardBox();
+    applyCardPos(clampCardPos(m.left + 16, m.bottom - h - 16));
+  }
+
+  function persistCardPos() {
+    if (!cardPos) return;
+    const m = docAreaRect();
+    try {
+      localStorage.setItem(CARD_POS_KEY, JSON.stringify({
+        dx: Math.round(cardPos.left - m.left),
+        dy: Math.round(cardPos.top - m.top)
+      }));
+    } catch (_) { /* 忽略 */ }
+  }
+
+  /** 松手后吸附到最近的左右边缘（停靠），纵向保持用户拖到的位置。 */
+  function dockCard() {
+    if (!cardPos) return;
+    const m = docAreaRect();
+    const { w } = cardBox();
+    const pad = 16;
+    const leftDock = Math.round(m.left + pad);
+    // 右侧停靠位置不能比左侧更靠左（窗口很窄时退化为左侧）。 
+    const rightDock = Math.round(Math.max(leftDock, m.right - w - pad));
+    const center = cardPos.left + w / 2;
+    const dockLeft = center < m.left + m.width / 2;
+    applyCardPos(clampCardPos(dockLeft ? leftDock : rightDock, cardPos.top));
+  }
+
+  function onCardDragMove(e) {
+    if (!dragState) return;
+    const dx = e.clientX - dragState.x;
+    const dy = e.clientY - dragState.y;
+    if (!dragState.moved && Math.abs(dx) + Math.abs(dy) > 4) {
+      dragState.moved = true;
+      root.classList.add('dragging');
+    }
+    if (!dragState.moved) return;
+    applyCardPos(clampCardPos(dragState.left + dx, dragState.top + dy));
+    e.preventDefault();
+  }
+
+  function onCardDragUp() {
+    window.removeEventListener('mousemove', onCardDragMove);
+    window.removeEventListener('mouseup', onCardDragUp, true);
+    if (!dragState) return;
+    const moved = dragState.moved;
+    dragState = null;
+    root.classList.remove('dragging');
+    if (!moved) return;
+    lastDragAt = Date.now();
+    dockCard();
+    persistCardPos();
+  }
+
+  function onCardMouseDown(e) {
+    if (e.button !== 0) return;
+    // 关闭按钮等交互控件不触发拖动
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    const r = root.getBoundingClientRect();
+    dragState = { x: e.clientX, y: e.clientY, left: r.left, top: r.top, moved: false };
+    window.addEventListener('mousemove', onCardDragMove);
+    window.addEventListener('mouseup', onCardDragUp, true);
+    e.preventDefault();
+  }
+
+  // 拖动用摘要栏作抓手：详情区保留文字选择，不与拖动冲突。
+  const dragHandle = $('#mb-progress-summary');
+  if (dragHandle) {
+    dragHandle.title = '拖动可移动进度提示，松手自动停靠到页面左右边缘';
+    dragHandle.addEventListener('mousedown', onCardMouseDown);
+  }
+
+  // 窗口 / 侧边栏 / 产物栏宽度变化都会改变文档区域，重新收敛卡片位置。
+  try {
+    const ro = new ResizeObserver(() => {
+      if (!cardPos || root.classList.contains('hidden')) return;
+      applyCardPos(clampCardPos(cardPos.left, cardPos.top));
+    });
+    ro.observe(document.querySelector('.app-main') || document.body);
+  } catch (_) { /* 老环境无 ResizeObserver 时退回窗口 resize */ }
+  window.addEventListener('resize', () => {
+    if (!cardPos || root.classList.contains('hidden')) return;
+    applyCardPos(clampCardPos(cardPos.left, cardPos.top));
+  });
 
   // ---------------- 工具函数 ----------------
   function normalizeDocKey(url) {
@@ -212,8 +370,25 @@
     if (!toastEl) return;
     toastEl.textContent = String(msg || '');
     toastEl.classList.remove('hidden');
+    positionToast();
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 3200);
+  }
+
+  /** 操作提示同样放在文档页面底部居中，不压住智能体对话栏。 */
+  function positionToast() {
+    if (!toastEl) return;
+    const m = docAreaRect();
+    const w = toastEl.offsetWidth || 200;
+    const pad = 16;
+    const left = Math.round(Math.min(
+      Math.max(m.left + pad, m.left + (m.width - w) / 2),
+      Math.max(m.left + pad, m.right - w - pad)
+    ));
+    toastEl.style.left = left + 'px';
+    toastEl.style.top = Math.round(m.bottom - 70) + 'px';
+    toastEl.style.right = 'auto';
+    toastEl.style.bottom = 'auto';
   }
 
   function fmtDuration(ms) {
@@ -466,7 +641,14 @@
       root.classList.add('hidden');
       return;
     }
+    const wasHidden = root.classList.contains('hidden');
     root.classList.remove('hidden');
+    if (wasHidden) {
+      // 先算好尺寸再定位，避免在旧坐标闪一下。
+      root.style.visibility = 'hidden';
+      ensureCardPos();
+      root.style.visibility = '';
+    }
     const rec = currentRecord;
     let posText = '';
     let percent = 0;
@@ -533,6 +715,7 @@
     getDocKey: () => currentDocKey,
     getRecord: () => currentRecord,
     getDismissed: () => dismissedDocKeys.has(currentDocKey),
+    getCardPos: () => (cardPos ? Object.assign({}, cardPos) : null),
     normalizeDocKey,
     withPageHash,
     isPdfUrl,
