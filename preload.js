@@ -136,8 +136,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dictTranslate: (text) => ipcRenderer.invoke('mb-dict-translate', text),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
-  // 请求主进程打开一个独立的新窗口
-  createWindow: (url) => ipcRenderer.send('mb-create-window', url),
+  // 请求主进程打开一个独立的新窗口；referrer = 来源页（新窗口首个请求要带 Referer）
+  createWindow: (url, referrer) => ipcRenderer.send('mb-create-window', { url, referrer: referrer || '' }),
+  // 新窗口启动时取「在新窗口中打开」的目标地址（没有则返回 null）
+  takeWindowLaunch: () => ipcRenderer.invoke('mb-take-window-launch'),
   // 无边框窗口控制：action = 'min' | 'max' | 'close'
   windowControl: (action) => ipcRenderer.send('mb-win-control', action),
   // 打开宿主窗口的开发者工具（看侧边栏/智能体日志；区别于 <webview> 网页的 DevTools）

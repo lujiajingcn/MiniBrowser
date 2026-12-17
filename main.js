@@ -836,7 +836,21 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-ipcMain.on('mb-create-window', (event, url) => {
+// 「在新窗口中打开」的目标地址：按 webContents.id 暂存，由新窗口的渲染进程主动来取。
+// 不能靠 did-finish-load 时 executeJavaScript 写全局变量：那发生在渲染脚本执行之后，
+// 新窗口只会停在默认首页。
+const pendingWindowLaunch = new Map(); // webContents.id -> { url, referrer }
+
+ipcMain.handle('mb-take-window-launch', (event) => {
+  const rec = pendingWindowLaunch.get(event.sender.id) || null;
+  pendingWindowLaunch.delete(event.sender.id);
+  return rec;
+});
+
+ipcMain.on('mb-create-window', (event, payload) => {
+  // 兼容旧调用（直接传 url）与新调用（{ url, referrer }）。
+  const url = typeof payload === 'string' ? payload : (payload && payload.url) || '';
+  const referrer = typeof payload === 'string' ? '' : (payload && payload.referrer) || '';
   if (!url || typeof url !== 'string') return;
   const w = new BrowserWindow({
     width: 1280,
@@ -853,10 +867,10 @@ ipcMain.on('mb-create-window', (event, url) => {
       sandbox: false
     }
   });
+  const wcId = w.webContents.id;
+  pendingWindowLaunch.set(wcId, { url, referrer });
+  w.webContents.once('destroyed', () => pendingWindowLaunch.delete(wcId));
   w.loadFile(path.join(__dirname, 'index.html'));
-  w.webContents.on('did-finish-load', () => {
-    w.webContents.executeJavaScript(`window.mbLaunchUrl = ${JSON.stringify(url)}`);
-  });
 });
 
 /**
@@ -901,7 +915,11 @@ app.on('web-contents-created', (event, contents) => {
       try {
         const host = contents.hostWebContents || contents;
         const win = BrowserWindow.fromWebContents(host);
-        if (win) win.webContents.send('mb-open-in-tab', url);
+        // 带上来源页：新标签的首个请求需要 Referer（微博图片 CDN 会拦无 Referer 的请求）。
+        // details.referrer 已按页面的 referrer policy 计算过；页面声明 no-referrer 时
+        // 这里就是空串，不要再拿 guest 当前地址补回去（那等于改写站点隐私策略）。
+        const pageUrl = (details && details.referrer && details.referrer.url) || '';
+        if (win) win.webContents.send('mb-open-in-tab', { url, referrer: pageUrl });
       } catch (e) {
         require('./crash-guard').dump('popup-forward-skipped',
           (e && e.stack) || String(e));

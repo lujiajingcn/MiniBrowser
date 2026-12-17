@@ -652,9 +652,61 @@ function shouldOpenNewTab(href) {
   return true;
 }
 
+// 点击链接后会由宿主新建 webview 打开，这不是浏览器原生导航，宿主不知道来源页；
+// 不补 Referer 的话，新标签的首个请求是「裸导航」——微博图片 CDN（wx*.sinaimg.cn）
+// 会把「像浏览器但没有 Referer」的请求判成盗链，直接返回 403 Forbidden（nginx），
+// 而 Edge 原生点击自带 Referer 所以正常。
+// 按页面声明（rel=noreferrer / referrerpolicy / <meta name="referrer">）
+// 算出这次点击该带的 Referer；返回空串表示不带。
+// 默认策略与 Chromium 一致（strict-origin-when-cross-origin）：跨域只给 origin。
+function linkReferrer(a, targetUrl) {
+  try {
+    const rel = String((a && a.getAttribute && a.getAttribute('rel')) || '').toLowerCase();
+    if (/(^|\s)noreferrer(\s|$)/.test(rel)) return '';
+    let policy = String((a && a.getAttribute && a.getAttribute('referrerpolicy')) || '').toLowerCase();
+    if (!policy) {
+      const meta = document.querySelector('meta[name="referrer"]');
+      policy = meta ? String(meta.getAttribute('content') || '').toLowerCase() : '';
+    }
+    if (!policy) policy = 'strict-origin-when-cross-origin';
+    if (policy === 'no-referrer') return '';
+
+    const page = new URL(location.href);
+    // 只对 http(s) 页面给 Referer；file:// 等页面的 origin 是 "null"，传过去没有意义。
+    if (!/^https?:$/.test(page.protocol)) return '';
+    const u = targetUrl ? new URL(targetUrl, location.href) : null;
+    const same = !!(u && page.protocol === u.protocol && page.host === u.host);
+    const downgrade = page.protocol === 'https:' && !!(u && u.protocol === 'http:'); // https → http
+    switch (policy) {
+      case 'same-origin':
+        return same ? page.href : '';
+      case 'strict-origin':
+        return downgrade ? '' : page.origin;
+      case 'strict-origin-when-cross-origin':
+        return downgrade ? '' : (same ? page.href : page.origin);
+      case 'origin':
+        return page.origin;
+      case 'origin-when-cross-origin':
+        return same ? page.href : page.origin;
+      case 'no-referrer-when-downgrade':
+        return downgrade ? '' : page.href;
+      case 'unsafe-url':
+        return page.href;
+      default:
+        return downgrade ? '' : (same ? page.href : page.origin);
+    }
+  } catch (_) {
+    return '';
+  }
+}
+
 function emitNewWindow(url, details = {}) {
   if (!url) return;
-  ipcRenderer.sendToHost('mb-new-window', { url, details });
+  ipcRenderer.sendToHost('mb-new-window', {
+    url,
+    referrer: details.referrer || '',
+    details
+  });
 }
 
 function normalizeHref(href) {
@@ -759,7 +811,7 @@ document.addEventListener(
     if (!href || !shouldOpenNewTab(href)) return;
     e.preventDefault();
     e.stopPropagation();
-    emitNewWindow(href, { via: 'click', target: a.getAttribute('target') });
+    emitNewWindow(href, { via: 'click', target: a.getAttribute('target'), referrer: linkReferrer(a, href) });
   },
   true
 );
@@ -775,7 +827,7 @@ document.addEventListener(
     if (!href || !shouldOpenNewTab(href)) return;
     e.preventDefault();
     e.stopPropagation();
-    emitNewWindow(href, { via: 'mousedown-middle' });
+    emitNewWindow(href, { via: 'mousedown-middle', referrer: linkReferrer(a, href) });
   },
   true
 );
@@ -793,7 +845,7 @@ document.addEventListener(
     if (!href || !shouldOpenNewTab(href)) return;
     e.preventDefault();
     e.stopPropagation();
-    emitNewWindow(href, { via: 'ctrl-click' });
+    emitNewWindow(href, { via: 'ctrl-click', referrer: linkReferrer(a, href) });
   },
   true
 );

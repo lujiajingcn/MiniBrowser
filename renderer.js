@@ -182,6 +182,18 @@ function activeWebview() {
   return t ? t.webview : null;
 }
 
+// 当前页面的真实地址：页面内链接在新标签/新窗口打开时，用它补 Referer。
+// 优先问 guest（tab.url 在导航事件里更新，可能略滞后）。
+function activePageUrl() {
+  const wv = activeWebview();
+  try {
+    const u = wv && typeof wv.getURL === 'function' ? wv.getURL() : '';
+    if (u && /^https?:/i.test(u)) return u;
+  } catch (_) { /* ignore */ }
+  const t = activeTab();
+  return t && t.url && /^https?:/i.test(t.url) ? t.url : '';
+}
+
 function showFavicon(src) {
   if (!src) return hideFavicon();
   faviconEl.src = src;
@@ -229,8 +241,45 @@ function scheduleLoadingSettle(tab, ms) {
 }
 
 // ---------- 标签页管理 ----------
-function createTab(url, setActive = true) {
+/**
+ * 用指定 Referer 打开链接。
+ *
+ * 直接给 <webview> 设 src 时，首个请求由宿主页面（file:// 的 index.html）发起，
+ * 不会带「用户点击的那个网页」的 Referer。微博转发里的「查看图片」指向
+ * wx*.sinaimg.cn 的图片，该 CDN 对「像浏览器但没有 Referer」的请求直接返回
+ * 403 Forbidden（nginx）；Edge 原生点击会带 Referer，所以正常。
+ * 这里改走 loadURL({ httpReferrer })，把来源页补回去，最终 Referer 由 Chromium
+ * 按默认策略（strict-origin-when-cross-origin）裁剪成来源站 origin。
+ */
+function loadUrlWithReferrer(webview, url, referrer) {
+  const go = () => {
+    try {
+      const ret = webview.loadURL(url, { httpReferrer: referrer });
+      if (ret && typeof ret.catch === 'function') ret.catch(() => { /* 失败会在 did-fail-load 体现 */ });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  // 刚 append 的 webview guest 还没建好（同一 tick 内 loadURL 会抛
+  // 「The WebView must be attached to the DOM and the dom-ready event emitted...」），
+  // 正常情况下等 about:blank 的 dom-ready 再导航一次即可；
+  // 万一 dom-ready 不来，2 秒后退回普通 src 导航，至少不会白屏（只是少了 Referer）。
+  if (!go()) {
+    let settled = false;
+    const retry = () => {
+      if (settled) return;
+      settled = true;
+      if (!go()) webview.src = url;
+    };
+    try { webview.addEventListener('dom-ready', retry, { once: true }); } catch (_) { retry(); }
+    setTimeout(retry, 2000);
+  }
+}
+
+function createTab(url, setActive = true, options = {}) {
   const id = ++tabSeq;
+  const referrer = options && options.referrer ? String(options.referrer) : '';
   const tab = {
     id,
     url: url || HOME_URL,
@@ -248,10 +297,12 @@ function createTab(url, setActive = true) {
     webview.setAttribute('preload', window.electronAPI.getWebviewPreloadPath());
   }
   webview.useragent = WEBVIEW_UA;
-  webview.src = url || HOME_URL;
+  // 要带 Referer 时先挂 about:blank 占位：webview 必须先附到 DOM 才能 loadURL。
+  webview.src = referrer ? 'about:blank' : (url || HOME_URL);
   container.appendChild(webview);
   tab.webview = webview;
   tabs.push(tab);
+  if (referrer) loadUrlWithReferrer(webview, url, referrer);
   wireWebview(tab);
   // 全局去粗体已开启时，新建标签也要立即套用；否则新页面会保持粗体。
   if (deboldEnabled) applyPageDebold(webview, true);
@@ -537,10 +588,10 @@ function showContextMenu(x, y, linkUrl) {
     contextMenuList.appendChild(li);
   }
 
-  item('在新标签页中打开', () => createTab(linkUrl));
+  item('在新标签页中打开', () => createTab(linkUrl, true, { referrer: activePageUrl() }));
   item('在新窗口中打开', () => {
     if (window.electronAPI && window.electronAPI.createWindow) {
-      window.electronAPI.createWindow(linkUrl);
+      window.electronAPI.createWindow(linkUrl, activePageUrl());
     }
   });
   divider();
@@ -1479,6 +1530,8 @@ function wireWebview(tab) {
     settleLoading(tab);
   });
   wv.addEventListener('did-navigate', (e) => {
+    // 带 Referer 打开的标签用 about:blank 占位建 guest，这次导航不写地址栏/历史。
+    if (/^about:blank$/i.test(e.url)) return;
     tab.url = e.url;
     restoreZoomFor(tab); // 套用该站点记忆的缩放
     // insertCSS 注入的样式在导航后会被清除，
@@ -1530,7 +1583,9 @@ function wireWebview(tab) {
   });
   wv.addEventListener('new-window', (e) => {
     e.preventDefault();
-    if (/^(https?:|about:|file:)/i.test(e.url)) openUrlFromPage(e.url);
+    // e.referrer 是 Electron 的 Referrer 对象（部分版本没有该字段），有就带给新标签。
+    const referrer = (e.referrer && e.referrer.url) || '';
+    if (/^(https?:|about:|file:)/i.test(e.url)) openUrlFromPage(e.url, referrer);
     else openExternalUrl(e.url);
   });
   // 接收 webview-preload.js 通过 sendToHost 转发的新窗口请求 / 右键菜单
@@ -1539,7 +1594,7 @@ function wireWebview(tab) {
       const payload = e.args && e.args[0] ? e.args[0] : {};
       const url = payload.url;
       if (!url) return;
-      if (/^(https?:|about:|file:)/i.test(url)) openUrlFromPage(url);
+      if (/^(https?:|about:|file:)/i.test(url)) openUrlFromPage(url, payload.referrer || '');
       else openExternalUrl(url);
       return;
     }
@@ -4196,14 +4251,18 @@ if (systemDarkQuery) {
 // 页面内链接的落地行为：按设置决定「新标签打开」还是「当前标签打开」。
 // 注意：拦截始终由 webview-preload 完成，这里只负责决定落到哪里，
 // 因此该开关不需要通知预加载脚本，改动即时生效。
-function openUrlFromPage(url) {
+// referrer：来源页地址。链接点击不是浏览器原生导航，不显式带上就会丢 Referer
+// （微博图片 CDN 这类防盗链站会直接 403，见 loadUrlWithReferrer 注释）。
+function openUrlFromPage(url, referrer = '') {
+  const ref = referrer ? String(referrer) : '';
   if (settings.openLinksInNewTab) {
-    createTab(url);
+    createTab(url, true, { referrer: ref });
     return;
   }
   const wv = activeWebview();
   if (wv) {
-    wv.src = url;
+    if (ref) loadUrlWithReferrer(wv, url, ref);
+    else wv.src = url;
     urlInput.value = url;
   }
 }
@@ -4813,9 +4872,12 @@ try {
 
 // 主进程拦截到的弹窗（页面 window.open() / target="_blank"）→ 在新标签打开
 // 补齐 webview-preload 在 contextIsolation 下无法拦截 window.open 的缺口
+// 载荷兼容两种形态：字符串（旧）与 { url, referrer }（带来源页，避免丢 Referer）。
 if (window.electronAPI && window.electronAPI.onOpenInTab) {
-  window.electronAPI.onOpenInTab((url) => {
-    if (url && /^https?:/i.test(url)) createTab(url);
+  window.electronAPI.onOpenInTab((payload) => {
+    const url = typeof payload === 'string' ? payload : (payload && payload.url) || '';
+    const referrer = typeof payload === 'string' ? '' : (payload && payload.referrer) || '';
+    if (url && /^https?:/i.test(url)) createTab(url, true, { referrer });
   });
 }
 
@@ -4829,6 +4891,26 @@ const restored = settings.restoreSession ? restoreTabs() : false;
 if (!restored) {
   createTab(launchUrl);
 }
+
+// 独立新窗口（右键「在新窗口中打开」）：主进程把目标地址挂在待取队列里，
+// 这里主动拉一次。did-finish-load 晚于本脚本执行，所以不能靠主进程提前写全局变量。
+// 拿到目标就把默认首页标签导航过去（带来源页 Referer），避免多开一个空白标签。
+(async function applyPendingWindowLaunch() {
+  try {
+    if (!window.electronAPI || !window.electronAPI.takeWindowLaunch) return;
+    const info = await window.electronAPI.takeWindowLaunch();
+    const url = info && info.url;
+    if (!url || !/^https?:/i.test(url)) return;
+    const t = activeTab();
+    if (t && tabs.length === 1 && t.url === homeUrl()) {
+      loadUrlWithReferrer(t.webview, url, info.referrer || '');
+      t.url = url;
+      urlInput.value = url;
+      return;
+    }
+    createTab(url, true, { referrer: info.referrer || '' });
+  } catch (_) { /* 拉取失败不影响正常启动 */ }
+})();
 
 // 快捷键：Ctrl/Cmd+Shift+T 重新打开最近关闭的标签
 // Ctrl/Cmd+T 新建标签；Ctrl/Cmd+W 关闭当前标签；Ctrl/Cmd+F 页面内查找；Ctrl/Cmd+O 打开本地文件
