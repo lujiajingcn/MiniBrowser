@@ -134,7 +134,7 @@
     promptMenuEl.innerHTML = '';
     if (!quickPrompts.length) {
       promptMenuEl.appendChild(h('div', 'ag-prompt-empty',
-        '暂无常用提问：输入内容后点输入框右侧的 + 添加'));
+        '暂无常用提问：输入内容后点输入框右侧的星标按钮添加'));
       return;
     }
     quickPrompts.forEach((text) => {
@@ -392,13 +392,14 @@
     promptMenuEl = promptMenu;
     renderPromptMenu();
     const cActions = h('div', 'ag-composer-actions');
-    // 输入框有内容时出现在发送按钮左侧：把当前提问加入常用提问。
+    // 输入框有内容时出现在发送按钮左侧：把当前提问存为常用提问。
+    // 用星标而不是加号：聊天输入区的加号是附件/上传的通用符号，容易误认。
     const addPromptBtn = h('button', 'ag-add-prompt-btn hidden');
     addPromptBtn.type = 'button';
-    addPromptBtn.title = '将当前提问加入常用提问';
-    addPromptBtn.setAttribute('aria-label', '将当前提问加入常用提问');
+    addPromptBtn.title = '存为常用提问';
+    addPromptBtn.setAttribute('aria-label', '存为常用提问');
     addPromptBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
-      '<use href="#i-plus"></use></svg>';
+      '<use href="#i-star"></use></svg>';
     const sendBtn = h('button', 'ag-send-btn primary');
     sendBtn.type = 'button';
     sendBtn.title = '发送';
@@ -1756,7 +1757,7 @@
       }
     });
     el.contextClear.addEventListener('click', () => updateContextChip(''));
-    // 加号按钮：当前输入加入常用提问；mousedown 阻止默认以保持输入框焦点。
+    // 星标按钮：当前输入存为常用提问；mousedown 阻止默认以保持输入框焦点。
     el.addPromptBtn.addEventListener('mousedown', (e) => e.preventDefault());
     el.addPromptBtn.addEventListener('click', addQuickPrompt);
     el.input.addEventListener('dblclick', togglePromptMenu);
