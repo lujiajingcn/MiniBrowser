@@ -11,11 +11,13 @@
   <!-- 注意：正文区只能有 PDF 页面本身。标注锚点按 document.body 文本偏移计算，
        页码/提示用 CSS ::before + data 属性渲染，不产生文本节点。
        书签面板同理：按钮与抽屉里的所有文字都走 data-* + attr()，
-       打开/关闭面板都不改变 document.body.textContent（标注偏移保持稳定）。 -->
+       打开/关闭面板都不改变 document.body.textContent（标注偏移保持稳定）。
+       按钮图标是用户提供的「面板 + 列表」插图复刻（内联 SVG，纯图形无文字，
+       颜色走 currentColor 透明度分级）；按钮必须写成单行——
+       标签间的空白字符也是文本节点，会改变 body.textContent。 -->
   <div id="mbPdfPages" class="pages"></div>
   <div id="mbPdfHud" class="hud" aria-hidden="true"></div>
-  <button id="mbPdfOutlineBtn" class="outline-btn" type="button" hidden
-          aria-label="书签面板" title="书签面板"></button>
+  <button id="mbPdfOutlineBtn" class="outline-btn" type="button" hidden aria-label="书签面板" title="书签面板"><svg viewBox="0 0 79 79" width="30" height="30" aria-hidden="true" focusable="false"><defs><clipPath id="mbPdfOutClip"><rect x="4.25" y="6.25" width="70.5" height="68.5" rx="9"/></clipPath></defs><rect x="4.25" y="6.25" width="70.5" height="68.5" rx="9" fill="currentColor" opacity=".07"/><rect x="11.5" y="13.5" width="52.5" height="46.5" rx="3" fill="currentColor" opacity=".13"/><g fill="currentColor" opacity=".92"><circle cx="27.2" cy="29.8" r="2.1"/><rect x="31" y="28.7" width="18.5" height="2.5" rx="1.25"/><circle cx="27.2" cy="35.9" r="2.1"/><rect x="31" y="34.8" width="18.5" height="2.5" rx="1.25"/><circle cx="33.1" cy="41.9" r="2.1"/><rect x="37.9" y="40.8" width="11.6" height="2.5" rx="1.25"/></g><rect x="70.4" y="25" width="2.4" height="24" rx="1.2" fill="currentColor" opacity=".45"/><g clip-path="url(#mbPdfOutClip)"><rect x="4.25" y="67.1" width="70.5" height="1.9" fill="currentColor" opacity=".5"/><rect x="4.25" y="69" width="70.5" height="10" fill="currentColor" opacity=".1"/></g><rect x="4.25" y="6.25" width="70.5" height="68.5" rx="9" fill="none" stroke="currentColor" stroke-opacity=".5" stroke-width="1.8"/></svg></button>
   <aside id="mbPdfOutline" class="outline-panel" hidden
          aria-label="书签目录"></aside>
   <script src="mb-view://pdf/__asset__/pdf.js"></script>

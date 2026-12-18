@@ -297,11 +297,14 @@ app.whenReady().then(async () => {
     await sleep(400);
     result.outline = await guest.executeJavaScript(`(async () => {
       const out = { btnVisible: false, open: false, textSame: false,
-        items: [], jumpedPage: -1, activeTitle: '' };
+        items: [], jumpedPage: -1, activeTitle: '', btnText: 'x', btnLeft: -1 };
       const btn = document.getElementById('mbPdfOutlineBtn');
       const panel = document.getElementById('mbPdfOutline');
       if (!btn || !panel) return out;
       out.btnVisible = !btn.hidden;
+      // 纯图标按钮：不得贡献任何文本节点（标注偏移安全），且位于左侧
+      out.btnText = btn.textContent;
+      out.btnLeft = Math.round(btn.getBoundingClientRect().left);
       const before = document.body.textContent;
       btn.click();
       // 懒解析：getOutline + dest→页码，给足时间
@@ -341,6 +344,7 @@ app.whenReady().then(async () => {
       result.outlineEmpty && result.outlineEmpty.open === true &&
       result.outlineEmpty.items === 0 && /没有书签/.test(result.outlineEmpty.msg || '') &&
       result.outline && result.outline.btnVisible === true && result.outline.open === true &&
+      result.outline.btnText === '' && result.outline.btnLeft >= 0 && result.outline.btnLeft < 100 &&
       result.outline.textSame === true &&
       result.outline.items.length === 3 &&
       result.outline.items[0].title === '第一章 市场总论' &&

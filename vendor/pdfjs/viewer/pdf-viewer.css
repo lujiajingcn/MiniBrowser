@@ -107,23 +107,31 @@ body {
    文字全部来自 data-* + attr()，不产生文本节点——标注锚点按
    document.body 字符偏移计算，开合面板不得改变文本流。
    抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。 */
+
+/* 纯图标按钮（用户提供的「面板+列表」插图复刻，内联 SVG，无文字）：
+   放在左上角，z-index 高于抽屉(12)，抽屉展开时按钮仍浮在最上层可点击。
+   图标细节多（列表行/滚动条/页脚），按钮相应放大到 40px 保证可辨认。 */
 .outline-btn {
   position: fixed;
-  right: 12px;
+  left: 12px;
   top: 12px;
-  z-index: 11;
+  z-index: 13;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   background: rgba(13, 17, 23, 0.82);
   color: #e6edf3;
   border: 1px solid rgba(240, 246, 252, 0.16);
-  border-radius: 14px;
-  padding: 5px 12px;
-  font: inherit;
+  border-radius: 10px;
   cursor: pointer;
 }
 
-.outline-btn::before {
-  content: attr(data-label);
-  white-space: nowrap;
+.outline-btn svg {
+  display: block;
+  pointer-events: none;
 }
 
 .outline-btn:hover {
@@ -147,7 +155,8 @@ body {
   border-right: 1px solid #30363d;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 10px 0 24px;
+  /* 顶部留白给悬浮的书签按钮，第一条书签不会被盖住 */
+  padding: 52px 0 24px;
   transform: translateX(-100%);
   visibility: hidden;
   transition: transform 0.2s ease, visibility 0.2s;

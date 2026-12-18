@@ -366,7 +366,8 @@
   }
 
   if (outlineBtnEl) {
-    outlineBtnEl.setAttribute('data-label', '书签');
+    // 按钮是纯图标（内联 SVG 书签丝带），不显示文字；
+    // 可访问性靠 aria-label/title 属性，不产生文本节点。
     outlineBtnEl.addEventListener('click', () => setOutlineOpen(!outlineOpen));
   }
   if (outlinePanelEl) {
