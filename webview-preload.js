@@ -386,13 +386,26 @@ function anWrapAnnotation(root, anno) {
   if (!anno || !anno.id) return [];
   let offsets;
   if (anno.type === 'bookmark') {
-    // 书签是零宽锚点，anchor.text 常是标题而非正文片段，不能走文本校验。
-    // 优先按 heading 在全文里定位（书签保存到的是「当前位置的最近标题」），
-    // 找不到再退回保存时的 start。
+    // 书签零宽锚点的解析优先级：
+    // 1) 选区书签（新格式）：item.text 就是选中原文——先按保存偏移做文本
+    //    校验，不一致（文档重排/文本层差异导致偏移漂移）时用前后文重定位。
+    //    旧逻辑只认裸偏移：一旦漂移就会跳错位置，或包裹失败后静默不跳。
+    // 2) 旧书签：text 常是标题或「书签」占位，跳过文本校验，按 heading 精确定位。
+    // 3) 兜底：保存时的裸偏移。
     const full = anTextOf(root);
     const heading = String((anno.anchor && anno.anchor.heading) || '');
-    const at = heading ? full.indexOf(heading) : -1;
-    const p = at >= 0 ? at : (Number(anno.anchor && anno.anchor.start) || 0);
+    const text = String(anno.text || '');
+    let p = -1;
+    if (text && text !== '书签' && text !== heading &&
+        anno.anchor && Number.isFinite(anno.anchor.start)) {
+      const r = anResolveOffsets(root, anno.anchor, text);
+      if (r) p = r[0];
+    }
+    if (p < 0 && heading) {
+      const at = full.indexOf(heading);
+      if (at >= 0) p = at;
+    }
+    if (p < 0) p = Number(anno.anchor && anno.anchor.start) || 0;
     offsets = [p, p];
   } else {
     offsets = anResolveOffsets(root, anno.anchor, anno.text);
@@ -1620,9 +1633,11 @@ ipcRenderer.on('mb-pdf-zoom-push', (_e, payload) => {
 });
 
 // 宿主下发整篇文档的标注列表 → 渲染
+let lastAnnoItems = [];
 ipcRenderer.on('mb-anno-apply', (_e, payload) => {
   try {
     const items = (payload && payload.items) || [];
+    lastAnnoItems = items;
     const r = anDom.anApplyAnnotations(document.body, items);
     ipcRenderer.sendToHost('mb-anno-applied', r);
   } catch (err) {
@@ -1637,6 +1652,14 @@ ipcRenderer.on('mb-anno-jump', (_e, payload) => {
   const id = payload && payload.id;
   let ok = false;
   try { ok = anDom.anScrollTo(document.body, id); } catch (_) { /* ignore */ }
+  if (!ok) {
+    // 兜底：滚到保存时记录的 scrollY——近似位置，总比原地不动让用户猜强。
+    const it = lastAnnoItems.filter((x) => x && x.id === id)[0];
+    const sy = it && it.anchor ? Number(it.anchor.scrollY) || 0 : 0;
+    if (sy > 0) {
+      try { window.scrollTo(0, sy); ok = true; } catch (_) { /* ignore */ }
+    }
+  }
   ipcRenderer.sendToHost('mb-anno-jumped', { id: id || '', ok });
 });
 

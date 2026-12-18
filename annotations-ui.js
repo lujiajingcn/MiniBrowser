@@ -628,6 +628,12 @@
       loadAndApply(wv);
       return;
     }
+    // 跳转结果：失败（标注没包住且 scrollY 兜底也不可用）旧版完全静默，
+    // 用户点了没反应不知道原因；现在明确提示。
+    if (ch === 'mb-anno-jumped') {
+      if (payload && payload.ok === false) toast('未能定位这条标注，文档内容可能已变化');
+      return;
+    }
     if (ch === 'mb-anno-selection') {
       if (!isRealWebview(wv)) return;
       currentWebview = wv;

@@ -32,6 +32,10 @@ const STORE_DIR = path.join(OUT_DIR, 'store');
 const RESULT_FILE = path.join(OUT_DIR, 'result.json');
 
 process.env.MB_ANNOTATIONS_DIR = STORE_DIR;
+// 清掉上一次运行的残留数据：旧标注会在页面加载时被铺上、拆散文本节点，
+// 让后续选区/包裹断言漂移。每次运行都从干净的 store 开始。
+try { fs.rmSync(STORE_DIR, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+fs.mkdirSync(STORE_DIR, { recursive: true });
 
 const DOC_TEXT = '第一章 市场的运行\n\n市场这只看不见的手引导资源流向最需要的地方。价格机制协调千千万万个决策者。';
 
@@ -80,6 +84,7 @@ function buildResult() {
     restored: null,
     floating: null,
     bookmarkSel: null,
+    bookmarkDrift: null,
     errors: [],
     pass: false
   };
@@ -296,6 +301,14 @@ app.whenReady().then(async () => {
     try {
       const key = pathToFileURL(DOC_HTML).href;
       const beforeIds = new Set((A.listAnnotations(key).items || []).map((x) => x.id));
+      // 先清掉已有包裹并归一化文本节点：测试 2 的 fixture 标注会把「价格机制」
+      // 这类文本拆成多个节点，本测试的合成选区假设 4 个字落在同一文本节点内，
+      // 不清理时 setEnd 可能越界抛 IndexSizeError。
+      await win.webContents.executeJavaScript(
+        '(function(){var wv=document.querySelector("webview");' +
+        'if(wv&&wv.send)wv.send("mb-anno-clear");return true;})()'
+      );
+      await sleep(300);
       const picked = await guestEval(guest, [
         '(function(){',
         '  var full = document.body.textContent;',
@@ -352,6 +365,31 @@ app.whenReady().then(async () => {
       };
     } catch (e) { result.errors.push('书签选区: ' + e.message); }
 
+    // 7. 漂移重定位回归：把书签偏移 +5000（模拟文档重排导致的偏移漂移，
+    //    文本/前后文不变），重新铺标注后仍应能按上下文包住正确的「价」字——
+    //    旧逻辑（只认裸偏移）此时包不上，点击跳转毫无反应。
+    try {
+      const key = pathToFileURL(DOC_HTML).href;
+      const all = A.listAnnotations(key).items || [];
+      const bm = all.filter((x) => x.type === 'bookmark').pop();
+      if (!bm || !bm.anchor || !Number.isFinite(bm.anchor.start)) {
+        throw new Error('没有可漂移测试的书签');
+      }
+      const drifted = JSON.parse(JSON.stringify(bm));
+      drifted.anchor.start += 5000;
+      drifted.anchor.end += 5000;
+      await win.webContents.executeJavaScript(
+        '(function(){var wv=document.querySelector("webview");' +
+        'wv.send("mb-anno-apply",{items:' + JSON.stringify([drifted]) + '});return true;})()'
+      );
+      await sleep(500);
+      const spanText = await guestEval(guest,
+        '(function(){var s=document.querySelector(\'.mb-anno-bookmark[data-anno-id="' +
+        String(bm.id).replace(/"/g, '\\"') + '"]\');' +
+        'return s ? s.textContent : null;})()');
+      result.bookmarkDrift = { spanText: spanText, ok: spanText === '价' };
+    } catch (e) { result.errors.push('书签漂移: ' + e.message); }
+
   } catch (e) {
     result.errors.push('主流程: ' + (e && e.stack || String(e)));
   } finally {
@@ -368,6 +406,7 @@ app.whenReady().then(async () => {
       result.floating.noOverlap === true && result.floating.panelOpen === true &&
       result.floating.panelAboveFab === true && result.floating.reset === 18 &&
       result.bookmarkSel && result.bookmarkSel.ok === true &&
+      result.bookmarkDrift && result.bookmarkDrift.ok === true &&
       result.errors.length === 0;
     saveResult(result);
     console.log('DIAG_ANNO_RESULT ' + JSON.stringify({
@@ -389,6 +428,7 @@ app.whenReady().then(async () => {
         added: result.bookmarkSel.added,
         guestMarked: result.bookmarkSel.guestMarked
       },
+      bookmarkDrift: result.bookmarkDrift,
       errors: result.errors
     }));
     cleanupFixtures();
