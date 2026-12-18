@@ -23,6 +23,12 @@
   const hudEl = document.getElementById('mbPdfHud');
   const outlineBtnEl = document.getElementById('mbPdfOutlineBtn');
   const outlinePanelEl = document.getElementById('mbPdfOutline');
+  // 顶部工具栏（跳页/翻页/缩放/查找/打开文件）
+  const tbEl = document.getElementById('mbPdfToolbar');
+  const tbPageInput = document.getElementById('mbTbPageInput');
+  const tbTotalEl = tbEl ? tbEl.querySelector('.tb-total') : null;
+  const tbZoomLabel = document.getElementById('mbTbZoomLabel');
+  const tbFindInput = document.getElementById('mbTbFind');
   const lib = window.pdfjsLib;
 
   let pdfDoc = null;
@@ -83,11 +89,17 @@
     hudEl.classList.add('show');
     clearTimeout(hudTimer);
     hudTimer = setTimeout(() => hudEl.classList.remove('show'), 1400);
+    syncToolbarPage();
+  }
+
+  // 工具栏是 fixed 覆盖层：跳页定位与「当前页」判定都要让出它的高度。
+  function tbPad() {
+    return tbEl && !tbEl.hidden ? 34 : 0;
   }
 
   function computePage() {
     if (!pages.length) return 1;
-    const y = window.scrollY + 24;
+    const y = window.scrollY + 24 + tbPad();
     let page = 1;
     for (let i = 0; i < pages.length; i++) {
       const el = pages[i].el;
@@ -115,11 +127,107 @@
     let page = Math.max(1, Math.min(total || 1, Math.floor(Number(n) || 1)));
     const entry = pages[page - 1];
     if (!entry) return;
-    window.scrollTo(0, entry.el.offsetTop - 12);
+    // 让出顶部工具栏高度，目标页标题不被盖住
+    window.scrollTo(0, entry.el.offsetTop - tbPad() - 12);
     currentPage = page;
     showHud();
     syncOutlineActive();
   }
+
+  // ---------------- 顶部工具栏 ----------------
+  // 硬约束与书签面板一致：不产生文本节点。按钮文字走 aria-label/title，
+  // 总页数与缩放百分比用 data-* + attr()；翻页在阅读器内部完成，
+  // 缩放/查找/打开文件经 webview-preload 中继给宿主执行。
+  let tbZoomPct = 100;
+  // 与宿主 renderer.js 的 ZOOM_PERCENT_PRESETS 保持一致，± 按档位走
+  const TB_ZOOM_PRESETS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
+  function sendToolbarCmd(action, args) {
+    try {
+      window.dispatchEvent(new CustomEvent('mb-pdf-toolbar-cmd', {
+        detail: { args: Object.assign({ action }, args || {}) }
+      }));
+    } catch (_) { /* ignore */ }
+  }
+
+  function syncToolbarPage() {
+    if (tbPageInput && document.activeElement !== tbPageInput) {
+      tbPageInput.value = String(currentPage);
+    }
+    if (tbTotalEl) tbTotalEl.setAttribute('data-label', '/ ' + state.total + ' 页');
+  }
+
+  /** 宿主推送的缩放百分比（菜单 / Ctrl+滚轮 / 智能体 zoom 都会推）。 */
+  function setToolbarZoom(pct) {
+    tbZoomPct = Math.max(30, Math.min(300, Math.round(Number(pct) || 100)));
+    if (tbZoomLabel) tbZoomLabel.setAttribute('data-label', tbZoomPct + '%');
+  }
+
+  function nextZoomPct(dir) {
+    if (dir > 0) {
+      for (const p of TB_ZOOM_PRESETS) {
+        if (p > tbZoomPct + 0.5) return p;
+      }
+      return Math.min(300, tbZoomPct + 10);
+    }
+    for (let i = TB_ZOOM_PRESETS.length - 1; i >= 0; i--) {
+      if (TB_ZOOM_PRESETS[i] < tbZoomPct - 0.5) return TB_ZOOM_PRESETS[i];
+    }
+    return Math.max(30, tbZoomPct - 10);
+  }
+
+  function jumpToInputPage() {
+    if (!tbPageInput) return;
+    const n = parseInt(tbPageInput.value, 10);
+    if (Number.isFinite(n) && n > 0) goToPage(n);
+    else tbPageInput.value = String(currentPage);
+  }
+
+  if (tbEl) {
+    const onBtn = (id, fn) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('click', fn);
+    };
+    onBtn('mbTbFirst', () => goToPage(1));
+    onBtn('mbTbLast', () => goToPage(pages.length || state.total || 1));
+    onBtn('mbTbPrev', () => goToPage(currentPage - 1));
+    onBtn('mbTbNext', () => goToPage(currentPage + 1));
+    onBtn('mbTbZoomOut', () => sendToolbarCmd('zoom', { percent: nextZoomPct(-1) }));
+    onBtn('mbTbZoomIn', () => sendToolbarCmd('zoom', { percent: nextZoomPct(1) }));
+    onBtn('mbTbOpen', () => sendToolbarCmd('open_file_dialog', {}));
+    if (tbPageInput) {
+      tbPageInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          jumpToInputPage();
+          tbPageInput.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          tbPageInput.value = String(currentPage);
+          tbPageInput.blur();
+        }
+      });
+      tbPageInput.addEventListener('blur', jumpToInputPage);
+      tbPageInput.addEventListener('focus', () => tbPageInput.select());
+    }
+    if (tbFindInput) {
+      tbFindInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const text = tbFindInput.value.trim();
+          if (text) sendToolbarCmd('find', { text });
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          tbFindInput.value = '';
+          sendToolbarCmd('find_stop', {});
+        }
+      });
+    }
+  }
+  window.addEventListener('mb-pdf-zoom', (e) => {
+    const pct = e && e.detail ? Number(e.detail.percent) : NaN;
+    if (Number.isFinite(pct)) setToolbarZoom(pct);
+  });
 
   async function renderCanvas(entry) {
     if (!entry || entry.rendered || entry.rendering || !pdfDoc) return;
@@ -432,6 +540,13 @@
       watchCanvases();
       // 文档骨架就绪后才露出书签按钮；fatal 路径（打开失败）不会走到这里。
       if (outlineBtnEl) outlineBtnEl.hidden = false;
+      // 工具栏同步露出：此时总页数已知，页码框/总数有值；
+      // 并让宿主把当前缩放百分比推过来（新开标签时标签不停留在默认 100%）。
+      if (tbEl) {
+        tbEl.hidden = false;
+        syncToolbarPage();
+        try { window.dispatchEvent(new Event('mb-pdf-toolbar-ready')); } catch (_) { /* ignore */ }
+      }
       currentPage = Math.min(state.total, Math.max(1, pageFromHash() || 1));
       if (currentPage > 1) goToPage(currentPage);
       window.addEventListener('scroll', onScroll, { passive: true });
@@ -463,6 +578,8 @@
         filePath: state.filePath
       };
     },
-    goToPage
+    goToPage,
+    // 宿主推送缩放百分比（更新工具栏标签）；不存在时宿主的推送脚本会跳过。
+    setZoomPercent: setToolbarZoom
   };
 })();

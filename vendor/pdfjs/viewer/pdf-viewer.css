@@ -14,7 +14,8 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 18px 0 48px;
+  /* 顶部 52px = 工具栏 34px + 原留白 18px：首页不被固定工具栏盖住 */
+  padding: 52px 0 48px;
   gap: 14px;
 }
 
@@ -72,6 +73,117 @@ body {
   user-select: none;
 }
 
+/* ---------- 文档工具栏 ----------
+   与书签面板同一条硬约束：不产生文本节点（标注锚点按 document.body
+   文本偏移计算）。按钮文字走 aria-label/title，页码总数与缩放百分比
+   用 data-* + CSS attr() 渲染；工具栏是 fixed 覆盖层，不参与布局，
+   offsetTop 只受 .pages 顶部留白（常量）影响。z-index 低于书签抽屉(12)
+   与其按钮(13)，抽屉展开时仍浮在工具栏之上。 */
+.tb {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 11;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  background: rgba(13, 17, 23, 0.88);
+  border-bottom: 1px solid rgba(240, 246, 252, 0.12);
+  color: #e6edf3;
+}
+
+.tb-btn {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: #e6edf3;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tb-btn svg {
+  display: block;
+  pointer-events: none;
+}
+
+.tb-btn:hover {
+  background: rgba(240, 246, 252, 0.12);
+}
+
+.tb-btn:active {
+  background: rgba(240, 246, 252, 0.2);
+}
+
+.tb-page {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tb-input {
+  height: 24px;
+  padding: 0 6px;
+  background: rgba(240, 246, 252, 0.08);
+  border: 1px solid rgba(240, 246, 252, 0.16);
+  border-radius: 6px;
+  color: #e6edf3;
+  font: inherit;
+  outline: none;
+}
+
+.tb-input:focus {
+  border-color: #2f80ed;
+  background: rgba(240, 246, 252, 0.14);
+}
+
+.tb-page .tb-input {
+  width: 46px;
+  text-align: center;
+}
+
+/* 「/ 1384 页」：文字来自 ::before 的 attr()，不产生文本节点 */
+.tb-total::before {
+  content: attr(data-label);
+  white-space: nowrap;
+}
+
+.tb-zoom {
+  flex: 0 0 auto;
+  min-width: 40px;
+  text-align: center;
+}
+
+.tb-zoom::before {
+  content: attr(data-label);
+  white-space: nowrap;
+}
+
+.tb-find {
+  width: 150px;
+}
+
+.tb-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: rgba(240, 246, 252, 0.18);
+}
+
+.tb-flex {
+  flex: 1 1 auto;
+}
+
 /* 页码提示：文字来自 ::before 的 attr()，不进入 DOM 文本，避免污染标注偏移 */
 .hud {
   position: fixed;
@@ -106,48 +218,23 @@ body {
 /* ---------- 书签面板（PDF 原生 outline） ----------
    文字全部来自 data-* + attr()，不产生文本节点——标注锚点按
    document.body 字符偏移计算，开合面板不得改变文本流。
-   抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。 */
+   抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。
+   书签按钮在文档工具栏最左侧（用户指定），复用 .tb-btn 样式。 */
 
-/* 纯图标按钮（用户提供的「面板+列表」插图复刻，内联 SVG，无文字）：
-   放在左上角，z-index 高于抽屉(12)，抽屉展开时按钮仍浮在最上层可点击。
-   图标细节多（列表行/滚动条/页脚），按钮相应放大到 40px 保证可辨认。 */
-.outline-btn {
-  position: fixed;
-  left: 12px;
-  top: 12px;
-  z-index: 13;
-  width: 40px;
-  height: 40px;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(13, 17, 23, 0.82);
-  color: #e6edf3;
-  border: 1px solid rgba(240, 246, 252, 0.16);
-  border-radius: 10px;
-  cursor: pointer;
-}
-
-.outline-btn svg {
-  display: block;
-  pointer-events: none;
-}
-
-.outline-btn:hover {
-  background: rgba(13, 17, 23, 0.96);
-}
-
-.outline-btn.active {
+/* 书签按钮激活态：抽屉展开时高亮；其余布局/悬停/尺寸全部走 .tb-btn。
+   图标是「面板+列表」插图复刻（18px，比其它按钮的 12px 大——插图细节多），
+   纯图形无文字节点。 */
+.tb-outline.active {
   background: #2f80ed;
-  border-color: #2f80ed;
   color: #fff;
 }
 
 .outline-panel {
   position: fixed;
   left: 0;
-  top: 0;
+  /* 从工具栏（高 34px）下沿开始：工具栏含最左侧书签按钮始终完整可见可点，
+     抽屉展开也不会盖住它（无需再靠 z-index 压过工具栏）。 */
+  top: 34px;
   bottom: 0;
   width: 300px;
   z-index: 12;
@@ -155,8 +242,7 @@ body {
   border-right: 1px solid #30363d;
   overflow-y: auto;
   overflow-x: hidden;
-  /* 顶部留白给悬浮的书签按钮，第一条书签不会被盖住 */
-  padding: 52px 0 24px;
+  padding: 10px 0 24px;
   transform: translateX(-100%);
   visibility: hidden;
   transition: transform 0.2s ease, visibility 0.2s;

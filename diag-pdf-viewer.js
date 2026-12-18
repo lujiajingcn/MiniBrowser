@@ -297,19 +297,27 @@ app.whenReady().then(async () => {
     await sleep(400);
     result.outline = await guest.executeJavaScript(`(async () => {
       const out = { btnVisible: false, open: false, textSame: false,
-        items: [], jumpedPage: -1, activeTitle: '', btnText: 'x', btnLeft: -1 };
+        items: [], jumpedPage: -1, activeTitle: '', btnText: 'x', btnLeft: -1,
+        inToolbar: false, isFirst: false, btnHitAfterOpen: false };
       const btn = document.getElementById('mbPdfOutlineBtn');
       const panel = document.getElementById('mbPdfOutline');
       if (!btn || !panel) return out;
       out.btnVisible = !btn.hidden;
-      // 纯图标按钮：不得贡献任何文本节点（标注偏移安全），且位于左侧
+      // 纯图标按钮：不得贡献任何文本节点（标注偏移安全）
       out.btnText = btn.textContent;
+      // 书签按钮 = 文档工具栏最左侧一项（用户指定位置）
+      out.inToolbar = !!(btn.parentElement && btn.parentElement.id === 'mbPdfToolbar');
+      out.isFirst = !!(btn.parentElement && btn.parentElement.firstElementChild === btn);
       out.btnLeft = Math.round(btn.getBoundingClientRect().left);
       const before = document.body.textContent;
       btn.click();
       // 懒解析：getOutline + dest→页码，给足时间
       await new Promise((r) => setTimeout(r, 1500));
       out.open = panel.classList.contains('open');
+      // 抽屉展开后书签按钮必须仍可点击（抽屉从工具栏下沿开始，不盖按钮）
+      const br = btn.getBoundingClientRect();
+      const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+      out.btnHitAfterOpen = !!hit && (hit === btn || btn.contains(hit));
       out.items = Array.from(panel.querySelectorAll('.outline-item')).map((el) => ({
         title: el.getAttribute('data-title'),
         page: Number(el.getAttribute('data-page')) || 0,
@@ -345,6 +353,8 @@ app.whenReady().then(async () => {
       result.outlineEmpty.items === 0 && /没有书签/.test(result.outlineEmpty.msg || '') &&
       result.outline && result.outline.btnVisible === true && result.outline.open === true &&
       result.outline.btnText === '' && result.outline.btnLeft >= 0 && result.outline.btnLeft < 100 &&
+      result.outline.inToolbar === true && result.outline.isFirst === true &&
+      result.outline.btnHitAfterOpen === true &&
       result.outline.textSame === true &&
       result.outline.items.length === 3 &&
       result.outline.items[0].title === '第一章 市场总论' &&
