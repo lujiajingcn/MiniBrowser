@@ -88,7 +88,11 @@
       '#mb-anno-fab{position:absolute;right:16px;bottom:18px;pointer-events:auto;border:1px solid #d0d7de;background:#fff;border-radius:20px;padding:7px 13px;cursor:pointer;box-shadow:0 3px 12px rgba(0,0,0,.14);display:flex;align-items:center;gap:6px}',
       '#mb-anno-fab:hover{background:#f6f8fa}',
       '#mb-anno-fab .badge{background:#0969da;color:#fff;border-radius:9px;padding:0 6px;font-size:11px;min-width:18px;text-align:center}',
-      '#mb-anno-panel{position:absolute;right:16px;bottom:62px;width:360px;max-height:min(70vh,600px);background:#fff;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.2);display:flex;flex-direction:column;overflow:hidden}',
+      // ★ 面板必须自行恢复 pointer-events：root 是全屏覆盖层（pointer-events:none
+      // 避免挡页面），只有 button/textarea/input 被重新放开；面板行是 div（cursor:pointer
+      // 的可点区域），不放开的话真实鼠标点击会穿过面板落到下层页面上——
+      // 合成 .click() 绕过命中测试，测不出这一类缺陷。
+      '#mb-anno-panel{position:absolute;right:16px;bottom:62px;width:360px;max-height:min(70vh,600px);background:#fff;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 8px 32px rgba(0,0,0,.2);display:flex;flex-direction:column;overflow:hidden;pointer-events:auto}',
       '#mb-anno-panel header{display:flex;align-items:center;gap:6px;padding:9px 12px;border-bottom:1px solid #eaeef2;font-weight:600}',
       '#mb-anno-panel header .title{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}',
       '#mb-anno-panel header button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:5px;padding:3px 8px;cursor:pointer;font-size:12px}',

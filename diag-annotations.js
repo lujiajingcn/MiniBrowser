@@ -438,9 +438,22 @@ app.whenReady().then(async () => {
       const jumped = await win.webContents.executeJavaScript('window.__jumped || null');
       const spanCount = await guestEval(guest,
         'document.querySelectorAll(\'[data-anno-id="diag-viewpoint"]\').length');
+      // 命中测试：行中心的最上层元素必须在面板内（root 是 pointer-events:none 的
+      // 全屏覆盖层，面板若不自行放开，真实鼠标点击会穿过行落到下层页面上；
+      // 合成 click 绕过命中测试，这一条是唯一的防线）
+      const hitTest = await win.webContents.executeJavaScript(`(function(){
+        const r = document.querySelector('#mb-anno-item[data-id="diag-viewpoint"]');
+        if (!r) return { row: false };
+        const b = r.getBoundingClientRect();
+        const top = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2);
+        return { row: true, pe: getComputedStyle(r).pointerEvents,
+                 topInPanel: !!(top && r.contains(top)) };
+      })()`);
       result.panelJump = {
-        jumped, spanCount,
-        ok: !!jumped && jumped.ok === true && jumped.id === 'diag-viewpoint' && spanCount === 1
+        jumped, spanCount, hitTest,
+        ok: !!jumped && jumped.ok === true && jumped.id === 'diag-viewpoint' &&
+          spanCount === 1 && hitTest && hitTest.row === true &&
+          hitTest.pe !== 'none' && hitTest.topInPanel === true
       };
       await win.webContents.executeJavaScript(
         '(function(){var c=document.querySelector(\'#mb-anno-panel button[data-act="panel-close"]\');' +
