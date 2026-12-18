@@ -104,7 +104,10 @@ function readZip(buffer) {
     let data = buf.subarray(dataStart, dataEnd);
     if (method === 8) {
       try {
-        data = zlib.inflateRawSync(data);
+        // 上面的预算校验用的是中央目录声明的 rawSize（攻击者可控），解压本身必须
+        // 另有硬上限：伪造 ZIP（声明 1MB、实际展开 10GB）会先分配完内存、展开完
+        // 才被大小不符检查拦下。带上限后 inflate 直接抛错，走下方失败分支。
+        data = zlib.inflateRawSync(data, { maxOutputLength: MAX_ENTRY_BYTES });
       } catch (e) {
         throw new Error('ZIP 条目解压失败：' + name + '（' + ((e && e.message) || String(e)) + '）');
       }

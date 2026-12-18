@@ -138,6 +138,10 @@ function fetchText(url, referer, ua, extraHeaders) {
 
     req.on('response', (res) => {
       if (res.statusCode >= 400) {
+        // 与「清单过大」分支同理需要 abort：finish 已清掉超时定时器，未消费的
+        // 响应与底层连接只能悬置等网络栈回收——每次拉 403/404 清单（防盗链
+        // 站点常态）就悬置一条。
+        try { req.abort(); } catch (_) { /* ignore */ }
         finish(new Error('HTTP ' + res.statusCode));
         return;
       }

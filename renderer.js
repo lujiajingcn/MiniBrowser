@@ -1633,8 +1633,10 @@ function wireWebview(tab) {
       const payload = (e.args && e.args[0]) || {};
       const tbArgs = payload.args || {};
       if (tbArgs.action === 'toolbar_ready') {
-        // 工具栏刚就绪：把当前缩放百分比推过去，标签不再停留在默认 100%
-        pushZoomToPdfToolbar(wv, currentZoomPercent());
+        // 工具栏刚就绪：把当前缩放百分比推过去，标签不再停留在默认 100%。
+        // 必须传本标签的 tab：无参会取「活动标签」的缩放——会话恢复时多个
+        // 后台 PDF 陆续上报就绪，会拿到活动页的百分比，首次放大跳度过大。
+        pushZoomToPdfToolbar(wv, currentZoomPercent(tab));
         return;
       }
       mbDocCommand(tbArgs).catch(() => { /* 调度器内部已兜底 */ });
@@ -1709,6 +1711,7 @@ function wireWebview(tab) {
     }
     if (e.channel === 'mb-videos-updated') {
       lastPageVideos = (e.args && e.args[0]) || [];
+      lastPageVideosWv = wv; // 登记来源：requestDomVideos 据此判断列表是否属于当前标签
       // 唤醒正在等这次上报的调用方（工具栏「下载视频」按钮）
       const waiters = videoReportWaiters;
       videoReportWaiters = [];
@@ -3148,6 +3151,10 @@ findBtn.addEventListener('click', () => {
 //   ② 网络嗅探：主进程 webRequest 抓到的媒体请求（含 m3u8/MPD 解析出的清晰度变体）
 // ① 抓不到跨域 iframe、DASH、无扩展名媒体与分离音轨，② 正好补齐这些死角。
 let lastPageVideos = []; // 最近一次上报的页面视频列表
+// 上面的列表是哪个 webview 上报的：requestDomVideos 超时兜底时只认本标签的
+// 上报，防止切标签后拿到上一个标签的视频列表（上报事件不分来源，全局变量
+// 会被任何标签覆写）。
+let lastPageVideosWv = null;
 let videoReportWaiters = []; // 等待「guest 上报视频列表」的回调
 
 // 从一组源里挑「最适合下载」的那个：Vimeo config 最优先，其次 HLS，再次 mp4，最后兜底
@@ -3229,7 +3236,9 @@ function requestDomVideos(timeoutMs) {
       if (done) return;
       done = true;
       videoReportWaiters = videoReportWaiters.filter((f) => f !== finish);
-      resolve(lastPageVideos);
+      // 只认本 webview 上报的列表；超时兜底给空列表（提示「未检测到视频」）——
+      // 拿上一个标签的视频去下载，下到的要么是错的要么 403。
+      resolve(lastPageVideosWv === wv ? lastPageVideos : []);
     };
     videoReportWaiters.push(finish);
     setTimeout(finish, wait);
@@ -4117,7 +4126,10 @@ function renderDownloads() {
   list.forEach((rec) => {
     const li = document.createElement('li');
     li.className =
-      'dl-item' + (rec.done ? ' done' : '') + (rec.state === 'interrupted' ? ' interrupted' : '');
+      // video 类对应 styles.css 的 🎬 前缀（.dl-item.video .dl-name::before）；
+      // 旧实现从不加这个类，视频下载条目永远显示不出标记（死 CSS 规则）。
+      'dl-item' + (rec.done ? ' done' : '') + (rec.state === 'interrupted' ? ' interrupted' : '') +
+      (rec.kind === 'video' ? ' video' : '');
 
     const name = document.createElement('div');
     name.className = 'dl-name';
@@ -4494,7 +4506,15 @@ if (impFileInput) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const parsedRoot = window.BookmarksIO.parseNetscapeBookmarks(String(reader.result || ''));
+      // 解析异常必须落到用户可见的提示：以前裸调用一旦抛错（如畸形实体码点），
+      // 整个导入静默失败——没有 toast、没有任何痕迹。
+      let parsedRoot;
+      try {
+        parsedRoot = window.BookmarksIO.parseNetscapeBookmarks(String(reader.result || ''));
+      } catch (e) {
+        toast('书签解析失败：' + ((e && e.message) || e));
+        return;
+      }
       const flat = window.BookmarksIO.flattenBookmarks(parsedRoot);
       if (!flat.length) {
         toast('未从文件中解析到书签链接');
@@ -5052,6 +5072,15 @@ document.addEventListener('keydown', (e) => {
     hideZoomMenu();
     return;
   }
+  // 其余浮层同理：查找条/收藏弹层/视频选择器/区域框选各自的 Esc 监听只
+  // preventDefault 不 stopPropagation——不在此拦截的话，无框模式下按 Esc 会
+  // 「关掉浮层的同时退出无框模式」（工具栏/标签栏突然全部弹出）。
+  const otherOverlayOpen =
+    (findBar && !findBar.classList.contains('hidden')) ||
+    (bmPopover && !bmPopover.classList.contains('hidden')) ||
+    (videoPickerEl && !videoPickerEl.classList.contains('hidden')) ||
+    (regionPicker && !regionPicker.classList.contains('hidden'));
+  if (otherOverlayOpen) return;
   if (isFrameless2()) exitFrameless2();
   else if (document.body.classList.contains('frameless')) applyFrameless(false);
 });
@@ -6190,6 +6219,10 @@ async function webChatLogout(providerId) {
   const provider = webProviderById(providerId);
   const sess = webChatSessions.get(providerId);
   if (sess) {
+    // 先停掉进行中的轮询循环：循环闭包持有这个 sess 的引用，登出后
+    // webChatAbort 按 id 已查不到它——不置 aborted 的话孤儿循环会对着
+    // 已销毁的 guest 继续发 webExec 空转最长 4 分钟，且「停止」无效。
+    sess.aborted = true;
     closeWebChatVerifyOverlay(sess);
     try { if (sess.wv.parentNode) sess.wv.parentNode.removeChild(sess.wv); } catch (e) { /* 忽略 */ }
     webChatSessions.delete(providerId);
@@ -7136,8 +7169,9 @@ async function mbDocCommand(args) {
     const text = String(args.text || '').trim();
     if (!text) return { ok: false, error: '查找关键词为空' };
     findInput.value = text;
+    // openFindBar() 在输入框已有内容时会自动 runFind(true) 一次；这里再调一次
+    // 会连发两次 findInPage(findNext:true)，视口停在第 2 处命中而非第 1 处。
     openFindBar();
-    runFind(true);
     return { ok: true, note: '已在当前文档查找「' + text + '」，命中处已高亮' };
   }
   if (action === 'find_stop') {

@@ -278,13 +278,16 @@ async function cookieHeaderFor(url) {
 function fetchJson(url, descriptor) {
   return new Promise((resolve) => {
     let done = false;
+    let req = null;
+    let timer = null;
     const finish = (v) => {
       if (done) return;
       done = true;
+      if (timer) clearTimeout(timer);
       resolve(v);
     };
     try {
-      const req = net.request({ url, session: session.defaultSession });
+      req = net.request({ url, session: session.defaultSession });
       const d = descriptor || {};
       const ua = d.ua || 'Mozilla/5.0';
       try {
@@ -317,6 +320,13 @@ function fetchJson(url, descriptor) {
       req.on('error', (e) => {
         finish({ ok: false, error: '拉取 config 失败：' + ((e && e.message) || e) });
       });
+      // 超时护栏：config 服务器接受连接但不响应（限速/honeypot）时，没有它
+      // 这个 promise 永不 resolve——且此路径发生在 active.set 之前（下载面板
+      // 连条目都不会出现），用户点下载后毫无反应、永无报错。
+      timer = setTimeout(() => {
+        try { req.abort(); } catch (_) { /* ignore */ }
+        finish({ ok: false, error: '拉取 config 超时（服务器未响应）' });
+      }, 20000);
       req.end();
     } catch (e) {
       finish({ ok: false, error: '拉取 config 失败：' + ((e && e.message) || e) });

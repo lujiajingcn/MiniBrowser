@@ -137,10 +137,26 @@
     };
   }
 
+  // webview 元素从不会被赋 id（renderer.js 只设 className），原 sig 恒退化为
+  // 'wv#key'——同一文档开两个标签时切换，sig 相同 → 事件被吞，伴读 UI/标注/
+  // 进度模块会一直绑在已隐藏的旧 webview 上（划词高亮发去另一个标签）。
+  // 用 WeakMap 给每个 webview 发唯一序号，元素销毁后自动回收。
+  const wvSeqIds = new WeakMap();
+  let wvSeqCounter = 0;
+  function wvUnique(wv) {
+    if (!wv) return 'none';
+    let n = wvSeqIds.get(wv);
+    if (!n) {
+      n = 'wv' + (++wvSeqCounter);
+      wvSeqIds.set(wv, n);
+    }
+    return n;
+  }
+
   let lastSig = null;
   function refresh() {
     const s = snapshot();
-    const sig = (s.webview ? (s.webview.id || 'wv') + '#' + s.key : 'none');
+    const sig = s.webview ? wvUnique(s.webview) + '#' + s.key : 'none';
     if (sig === lastSig) return false;
     lastSig = sig;
     try {

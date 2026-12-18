@@ -239,7 +239,10 @@ function anSerializeSelection(root) {
   const sel = doc.getSelection();
   if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
   const range = sel.getRangeAt(0);
-  const text = String(sel.toString() || range.toString() || '').slice(0, AN_MAX_TEXT_LEN);
+  // 文本必须与偏移取自同一个 Range：sel.toString() 会把所有 range 拼起来
+  // （Ctrl+拖选多段选择），而 start/end 只序列化 getRangeAt(0)——两者混用
+  // 会让保存的文本与锚点永远对不上，标注存进文件却永远渲染/跳转失败。
+  const text = String(range.toString() || '').slice(0, AN_MAX_TEXT_LEN);
   if (!text.trim()) return null;
 
   const start = anOffsetOf(root, range.startContainer, range.startOffset);
@@ -608,6 +611,24 @@ function anCaptureBookmark(root) {
       const visible = r && r.bottom > 8 && r.top < 140;
       const lead = txt.search(/\S/);
       if (visible && lead >= 0) {
+        // 跨文档大容器（Chromium 内置 .txt 阅读器把全文渲染成单个 <pre>）：
+        // 无论滚到哪里它的 rect 都满足顶部带条件，第一个文本节点永远「可见」
+        // → 视点书签恒锚文件开头。容器高于 2 倍视口时改按滚动比例估算正文
+        // 偏移（纯文本文档线性映射足够准），再吸附到下一个非空白字符；
+        // 估算失败（越过文末）则退回常规路径，保守不劣化。
+        const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
+        if (r && vh > 0 && r.height > vh * 2 && full.length > 0) {
+          const maxScroll = Math.max(1,
+            ((doc.documentElement && doc.documentElement.scrollHeight) || 0) - vh);
+          const frac = Math.min(1, Math.max(0, scrollY / maxScroll));
+          let est = Math.floor(full.length * frac);
+          while (est < full.length && !/\S/.test(full.charAt(est))) est++;
+          if (est < full.length) {
+            start = est;
+            anchorText = full.slice(est, est + 40).trim();
+            break;
+          }
+        }
         start = total + lead;
         anchorText = txt.trim().slice(0, 40);
         break;

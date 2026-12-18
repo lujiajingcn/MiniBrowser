@@ -63,8 +63,21 @@ function installWebNetTap(opts) {
   const isTarget = typeof o.isTarget === 'function' ? o.isTarget : defaultIsTarget;
   const interesting = typeof o.interesting === 'function' ? o.interesting : defaultInteresting;
   const filt = { urls: Array.isArray(o.filterUrls) && o.filterUrls.length ? o.filterUrls : DEFAULT_FILTER_URLS };
+  // 运行期轮转：上面的启动检查只在安装时跑一次，write() 原先无条件追加，
+  // 长期运行 web-net.log 会无限增长（只有下次重启才清）。本地跟踪近似字节数，
+  // 超阈值即清空——避免每行都 statSync 的开销。
+  let logBytes = 0;
+  try { logBytes = fs.statSync(file).size; } catch (_) { logBytes = 0; }
   const write = (rec) => {
-    try { fs.appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8'); } catch (_) { /* 忽略 */ }
+    try {
+      const line = JSON.stringify(rec) + '\n';
+      fs.appendFileSync(file, line, 'utf8');
+      logBytes += Buffer.byteLength(line, 'utf8');
+      if (logBytes > MAX_LOG_BYTES) {
+        fs.writeFileSync(file, '', 'utf8');
+        logBytes = 0;
+      }
+    } catch (_) { /* 忽略 */ }
   };
   const brief = (details) => ({
     at: new Date().toISOString(),

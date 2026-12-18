@@ -88,6 +88,11 @@ const fs = require('node:fs');
 const localFile = require('./local-file');
 const contentProtocol = require('./content-protocol');
 
+// Electron 没有 skipTaskbar 状态的 getter（BrowserWindow 只有 setSkipTaskbar，
+// isSkipTaskbar 不存在）；show-server 的 status 要报告「窗口是否被隐藏功能
+// 摘掉了任务栏入口」，只能自行跟踪。三个 setSkipTaskbar 调用点同步维护。
+const skipTaskbarWins = new Set();
+
 // mb-view:// 必须在 app ready 之前声明为 standard scheme，
 // 否则 Markdown 里的相对图片 URL 无法正确解析。
 contentProtocol.registerPrivileges(protocol);
@@ -373,6 +378,7 @@ function setupShowServer() {
         BrowserWindow.getAllWindows().forEach((w) => {
           try {
             w.setSkipTaskbar(false);
+            skipTaskbarWins.delete(w.id);
             if (w.isMinimized()) w.restore();
             if (!w.isVisible()) w.show();
             w.focus();
@@ -443,13 +449,9 @@ function setupShowServer() {
             visible: w.isVisible(),
             minimized: w.isMinimized(),
             focused: w.isFocused(),
-            skipTaskbar: (() => {
-              try {
-                return w.isSkipTaskbar();
-              } catch (_) {
-                return null;
-              }
-            })(),
+            // BrowserWindow 没有 isSkipTaskbar getter（旧代码调它必抛、恒为 null）；
+            // 用三个 setSkipTaskbar 调用点自行维护的跟踪表如实上报。
+            skipTaskbar: skipTaskbarWins.has(w.id),
             bounds: b,
           };
         });
@@ -458,7 +460,7 @@ function setupShowServer() {
           windowCount: wins.length,
           windows: wins,
           displays: require('electron').screen.getAllDisplays().map((d) => ({
-            bounds: d.boundaries,
+            bounds: d.bounds,
             workArea: d.workArea,
             scaleFactor: d.scaleFactor,
           })),
@@ -528,6 +530,7 @@ if (!gotSingleInstanceLock) {
       if (!w.isVisible()) {
         try {
           w.setSkipTaskbar(false);
+          skipTaskbarWins.delete(w.id);
         } catch (_) {
           /* ignore */
         }
@@ -806,6 +809,7 @@ app.whenReady().then(() => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (win) {
       win.setSkipTaskbar(true); // 连任务栏入口也去掉，做到“真正隐藏”
+      skipTaskbarWins.add(win.id);
       win.hide();
     }
   });

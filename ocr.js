@@ -85,7 +85,11 @@ function recognize(pngBuffer) {
   return new Promise((resolve) => {
     let tmp = null;
     try {
-      tmp = path.join(os.tmpdir(), 'mb-ocr-' + process.pid + '-' + key.slice(0, 12) + '.png');
+      // 文件名必须带随机后缀：并发 recognize() 同一图片（扫描版 PDF 重复页常见）
+      // 原先共用 pid+内容hash 路径，先完成者 cleanup 删除文件，后者的
+      // PowerShell Test-Path 落空即报 'image not found' —— OCR 假失败。
+      tmp = path.join(os.tmpdir(), 'mb-ocr-' + process.pid + '-' + key.slice(0, 12) + '-' +
+        Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.png');
       fs.writeFileSync(tmp, pngBuffer);
     } catch (e) {
       resolve({ ok: false, error: '写 OCR 临时图片失败：' + ((e && e.message) || e) });

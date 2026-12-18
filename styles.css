@@ -4,6 +4,13 @@
 :root {
   color-scheme: light;
 
+  /* 字体栈变量：.ag-input / 代码块等直接引用（且部分不带 fallback）。
+     未定义时 var() 在计算值阶段无效——代码块会丢掉等宽字体、JSON 输出对齐错乱。
+     --font-sans 与 body 的字体栈保持一致。 */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei",
+    Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+
   /* 内容区顶部坐标：由 renderer.js 按实际外壳高度写入。
      工具栏在窄窗口下会换行，浮层面板必须跟着下移，不能固定 top。 */
   --chrome-h: 116px;

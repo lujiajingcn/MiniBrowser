@@ -169,7 +169,12 @@
     root.classList.remove('hidden');
   }
 
+  // 过期响应防护：poll 在 await 期间用户可能切了标签并触发新一轮 poll，
+  // 旧响应迟到会无条件 remove('hidden')，把已隐藏的徽标带着旧文档状态
+  // 重新显示出来（dictionary-ui.js 对同类问题有 reqSeq 守卫，这里同口径）。
+  let pollSeq = 0;
   async function poll() {
+    const seq = ++pollSeq;
     const wv = activeWebview();
     if (!wv) {
       currentWebview = null;
@@ -190,6 +195,7 @@
     }
     try {
       const st = await API.bookIndexStatus({ docKey: key, filePath: currentFilePath });
+      if (seq !== pollSeq) return; // 已有更新一轮 poll，丢弃过期响应
       if (!st || st.ok === false) {
         currentStatus = st;
         setChip('', '全文索引 不可用');

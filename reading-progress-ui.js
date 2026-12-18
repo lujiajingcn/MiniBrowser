@@ -41,6 +41,10 @@
 
   let currentWebview = null;
   let currentDocKey = '';
+  // 打开新文档的标记：下一次保存附带 countOpen（reading-progress.js 的合并
+  // 逻辑据此 openCount+1）。旧实现没有任何生产调用点传 countOpen，
+  // 卡片详情里的「打开 N 次」永远是 0。
+  let pendingCountOpen = false;
   let currentTitle = '';
   let currentRecord = null;
   let lastPosition = null;   // 最近一次上报的位置，给定时累计时长复用
@@ -524,6 +528,8 @@
       lastPdfPage = 0;
       // 旧文档的位置不能留着：否则 tickElapsed 会把它记到新文档头上。
       lastPosition = null;
+      // 打开/切到新文档 = 计一次「打开」，由该文档的下一次保存消费。
+      pendingCountOpen = true;
     }
     currentRecord = record;
     renderCard();
@@ -606,6 +612,10 @@
       title: currentTitle,
       addMs
     });
+    if (pendingCountOpen) {
+      payload.countOpen = true;
+      pendingCountOpen = false;
+    }
     lastPosition = Object.assign({}, position);
     lastSaveAt = now;
     API.progressSave(payload).then((r) => {

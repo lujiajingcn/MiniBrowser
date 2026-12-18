@@ -400,6 +400,9 @@ async function stopRecording(event, payload) {
   }
   list += "file '" + escapeConcatPath(frames[frames.length - 1].file) + "'\n";
   try { fs.writeFileSync(listFile, list, 'utf8'); } catch (e) {
+    // 失败也要清临时帧目录：其它出口（无帧/ffmpeg 跑完）都清，唯独这条提前
+    // return 会把整批 JPG 永久留在 os.tmpdir()/mb-record-* 下。
+    try { fs.rmSync(rec.tmpDir, { recursive: true, force: true }); } catch (_) {}
     return { ok: false, error: '生成帧列表失败：' + (e && e.message) };
   }
 

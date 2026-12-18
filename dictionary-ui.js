@@ -125,6 +125,16 @@
     if (seq !== reqSeq) return;
     body.innerHTML = '';
 
+    // 接口失败/参数错误（{ok:false}，如查询词超 64 字、词库加载失败）不能当
+    // 「未收录」展示——旧实现只看 r.found，把真实原因伪装成查无此词。
+    if (r && r.ok === false) {
+      const sug = document.createElement('div');
+      sug.className = 'mb-dict-sug';
+      sug.textContent = '查词失败：' + String(r.error || '未知错误');
+      body.appendChild(sug);
+      return;
+    }
+
     const head = document.createElement('div');
     head.className = 'mb-dict-head';
     const word = document.createElement('span');

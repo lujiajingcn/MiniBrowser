@@ -142,9 +142,12 @@ function rewriteRelativeUrls(bodyHtml, kind, ctx) {
   const dir = String(ctx.filePath).replace(/[\\/][^\\/]*$/, '');
   const sep = /\\/.test(String(ctx.filePath)) ? '\\' : '/';
   const absolute = {
-    'img': 'src', 'video': 'src', 'audio': 'src', 'source': 'src'
+    'img': 'src', 'video': 'src', 'audio': 'src', 'source': 'src', 'a': 'href'
   };
-  return bodyHtml.replace(/<(img|video|audio|source)\b([^>]*)>/gi, (full, tag, attrs) => {
+  // <a> 必须进名单：注释承诺「只改 src/href」，但相对链接（多文件 MD/EPUB 的
+  // 章节互链很常见）此前从不改写，按 mb-view:// 根解析会丢掉源目录 → 点击 404。
+  // \b 保证不会误伤 <abbr>/<article> 等同前缀标签；外链/锚点/data 仍由下方跳过。
+  return bodyHtml.replace(/<(img|video|audio|source|a)\b([^>]*)>/gi, (full, tag, attrs) => {
     const attr = absolute[tag.toLowerCase()];
     const re = new RegExp('(\\b' + attr + '\\s*=\\s*)(["\'])([^"\']*)\\2', 'i');
     return full.replace(re, (m, prefix, quote, value) => {

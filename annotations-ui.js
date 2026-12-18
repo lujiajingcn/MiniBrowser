@@ -51,6 +51,7 @@
   let currentDocKey = '';
   let currentTitle = '';
   let currentItems = [];
+  let annoLoadSeq = 0; // loadAndApply 序号：并发加载乱序返回时只允许最新一轮写状态
   let pendingAnchor = null;    // 当前选区缓存（工具栏点击时 guest 选区可能已丢）
   let pendingAnchorDocKey = ''; // 选区所属文档。两个本地文档标签间切换时工具栏
                                 // 可能还挂着旧选区，书签只认同文档的选区
@@ -367,11 +368,16 @@
       toolbar.classList.add('hidden');
       noteBox.classList.add('hidden');
     }
+    const seq = ++annoLoadSeq;
     currentWebview = wv;
     currentDocKey = key;
     currentTitle = docTitleOf(wv, url);
     try {
       const r = await API.annoList(key);
+      // 已有更新的 loadAndApply 在跑（切标签/切文档）：丢弃这份过期响应，
+      // 否则 currentItems 与 currentDocKey 错配（面板在 B 文档下渲染 A 的
+      // 标注、点删除会拿 A 的 id 去删 B）。
+      if (seq !== annoLoadSeq) return;
       if (!r || !r.ok) {
         currentItems = [];
       } else {
@@ -687,6 +693,12 @@
       return;
     }
     if (ch === 'mb-anno-click') {
+      // guest 发的是 {id, note}，id 不能丢：书签/高亮 span 没有 note，点击
+      // 原先毫无反应（annotation-dom.js 注释称「可点击跳转」是半成品契约）。
+      // 与面板列表点击同行为：发 mb-anno-jump 让 guest 滚动/高亮到该条标注。
+      if (payload.id) {
+        try { wv.send('mb-anno-jump', { id: String(payload.id) }); } catch (_) { /* ignore */ }
+      }
       if (!payload.note) {
         hideBubble();
         return;

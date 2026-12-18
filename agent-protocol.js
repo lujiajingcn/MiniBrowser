@@ -843,7 +843,13 @@ function scanJsonObjects(text) {
         if (depth === 0) { end = j; break; }
       }
     }
-    if (end < 0) break;
+    if (end < 0) {
+      // 未闭合花括号从这个起点产不出完整对象，但其后可能还有真实的工具块——
+      // 旧实现 break 放弃整段剩余扫描，网页端回复里若在真工具块之前出现
+      // 半截 JSON/代码示例，兜底扫描会漏掉其后所有 minibrowser_tool 块。
+      i++;
+      continue;
+    }
     const raw = s.slice(i, end + 1);
     let obj = null;
     try { obj = JSON.parse(raw); } catch (_) { obj = null; }

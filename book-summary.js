@@ -164,7 +164,7 @@ function loadSummary(docKey) {
     return { ok: false, error: '读取摘要失败：' + ((e && e.message) || String(e)) };
   }
   let obj;
-  try { obj = JSON.parse(raw); } catch (_) { return { ok: false, error: '摘要文件损坏（已忽略，不会覆盖）' }; }
+  try { obj = JSON.parse(raw); } catch (_) { return { ok: false, error: '摘要文件损坏（已忽略；重建时将覆盖）' }; }
   const summary = normalizeSummary(obj);
   if (!summary) return { ok: false, error: '摘要文件格式不正确' };
   cachePut(docKey, summary);

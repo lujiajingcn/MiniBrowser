@@ -43,6 +43,11 @@ function resolveArtifactPath(rawPath, workspaceRoot) {
 
 /** 从工具结果里取产物路径；失败结果一律不算产物。 */
 function extractArtifactPath(toolName, result) {
+  // 与对话内产物入口（agent-core.js 的 artifactPathOf / agent-panel.js）同口径：
+  // 只认「生成」产物的工具。旧实现忽略 toolName，read_file 这类「只读过」的
+  // 工作区文件（返回值同样带 path）也会出现在「执行产物」列表里，与面板
+  // 占位文案「任务中调用 write_file 等工具生成的文件」及对话内行为矛盾。
+  if (!CORE.ARTIFACT_TOOLS.has(String(toolName || ''))) return '';
   if (!result || typeof result !== 'object' || result.ok === false) return '';
   for (const key of PATH_KEYS) {
     const v = result[key];

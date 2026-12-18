@@ -651,10 +651,17 @@ function workspaceRoot(cfg) {
 }
 
 /** 请求渲染层抓取当前 webview 的正文；webview 是独立 guest，主进程拿不到 DOM。 */
-function requestRendererContext(win) {
+function requestRendererContext(win, ctrl) {
   return new Promise((resolve) => {
     const token = 'ctx-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     let done = false;
+    // 中止钩子：用户点「停止」时立即返回，而不是干等满 CONTEXT_TIMEOUT_MS
+    // （与 requestApproval / requestRendererSearch 同口径；没有它，
+    // read_current_page 执行中点停止要等 20 秒超时才生效）。
+    const onAbort = () => finish({
+      url: '', title: '', selection: '', pageText: '',
+      pageTextError: '已取消（用户点了停止）',
+    });
     const timer = setTimeout(() => {
       // 渲染层整体卡死才会走到这里（正常繁忙由其内部竞速降级提前回传）。
       // 不再直接判工具失败：带上说明交给模型，让它提示用户而非直接放弃。
@@ -668,9 +675,14 @@ function requestRendererContext(win) {
       done = true;
       clearTimeout(timer);
       pendingContext.delete(token);
+      if (ctrl && ctrl.abortHooks) ctrl.abortHooks.delete(onAbort);
       resolve(value || {});
     }
     pendingContext.set(token, finish);
+    if (ctrl) {
+      if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
+      ctrl.abortHooks.add(onAbort);
+    }
     if (!sendToRenderer(win, 'mb-agent-context-request', { token })) {
       finish({ error: '无法向页面请求上下文' });
     }
@@ -732,6 +744,9 @@ function requestRendererDocCommand(ctrl, args) {
   return new Promise((resolve) => {
     const token = 'doc-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     let done = false;
+    // 中止钩子：用户点「停止」时立即返回（与 requestApproval 同口径；
+    // 否则 control_document 执行中点停止要等满 DOC_COMMAND_TIMEOUT_MS）。
+    const onAbort = () => finish({ ok: false, error: '已取消（用户点了停止）' });
     const timer = setTimeout(() => {
       finish({ ok: false, error: '文档操作执行超时（' + (DOC_COMMAND_TIMEOUT_MS / 1000) + ' 秒），文档可能仍在加载' });
     }, DOC_COMMAND_TIMEOUT_MS);
@@ -740,9 +755,14 @@ function requestRendererDocCommand(ctrl, args) {
       done = true;
       clearTimeout(timer);
       pendingDocCommands.delete(token);
+      if (ctrl && ctrl.abortHooks) ctrl.abortHooks.delete(onAbort);
       resolve(r || { ok: false, error: '文档操作无返回' });
     }
     pendingDocCommands.set(token, { finish });
+    if (ctrl) {
+      if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
+      ctrl.abortHooks.add(onAbort);
+    }
     if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-doc-command', { token, args })) {
       finish({ ok: false, error: '无法下发文档操作（窗口已关闭）' });
     }
@@ -1183,7 +1203,7 @@ async function handleWebTurn(win, payload) {
  * @returns {Promise<{ok:boolean, docKey?:string, filePath?:string, error?:string}>}
  */
 async function currentBookKey(ctrl) {
-  const ctx = await requestRendererContext(ctrl.win);
+  const ctx = await requestRendererContext(ctrl.win, ctrl);
   if (ctx.error) return { ok: false, error: ctx.error };
   const url = String(ctx.url || '');
   if (!PDF.isPdfUrl(url)) {
@@ -1240,14 +1260,17 @@ function artifactPathOf(name, result) {
 
 async function executeTool(name, args, ctrl) {
   if (name === 'read_current_page') {
-    const ctx = await requestRendererContext(ctrl.win);
+    const ctx = await requestRendererContext(ctrl.win, ctrl);
     if (ctx.error) return { ok: false, error: ctx.error };
     let pdfInfo = null;
     // PDF（Chromium 内置阅读器）：正文画在插件画布里，DOM 里读不到，
     // 这里交给主进程用 pdf.js 按「阅读器当前页」取文字。
     if ((ctx.isPdf || PDF.isPdfUrl(ctx.url)) && !ctx.pageText) {
       // 模型可以要更多相邻页（0~3），默认前后各 1 页。
-      const neighbors = Math.max(0, Math.min(3, parseInt(args && args.neighbors, 10) || 1));
+      // 不能用 || 1 吞掉显式的 0：模型传 neighbors:0 意为「只要当前页」（省 token/省 OCR），
+      // 校验层（agent-protocol 的 parseToolArguments）刻意保留 0，执行层必须同口径。
+      const nn = parseInt(args && args.neighbors, 10);
+      const neighbors = Math.max(0, Math.min(3, Number.isFinite(nn) ? nn : 1));
       const pdf = await PDF.readCurrentPageText(ctx.url, { neighbors });
       if (pdf.ok) {
         ctx.pageText = pdf.text || '';
@@ -1478,7 +1501,10 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
           : messages,
         stream: true,
         temperature: cfg.temperature,
-        max_tokens: cfg.maxTokens
+        // 调用方可传 o.maxTokens 收紧单次上限（翻译/摘要按内容长度定），缺省用全局配置。
+        // 旧实现忽略 o.maxTokens：划词翻译/书籍摘要的 intended 上限全部失效，
+        // 实际按全局 maxTokens 走——成本与延迟失控，全局配得过小时还会意外截断。
+        max_tokens: o.maxTokens || cfg.maxTokens
       };
       // 划词翻译等轻量单次调用传 noTools:true，完全不带 tools 字段
       // （部分 OpenAI 兼容端点不接受 tools: []），也不注入默认工具集。
@@ -2165,6 +2191,9 @@ module.exports = {
   abortController,
   repairToolPairing,
   trimHistory,
+  // 产物工具白名单：agent-artifacts.js 的产物面板扫描用同一口径
+  // （对话内 artifactPathOf / agent-panel.js 也认这份名单的语义）。
+  ARTIFACT_TOOLS,
   // 三期导出（供诊断脚本直测）
   getMcpClient,
   syncMcpServers,

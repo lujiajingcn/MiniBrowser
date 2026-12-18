@@ -38,7 +38,13 @@
           if (p[0] === '#') {
             const hex = p[1] === 'x' || p[1] === 'X';
             const code = parseInt(p.slice(2), hex ? 16 : 10);
-            if (!isNaN(code)) return String.fromCodePoint(code);
+            // 畸形实体（码点越界或落在代理区）会让 fromCodePoint 抛 RangeError：
+            // 异常沿 parseNetscapeBookmarks 一路上抛到导入流程的 onload，
+            // 整次书签导入静默失败。非法值保留原文本，与命名实体分支一致。
+            if (!isNaN(code) && code >= 0 && code <= 0x10FFFF &&
+                !(code >= 0xD800 && code <= 0xDFFF)) {
+              return String.fromCodePoint(code);
+            }
           }
           return m;
       }

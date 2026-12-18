@@ -234,6 +234,9 @@
       if (ev && ev.data && ev.data.size) chunks.push(ev.data);
     };
     recorder.onerror = (ev) => {
+      // 先清兜底绘制 interval 再置空 session：stop/cancel 都靠 s.drawTimer 引用清理，
+      // session=null 后该引用不可达，100ms 的 interval 会一直空转到页面关闭。
+      if (session && session.drawTimer) clearInterval(session.drawTimer);
       session = null;
       try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
       try { canvasStream.getTracks().forEach((t) => t.stop()); } catch (_) {}

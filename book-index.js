@@ -165,7 +165,9 @@ function loadIndex(docKey) {
   try {
     obj = JSON.parse(raw);
   } catch (_) {
-    return { ok: false, error: '索引文件损坏（已忽略，不会覆盖）', index: null };
+    // 文案必须与实际行为一致：buildIndex 只认 status==='ready' 短路，损坏文件
+    // 重建后会被 writeIndex 直接覆盖——旧文案「不会覆盖」会把排查方向带偏。
+    return { ok: false, error: '索引文件损坏（已忽略；重建时将覆盖）', index: null };
   }
   const index = normalizeIndex(obj);
   if (!index) return { ok: false, error: '索引文件格式不正确', index: null };

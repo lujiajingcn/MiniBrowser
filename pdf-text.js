@@ -513,8 +513,10 @@ async function readViewerState(pdfUrl, expectTotal) {
  */
 async function readCurrentPageText(url, opts) {
   const o = opts || {};
-  // 相邻页数量：默认当前页前后各 1 页，最多 3 页。
-  const wantNeighbors = Math.max(0, Math.min(3, parseInt(o.neighbors, 10) || 1));
+  // 相邻页数量：默认当前页前后各 1 页，最多 3 页；显式传 0 要尊重（只要当前页）。
+  // || 1 会把 0 吞成 1，与工具 schema（0~3）和校验层（保留 0）矛盾。
+  const nn = parseInt(o.neighbors, 10);
+  const wantNeighbors = Math.max(0, Math.min(3, Number.isFinite(nn) ? nn : 1));
   // OCR 兜底默认开启；调用方可以显式关闭（如纯文本场景省开销）。
   const ocrEnabled = o.ocr !== false;
   const filePath = localPathOf(url);

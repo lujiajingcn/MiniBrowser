@@ -267,8 +267,10 @@ async function exportAnnotations(docKey) {
       })
       : Promise.resolve({ canceled: true }));
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    // type 字段是 loadDoc 校验的必备项：缺了它，导出的 JSON 拷回 Annotations/
+    // 目录会被判「格式不正确」，本模块自己读不回自己的导出件。
     const content = /\.json$/i.test(result.filePath)
-      ? JSON.stringify({ docKey, title: r.title || '', items: r.items }, null, 2)
+      ? JSON.stringify({ type: 'annotations-doc', docKey, title: r.title || '', items: r.items }, null, 2)
       : lines.join('\n');
     fs.writeFileSync(result.filePath, content, 'utf8');
     return { ok: true, file: result.filePath };
