@@ -74,11 +74,11 @@ body {
 }
 
 /* ---------- 文档工具栏 ----------
-   与书签面板同一条硬约束：不产生文本节点（标注锚点按 document.body
+   与目录面板同一条硬约束：不产生文本节点（标注锚点按 document.body
    文本偏移计算）。按钮文字走 aria-label/title，页码总数与缩放百分比
    用 data-* + CSS attr() 渲染；工具栏是 fixed 覆盖层，不参与布局，
-   offsetTop 只受 .pages 顶部留白（常量）影响。z-index 低于书签抽屉(12)
-   与其按钮(13)，抽屉展开时仍浮在工具栏之上。 */
+   offsetTop 只受 .pages 顶部留白（常量）影响。目录抽屉(12)从工具栏下沿
+   （top:34px）开始，展开时不覆盖工具栏与其最左侧的目录按钮。 */
 .tb {
   position: fixed;
   left: 0;
@@ -215,13 +215,13 @@ body {
   text-align: center;
 }
 
-/* ---------- 书签面板（PDF 原生 outline） ----------
+/* ---------- 目录面板（PDF 原生 outline） ----------
    文字全部来自 data-* + attr()，不产生文本节点——标注锚点按
    document.body 字符偏移计算，开合面板不得改变文本流。
    抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。
-   书签按钮在文档工具栏最左侧（用户指定），复用 .tb-btn 样式。 */
+   目录按钮在文档工具栏最左侧（用户指定），复用 .tb-btn 样式。 */
 
-/* 书签按钮：30px 按钮 + 27×19.6 横版图标（只保留用户圈选的三行列表，
+/* 目录按钮：30px 按钮 + 27×19.6 横版图标（只保留用户圈选的三行列表，
    viewBox 重新取景放大笔画），纯图形无文字节点。
    双 class 提权确保尺寸稳定覆盖 .tb-btn。 */
 .tb-btn.tb-outline {
@@ -237,7 +237,7 @@ body {
 .outline-panel {
   position: fixed;
   left: 0;
-  /* 从工具栏（高 34px）下沿开始：工具栏含最左侧书签按钮始终完整可见可点，
+  /* 从工具栏（高 34px）下沿开始：工具栏含最左侧目录按钮始终完整可见可点，
      抽屉展开也不会盖住它（无需再靠 z-index 压过工具栏）。 */
   top: 34px;
   bottom: 0;
@@ -306,13 +306,13 @@ body {
   box-shadow: inset 3px 0 0 #2f80ed;
 }
 
-/* 解析不出页码的书签：置灰、不可点（与 Chrome 的灰显行为一致） */
+/* 解析不出页码的目录：置灰、不可点（与 Chrome 的灰显行为一致） */
 .outline-item.no-page {
   color: #8b949e;
 }
 
 /* 折叠箭头（默认收起的子级展开入口）：真实空元素 + ::before content，
-   纯图形不产生文本节点——与书签面板的硬约束一致。箭头字形用 CSS unicode
+   纯图形不产生文本节点——与目录面板的硬约束一致。箭头字形用 CSS unicode
    转义（\25B8 ▸ / \25BE ▾）：样式资源不带 charset，直接写非 ASCII
    字形可能被错误解码。left 由 JS 按层级缩进内联设置。 */
 .outline-item .twisty {

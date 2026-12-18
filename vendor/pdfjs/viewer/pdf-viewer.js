@@ -9,8 +9,10 @@
  *    画布按可视区域懒渲染；
  *  - 页面正文区不产生任何额外文本（页码用 CSS ::before + 属性渲染），
  *    避免污染标注锚点的字符偏移；
- *  - 书签面板（PDF 原生 outline）同样不产生文本节点：文字全部走
- *    data-* + CSS attr()，开合面板不改变 document.body.textContent；
+ *  - 目录面板（PDF 原生 outline；原称「书签面板」——大纲是文档自带的
+ *    「目录」，「书签」一词留给划线菜单里用户自建的阅读标记，避免歧义）
+ *    同样不产生文本节点：文字全部走 data-* + CSS attr()，
+ *    开合面板不改变 document.body.textContent；
  *  - 暴露 window.__mbPdfViewer.getState()/goToPage()，供宿主与主进程探测页码；
  *  - 支持 #page=N（打开时定位、hashchange 跳转）。
  */
@@ -38,8 +40,8 @@
   let hudTimer = 0;
   let observer = null;
   let scrollTick = 0;
-  // 书签面板状态：outlineItems 为解析后的缓存（null=尚未解析，[]=无书签），
-  // outlineActiveEl 是当前高亮的书签元素（面板重建后需重新匹配）。
+  // 目录面板状态：outlineItems 为解析后的缓存（null=尚未解析，[]=无目录），
+  // outlineActiveEl 是当前高亮的目录元素（面板重建后需重新匹配）。
   let outlineOpen = false;
   let outlineItems = null;
   let outlineLoading = null;
@@ -138,7 +140,7 @@
   }
 
   // ---------------- 顶部工具栏 ----------------
-  // 硬约束与书签面板一致：不产生文本节点。按钮文字走 aria-label/title，
+  // 硬约束与目录面板一致：不产生文本节点。按钮文字走 aria-label/title，
   // 总页数与缩放百分比用 data-* + attr()；翻页在阅读器内部完成，
   // 缩放/查找/打开文件经 webview-preload 中继给宿主执行。
   let tbZoomPct = 100;
@@ -321,8 +323,8 @@
     });
   }
 
-  // ---------------- 书签面板（PDF 原生 outline） ----------------
-  // Chrome 的 PDF 阅读器有书签边栏，这里用 pdf.js 的 getOutline() 读原生书签树。
+  // ---------------- 目录面板（PDF 原生 outline） ----------------
+  // Chrome 的 PDF 阅读器有目录边栏，这里用 pdf.js 的 getOutline() 读原生目录树。
   // 两条硬约束：
   //  1. 面板里的文字一律用 data-* + CSS attr() 渲染，不产生文本节点——
   //     标注锚点是 document.body.textContent 的字符偏移，文本流必须保持干净；
@@ -357,7 +359,7 @@
     }
   }
 
-  /** 书签目标 → 1 起的页码；解析不出返回 0（条目保留但置灰、不可点）。 */
+  /** 目录目标 → 1 起的页码；解析不出返回 0（条目保留但置灰、不可点）。 */
   async function outlineDestToPage(dest) {
     if (!pdfDoc || !dest) return 0;
     let d = dest;
@@ -456,11 +458,11 @@
     while (outlinePanelEl.firstChild) outlinePanelEl.removeChild(outlinePanelEl.firstChild);
     outlineActiveEl = null;
     if (!outlineItems) {
-      outlinePanelEl.appendChild(outlineMsg('正在解析书签…'));
+      outlinePanelEl.appendChild(outlineMsg('正在解析目录…'));
       return;
     }
     if (!outlineItems.length) {
-      outlinePanelEl.appendChild(outlineMsg('此文档没有书签'));
+      outlinePanelEl.appendChild(outlineMsg('此文档没有目录'));
       return;
     }
     const frag = document.createDocumentFragment();
@@ -470,7 +472,7 @@
     outlinePanelEl.appendChild(frag);
   }
 
-  /** 高亮当前章节书签（页码 ≤ 当前页的最后一条），并只在面板内滚动它。 */
+  /** 高亮当前章节目录（页码 ≤ 当前页的最后一条），并只在面板内滚动它。 */
   function syncOutlineActive() {
     if (!outlineOpen || !outlinePanelEl) return;
     const els = outlinePanelEl.querySelectorAll('.outline-item[data-page]');
@@ -505,7 +507,7 @@
     // 先让关闭态（translateX(-100%)）生效一次再加 .open，滑入过渡才会播放。
     void outlinePanelEl.offsetWidth;
     outlinePanelEl.classList.add('open');
-    renderOutline(); // 未解析时先显示「正在解析书签…」
+    renderOutline(); // 未解析时先显示「正在解析目录…」
     if (outlineItems) {
       syncOutlineActive();
       return;
@@ -518,12 +520,12 @@
   }
 
   if (outlineBtnEl) {
-    // 按钮是纯图标（内联 SVG 书签丝带），不显示文字；
+    // 按钮是纯图标（内联 SVG 三行列表 = 目录图形），不显示文字；
     // 可访问性靠 aria-label/title 属性，不产生文本节点。
     outlineBtnEl.addEventListener('click', () => setOutlineOpen(!outlineOpen));
   }
   if (outlinePanelEl) {
-    // 事件委托：一个监听器服务全部书签条目（条目多时省内存）。
+    // 事件委托：一个监听器服务全部目录条目（条目多时省内存）。
     const onActivate = (e) => {
       // 点在展开箭头上不算「跳页」——那是折叠/展开操作。
       if (e.target && e.target.closest && e.target.closest('.twisty')) return;
@@ -598,7 +600,7 @@
       pdfDoc = await openDocument();
       await buildSkeleton();
       watchCanvases();
-      // 文档骨架就绪后才露出书签按钮；fatal 路径（打开失败）不会走到这里。
+      // 文档骨架就绪后才露出目录按钮；fatal 路径（打开失败）不会走到这里。
       if (outlineBtnEl) outlineBtnEl.hidden = false;
       // 工具栏同步露出：此时总页数已知，页码框/总数有值；
       // 并让宿主把当前缩放百分比推过来（新开标签时标签不停留在默认 100%）。

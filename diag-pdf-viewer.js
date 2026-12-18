@@ -9,7 +9,7 @@
  *  3. 在文本层划词 → 宿主标注工具栏弹出 → 高亮能落盘并包裹 span；
  *  4. 翻页后阅读进度以 page 模式落盘，页码来自阅读器 getState()；
  *  5. pdf-text 能按阅读器 URL 读到当前页正文，全书工具路径可用；
- *  6. 书签面板：无原生书签的 PDF 显示空态；带书签的 PDF（手工构造，
+ *  6. 目录面板：无原生目录的 PDF 显示空态；带目录的 PDF（手工构造，
  *     含 UTF-16BE 中文标题 + ASCII 标题 + 嵌套层级）能解析出条目、
  *     点击跳页、高亮当前章；且开合面板不改变 document.body.textContent
  *     （标注锚点是字符偏移，文本流必须保持干净）。
@@ -63,7 +63,7 @@ function save() {
 }
 
 /**
- * 手工构造的带原生书签的 2 页 PDF（bookmark.pdf）。
+ * 手工构造的带原生目录的 2 页 PDF（bookmark.pdf）。
  *
  * Outlines 树：第一章（内嵌子项 1.1）+ 第二章；标题分别用 UTF-16BE
  * 十六进制串（带 BOM，验证 pdf.js stringToPDFString 的中文解码）与
@@ -259,8 +259,8 @@ app.whenReady().then(async () => {
       ? { page: cur.page, total: cur.total, hasChapter3: String(cur.text || '').includes('第三章') }
       : { ok: false, error: cur && cur.error };
 
-    // ---- 书签面板 ----
-    // 6a. book.pdf（printToPDF 产物）没有原生书签 → 面板显示空态、无条目
+    // ---- 目录面板 ----
+    // 6a. book.pdf（printToPDF 产物）没有原生目录 → 面板显示空态、无条目
     await guest.executeJavaScript(
       "document.getElementById('mbPdfOutlineBtn').click(); true"
     ).catch(() => {});
@@ -280,7 +280,7 @@ app.whenReady().then(async () => {
     ).catch(() => {});
     await sleep(300);
 
-    // 6b. 换到带原生书签的手工 PDF：解析、渲染、跳页、高亮、文本流不变
+    // 6b. 换到带原生目录的手工 PDF：解析、渲染、跳页、高亮、文本流不变
     const bmPath = path.join(OUT_DIR, 'bookmark.pdf');
     fs.writeFileSync(bmPath, makeBookmarkPdf());
     const bmViewerUrl = PDFURL.buildPdfViewUrl(bmPath);
@@ -312,7 +312,7 @@ app.whenReady().then(async () => {
       out.btnVisible = !btn.hidden;
       // 纯图标按钮：不得贡献任何文本节点（标注偏移安全）
       out.btnText = btn.textContent;
-      // 书签按钮 = 文档工具栏最左侧一项（用户指定位置）
+      // 目录按钮 = 文档工具栏最左侧一项（用户指定位置）
       out.inToolbar = !!(btn.parentElement && btn.parentElement.id === 'mbPdfToolbar');
       out.isFirst = !!(btn.parentElement && btn.parentElement.firstElementChild === btn);
       out.btnLeft = Math.round(btn.getBoundingClientRect().left);
@@ -321,7 +321,7 @@ app.whenReady().then(async () => {
       // 懒解析：getOutline + dest→页码，给足时间
       await new Promise((r) => setTimeout(r, 1500));
       out.open = panel.classList.contains('open');
-      // 抽屉展开后书签按钮必须仍可点击（抽屉从工具栏下沿开始，不盖按钮）
+      // 抽屉展开后目录按钮必须仍可点击（抽屉从工具栏下沿开始，不盖按钮）
       const br = btn.getBoundingClientRect();
       const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
       out.btnHitAfterOpen = !!hit && (hit === btn || btn.contains(hit));
@@ -362,7 +362,7 @@ app.whenReady().then(async () => {
       result.bookmarkAnchor && result.bookmarkAnchor.start > 0 &&
       String(result.bookmarkAnchor.text || '').length > 1 &&
       result.outlineEmpty && result.outlineEmpty.open === true &&
-      result.outlineEmpty.items === 0 && /没有书签/.test(result.outlineEmpty.msg || '') &&
+      result.outlineEmpty.items === 0 && /没有目录/.test(result.outlineEmpty.msg || '') &&
       result.outline && result.outline.btnVisible === true && result.outline.open === true &&
       result.outline.btnText === '' && result.outline.btnLeft >= 0 && result.outline.btnLeft < 100 &&
       result.outline.inToolbar === true && result.outline.isFirst === true &&
