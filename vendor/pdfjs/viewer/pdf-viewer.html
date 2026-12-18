@@ -9,9 +9,15 @@
 </head>
 <body>
   <!-- 注意：正文区只能有 PDF 页面本身。标注锚点按 document.body 文本偏移计算，
-       页码/提示用 CSS ::before + data 属性渲染，不产生文本节点。 -->
+       页码/提示用 CSS ::before + data 属性渲染，不产生文本节点。
+       书签面板同理：按钮与抽屉里的所有文字都走 data-* + attr()，
+       打开/关闭面板都不改变 document.body.textContent（标注偏移保持稳定）。 -->
   <div id="mbPdfPages" class="pages"></div>
   <div id="mbPdfHud" class="hud" aria-hidden="true"></div>
+  <button id="mbPdfOutlineBtn" class="outline-btn" type="button" hidden
+          aria-label="书签面板" title="书签面板"></button>
+  <aside id="mbPdfOutline" class="outline-panel" hidden
+         aria-label="书签目录"></aside>
   <script src="mb-view://pdf/__asset__/pdf.js"></script>
   <script src="mb-view://pdf/__asset__/pdf-viewer.js"></script>
 </body>

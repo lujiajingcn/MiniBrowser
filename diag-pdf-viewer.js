@@ -8,7 +8,11 @@
  *  2. 文档伴读 UI 把阅读器 URL 识别为本地 PDF，docKey 回落 file://；
  *  3. 在文本层划词 → 宿主标注工具栏弹出 → 高亮能落盘并包裹 span；
  *  4. 翻页后阅读进度以 page 模式落盘，页码来自阅读器 getState()；
- *  5. pdf-text 能按阅读器 URL 读到当前页正文，全书工具路径可用。
+ *  5. pdf-text 能按阅读器 URL 读到当前页正文，全书工具路径可用；
+ *  6. 书签面板：无原生书签的 PDF 显示空态；带书签的 PDF（手工构造，
+ *     含 UTF-16BE 中文标题 + ASCII 标题 + 嵌套层级）能解析出条目、
+ *     点击跳页、高亮当前章；且开合面板不改变 document.body.textContent
+ *     （标注锚点是字符偏移，文本流必须保持干净）。
  *
  * 运行：electron --disable-gpu --no-sandbox diag-pdf-viewer.js
  * 结果：%TEMP%/mb-pdf-viewer-diag/result.json
@@ -42,6 +46,8 @@ const result = {
   progress: null,
   currentPageText: null,
   bookmarkAnchor: null,
+  outlineEmpty: null,
+  outline: null,
   docKeyOk: false,
   bookKeyOk: false,
   urlHelpers: null,
@@ -54,6 +60,56 @@ function save() {
     fs.mkdirSync(OUT_DIR, { recursive: true });
     fs.writeFileSync(RESULT_FILE, JSON.stringify(result, null, 2));
   } catch (_) { /* ignore */ }
+}
+
+/**
+ * 手工构造的带原生书签的 2 页 PDF（bookmark.pdf）。
+ *
+ * Outlines 树：第一章（内嵌子项 1.1）+ 第二章；标题分别用 UTF-16BE
+ * 十六进制串（带 BOM，验证 pdf.js stringToPDFString 的中文解码）与
+ * ASCII 字面串；dest 用 [pageRef /XYZ null null null]，验证 dest→页码。
+ * xref 偏移在拼字节时精确累计（对象体全 ASCII，字节数=字符数）。
+ */
+function makeBookmarkPdf() {
+  const u16 = (s) => {
+    let h = 'FEFF';
+    for (let i = 0; i < s.length; i++) {
+      h += s.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
+    }
+    return '<' + h + '>';
+  };
+  const stream = (text) => '<< /Length ' + text.length + ' >>\nstream\n' + text + '\nendstream';
+  const objs = {
+    1: '<< /Type /Catalog /Pages 2 0 R /Outlines 3 0 R /PageMode /UseOutlines >>',
+    2: '<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 >>',
+    3: '<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 3 >>',
+    4: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] ' +
+       '/Resources << /Font << /F1 11 0 R >> >> /Contents 9 0 R >>',
+    5: '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] ' +
+       '/Resources << /Font << /F1 11 0 R >> >> /Contents 10 0 R >>',
+    6: '<< /Title ' + u16('第一章 市场总论') +
+       ' /Parent 3 0 R /First 7 0 R /Last 7 0 R /Next 8 0 R /Count 2 ' +
+       '/Dest [4 0 R /XYZ null null null] >>',
+    7: '<< /Title (1.1 The Invisible Hand) /Parent 6 0 R /Dest [5 0 R /XYZ null null null] >>',
+    8: '<< /Title ' + u16('第二章 价格机制') +
+       ' /Parent 3 0 R /Prev 6 0 R /Dest [5 0 R /XYZ null null null] >>',
+    9: stream('BT /F1 24 Tf 72 700 Td (Page One) Tj ET'),
+    10: stream('BT /F1 24 Tf 72 700 Td (Page Two) Tj ET'),
+    11: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+  };
+  let buf = '%PDF-1.4\n';
+  const offsets = [];
+  for (let n = 1; n <= 11; n++) {
+    offsets[n] = buf.length;
+    buf += n + ' 0 obj\n' + objs[n] + '\nendobj\n';
+  }
+  const xrefPos = buf.length;
+  buf += 'xref\n0 12\n0000000000 65535 f \n';
+  for (let n = 1; n <= 11; n++) {
+    buf += String(offsets[n]).padStart(10, '0') + ' 00000 n \n';
+  }
+  buf += 'trailer\n<< /Size 12 /Root 1 0 R >>\nstartxref\n' + xrefPos + '\n%%EOF\n';
+  return Buffer.from(buf, 'latin1');
 }
 
 setTimeout(() => { result.errors.push('watchdog'); save(); app.exit(1); }, 150000);
@@ -202,6 +258,73 @@ app.whenReady().then(async () => {
     result.currentPageText = cur && cur.ok
       ? { page: cur.page, total: cur.total, hasChapter3: String(cur.text || '').includes('第三章') }
       : { ok: false, error: cur && cur.error };
+
+    // ---- 书签面板 ----
+    // 6a. book.pdf（printToPDF 产物）没有原生书签 → 面板显示空态、无条目
+    await guest.executeJavaScript(
+      "document.getElementById('mbPdfOutlineBtn').click(); true"
+    ).catch(() => {});
+    await sleep(900);
+    result.outlineEmpty = await guest.executeJavaScript(`(() => {
+      const panel = document.getElementById('mbPdfOutline');
+      if (!panel) return { open: false };
+      const msg = panel.querySelector('.outline-msg');
+      return {
+        open: panel.classList.contains('open'),
+        items: panel.querySelectorAll('.outline-item').length,
+        msg: msg ? (msg.getAttribute('data-label') || '') : ''
+      };
+    })()`);
+    await guest.executeJavaScript(
+      "document.getElementById('mbPdfOutlineBtn').click(); true"
+    ).catch(() => {});
+    await sleep(300);
+
+    // 6b. 换到带原生书签的手工 PDF：解析、渲染、跳页、高亮、文本流不变
+    const bmPath = path.join(OUT_DIR, 'bookmark.pdf');
+    fs.writeFileSync(bmPath, makeBookmarkPdf());
+    const bmViewerUrl = PDFURL.buildPdfViewUrl(bmPath);
+    await js(`document.getElementById('diag-doc').loadURL(${JSON.stringify(bmViewerUrl)}); true`);
+    for (let i = 0; i < 60; i++) {
+      await sleep(300);
+      try {
+        const st = await guest.executeJavaScript(
+          'window.__mbPdfViewer && window.__mbPdfViewer.getState ? window.__mbPdfViewer.getState() : null'
+        );
+        if (st && st.ready && /bookmark\.pdf/i.test(String(st.filePath))) break;
+      } catch (_) { /* loading */ }
+    }
+    await sleep(400);
+    result.outline = await guest.executeJavaScript(`(async () => {
+      const out = { btnVisible: false, open: false, textSame: false,
+        items: [], jumpedPage: -1, activeTitle: '' };
+      const btn = document.getElementById('mbPdfOutlineBtn');
+      const panel = document.getElementById('mbPdfOutline');
+      if (!btn || !panel) return out;
+      out.btnVisible = !btn.hidden;
+      const before = document.body.textContent;
+      btn.click();
+      // 懒解析：getOutline + dest→页码，给足时间
+      await new Promise((r) => setTimeout(r, 1500));
+      out.open = panel.classList.contains('open');
+      out.items = Array.from(panel.querySelectorAll('.outline-item')).map((el) => ({
+        title: el.getAttribute('data-title'),
+        page: Number(el.getAttribute('data-page')) || 0,
+        level: Number(el.getAttribute('data-level')) || 0
+      }));
+      // 核心安全断言：开合面板不得改变 body 文本流（标注锚点是字符偏移）
+      out.textSame = document.body.textContent === before;
+      const els = panel.querySelectorAll('.outline-item[data-page]');
+      if (els[1]) {
+        els[1].click();
+        await new Promise((r) => setTimeout(r, 600));
+        out.jumpedPage = window.__mbPdfViewer.getState().page;
+        await new Promise((r) => setTimeout(r, 400));
+        const act = panel.querySelector('.outline-item.active');
+        out.activeTitle = act ? act.getAttribute('data-title') : '';
+      }
+      return out;
+    })()`);
   } catch (e) {
     result.errors.push((e && e.stack) || String(e));
   } finally {
@@ -215,6 +338,19 @@ app.whenReady().then(async () => {
       result.currentPageText && result.currentPageText.page === 3 && result.currentPageText.hasChapter3 &&
       result.bookmarkAnchor && result.bookmarkAnchor.start > 0 &&
       String(result.bookmarkAnchor.text || '').length > 1 &&
+      result.outlineEmpty && result.outlineEmpty.open === true &&
+      result.outlineEmpty.items === 0 && /没有书签/.test(result.outlineEmpty.msg || '') &&
+      result.outline && result.outline.btnVisible === true && result.outline.open === true &&
+      result.outline.textSame === true &&
+      result.outline.items.length === 3 &&
+      result.outline.items[0].title === '第一章 市场总论' &&
+      result.outline.items[0].page === 1 && result.outline.items[0].level === 1 &&
+      result.outline.items[1].title === '1.1 The Invisible Hand' &&
+      result.outline.items[1].page === 2 && result.outline.items[1].level === 2 &&
+      result.outline.items[2].title === '第二章 价格机制' &&
+      result.outline.items[2].page === 2 && result.outline.items[2].level === 1 &&
+      result.outline.jumpedPage === 2 &&
+      result.outline.activeTitle === '第二章 价格机制' &&
       result.errors.length === 0);
     save();
     console.log('DIAG_PDF_VIEWER ' + JSON.stringify(result));

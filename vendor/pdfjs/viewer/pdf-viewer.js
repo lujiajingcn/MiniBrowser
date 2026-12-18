@@ -9,6 +9,8 @@
  *    画布按可视区域懒渲染；
  *  - 页面正文区不产生任何额外文本（页码用 CSS ::before + 属性渲染），
  *    避免污染标注锚点的字符偏移；
+ *  - 书签面板（PDF 原生 outline）同样不产生文本节点：文字全部走
+ *    data-* + CSS attr()，开合面板不改变 document.body.textContent；
  *  - 暴露 window.__mbPdfViewer.getState()/goToPage()，供宿主与主进程探测页码；
  *  - 支持 #page=N（打开时定位、hashchange 跳转）。
  */
@@ -19,6 +21,8 @@
   const BASE = 'mb-view://pdf';
   const pagesEl = document.getElementById('mbPdfPages');
   const hudEl = document.getElementById('mbPdfHud');
+  const outlineBtnEl = document.getElementById('mbPdfOutlineBtn');
+  const outlinePanelEl = document.getElementById('mbPdfOutline');
   const lib = window.pdfjsLib;
 
   let pdfDoc = null;
@@ -28,6 +32,12 @@
   let hudTimer = 0;
   let observer = null;
   let scrollTick = 0;
+  // 书签面板状态：outlineItems 为解析后的缓存（null=尚未解析，[]=无书签），
+  // outlineActiveEl 是当前高亮的书签元素（面板重建后需重新匹配）。
+  let outlineOpen = false;
+  let outlineItems = null;
+  let outlineLoading = null;
+  let outlineActiveEl = null;
   const state = { ready: false, total: 0, filePath: '' };
 
   function decodePath() {
@@ -95,6 +105,7 @@
       if (p !== currentPage) {
         currentPage = p;
         showHud();
+        syncOutlineActive();
       }
     });
   }
@@ -107,6 +118,7 @@
     window.scrollTo(0, entry.el.offsetTop - 12);
     currentPage = page;
     showHud();
+    syncOutlineActive();
   }
 
   async function renderCanvas(entry) {
@@ -198,6 +210,187 @@
     });
   }
 
+  // ---------------- 书签面板（PDF 原生 outline） ----------------
+  // Chrome 的 PDF 阅读器有书签边栏，这里用 pdf.js 的 getOutline() 读原生书签树。
+  // 两条硬约束：
+  //  1. 面板里的文字一律用 data-* + CSS attr() 渲染，不产生文本节点——
+  //     标注锚点是 document.body.textContent 的字符偏移，文本流必须保持干净；
+  //  2. 抽屉是 fixed 覆盖层，不参与布局——offsetTop / fitScale / 标注偏移
+  //     都不受开合影响。
+  const MAX_OUTLINE_ITEMS = 2000;
+
+  /** 把 getOutline() 的 {title,dest,items[]} 树按深度优先拍平成 [{title,dest,depth}]。 */
+  function flattenOutline(nodes, depth, out) {
+    if (!Array.isArray(nodes) || out.length >= MAX_OUTLINE_ITEMS) return;
+    for (const n of nodes) {
+      if (out.length >= MAX_OUTLINE_ITEMS) return;
+      // 嵌套数组是旧版 pdf.js 的树形表示，这里只做防御性兼容。
+      if (Array.isArray(n)) { flattenOutline(n, depth, out); continue; }
+      if (!n || typeof n !== 'object') continue;
+      const title = String(n.title == null ? '' : n.title)
+        .replace(/\s+/g, ' ').trim().slice(0, 200);
+      if (title) out.push({ title, dest: n.dest || null, depth });
+      if (Array.isArray(n.items)) flattenOutline(n.items, depth + 1, out);
+    }
+  }
+
+  /** 书签目标 → 1 起的页码；解析不出返回 0（条目保留但置灰、不可点）。 */
+  async function outlineDestToPage(dest) {
+    if (!pdfDoc || !dest) return 0;
+    let d = dest;
+    try {
+      if (typeof d === 'string') d = await pdfDoc.getDestination(d);
+    } catch (_) { return 0; }
+    if (!Array.isArray(d) || !d.length) return 0;
+    const first = d[0];
+    try {
+      if (typeof first === 'number') return first + 1;
+      if (first && typeof first === 'object' && pdfDoc.getPageIndex) {
+        const idx = await pdfDoc.getPageIndex(first);
+        return Number.isFinite(idx) && idx >= 0 ? idx + 1 : 0;
+      }
+    } catch (_) { return 0; }
+    return 0;
+  }
+
+  /** 首次打开才解析（getOutline + dest→页码），结果缓存；分批并发避免阻塞。 */
+  function loadOutline() {
+    if (outlineItems) return Promise.resolve(outlineItems);
+    if (outlineLoading) return outlineLoading;
+    outlineLoading = (async () => {
+      let raw = null;
+      try { raw = await pdfDoc.getOutline(); } catch (_) { raw = null; }
+      const flat = [];
+      flattenOutline(Array.isArray(raw) ? raw : [], 0, flat);
+      const items = [];
+      for (let i = 0; i < flat.length; i += 24) {
+        const batch = flat.slice(i, i + 24);
+        const pagesOf = await Promise.all(batch.map((it) =>
+          it.dest ? outlineDestToPage(it.dest) : Promise.resolve(0)));
+        for (let k = 0; k < batch.length; k++) {
+          items.push({ title: batch[k].title, page: pagesOf[k] || 0, depth: batch[k].depth });
+        }
+      }
+      outlineItems = items;
+      return items;
+    })();
+    return outlineLoading;
+  }
+
+  function outlineMsg(label) {
+    const msg = document.createElement('div');
+    msg.className = 'outline-msg';
+    msg.setAttribute('data-label', label);
+    return msg;
+  }
+
+  function buildOutlineItem(it) {
+    const el = document.createElement('div');
+    el.className = it.page ? 'outline-item' : 'outline-item no-page';
+    el.setAttribute('data-title', it.title);
+    el.setAttribute('data-level', String(it.depth + 1));
+    el.style.paddingLeft = (12 + it.depth * 14) + 'px';
+    if (it.page) {
+      el.setAttribute('data-page', String(it.page));
+      el.setAttribute('role', 'button');
+      el.setAttribute('tabindex', '0');
+      el.setAttribute('aria-label', it.title + '，第 ' + it.page + ' 页');
+    } else {
+      el.setAttribute('aria-label', it.title);
+    }
+    return el;
+  }
+
+  function renderOutline() {
+    if (!outlinePanelEl) return;
+    while (outlinePanelEl.firstChild) outlinePanelEl.removeChild(outlinePanelEl.firstChild);
+    outlineActiveEl = null;
+    if (!outlineItems) {
+      outlinePanelEl.appendChild(outlineMsg('正在解析书签…'));
+      return;
+    }
+    if (!outlineItems.length) {
+      outlinePanelEl.appendChild(outlineMsg('此文档没有书签'));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const it of outlineItems) frag.appendChild(buildOutlineItem(it));
+    outlinePanelEl.appendChild(frag);
+  }
+
+  /** 高亮当前章节书签（页码 ≤ 当前页的最后一条），并只在面板内滚动它。 */
+  function syncOutlineActive() {
+    if (!outlineOpen || !outlinePanelEl) return;
+    const els = outlinePanelEl.querySelectorAll('.outline-item[data-page]');
+    let active = null;
+    for (const el of els) {
+      const p = Number(el.getAttribute('data-page')) || 0;
+      if (p > 0 && p <= currentPage) active = el;
+    }
+    if (active === outlineActiveEl) return;
+    if (outlineActiveEl) outlineActiveEl.classList.remove('active');
+    outlineActiveEl = active;
+    if (!active) return;
+    active.classList.add('active');
+    // 手动滚面板自身：scrollIntoView 可能连带滚动窗口，干扰阅读位置。
+    const pr = outlinePanelEl.getBoundingClientRect();
+    const ir = active.getBoundingClientRect();
+    if (ir.top < pr.top + 4 || ir.bottom > pr.bottom - 4) {
+      outlinePanelEl.scrollTop += Math.round(ir.top - pr.top - (pr.height - ir.height) / 2);
+    }
+  }
+
+  function setOutlineOpen(open) {
+    if (!outlineBtnEl || !outlinePanelEl) return;
+    outlineOpen = !!open;
+    outlineBtnEl.classList.toggle('active', outlineOpen);
+    outlineBtnEl.setAttribute('aria-expanded', outlineOpen ? 'true' : 'false');
+    if (!outlineOpen) {
+      outlinePanelEl.classList.remove('open');
+      return;
+    }
+    outlinePanelEl.hidden = false;
+    // 先让关闭态（translateX(-100%)）生效一次再加 .open，滑入过渡才会播放。
+    void outlinePanelEl.offsetWidth;
+    outlinePanelEl.classList.add('open');
+    renderOutline(); // 未解析时先显示「正在解析书签…」
+    if (outlineItems) {
+      syncOutlineActive();
+      return;
+    }
+    loadOutline().then(() => {
+      if (!outlineOpen) return; // 解析期间已被关掉：不必再渲染
+      renderOutline();
+      syncOutlineActive();
+    });
+  }
+
+  if (outlineBtnEl) {
+    outlineBtnEl.setAttribute('data-label', '书签');
+    outlineBtnEl.addEventListener('click', () => setOutlineOpen(!outlineOpen));
+  }
+  if (outlinePanelEl) {
+    // 事件委托：一个监听器服务全部书签条目（条目多时省内存）。
+    const onActivate = (e) => {
+      const item = e.target && e.target.closest
+        ? e.target.closest('.outline-item[data-page]') : null;
+      if (!item) return;
+      const p = Number(item.getAttribute('data-page')) || 0;
+      if (p > 0) goToPage(p);
+    };
+    outlinePanelEl.addEventListener('click', onActivate);
+    outlinePanelEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (!e.target || !e.target.closest) return;
+      if (!e.target.closest('.outline-item[data-page]')) return;
+      e.preventDefault();
+      onActivate(e);
+    });
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && outlineOpen) setOutlineOpen(false);
+  });
+
   function loadScript(src) {
     return new Promise((resolve, reject) => {
       const s = document.createElement('script');
@@ -236,6 +429,8 @@
       pdfDoc = await openDocument();
       await buildSkeleton();
       watchCanvases();
+      // 文档骨架就绪后才露出书签按钮；fatal 路径（打开失败）不会走到这里。
+      if (outlineBtnEl) outlineBtnEl.hidden = false;
       currentPage = Math.min(state.total, Math.max(1, pageFromHash() || 1));
       if (currentPage > 1) goToPage(currentPage);
       window.addEventListener('scroll', onScroll, { passive: true });

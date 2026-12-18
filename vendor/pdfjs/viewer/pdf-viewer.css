@@ -102,3 +102,111 @@ body {
   padding: 24px;
   text-align: center;
 }
+
+/* ---------- 书签面板（PDF 原生 outline） ----------
+   文字全部来自 data-* + attr()，不产生文本节点——标注锚点按
+   document.body 字符偏移计算，开合面板不得改变文本流。
+   抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。 */
+.outline-btn {
+  position: fixed;
+  right: 12px;
+  top: 12px;
+  z-index: 11;
+  background: rgba(13, 17, 23, 0.82);
+  color: #e6edf3;
+  border: 1px solid rgba(240, 246, 252, 0.16);
+  border-radius: 14px;
+  padding: 5px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.outline-btn::before {
+  content: attr(data-label);
+  white-space: nowrap;
+}
+
+.outline-btn:hover {
+  background: rgba(13, 17, 23, 0.96);
+}
+
+.outline-btn.active {
+  background: #2f80ed;
+  border-color: #2f80ed;
+  color: #fff;
+}
+
+.outline-panel {
+  position: fixed;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 300px;
+  z-index: 12;
+  background: #161b22;
+  border-right: 1px solid #30363d;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 0 24px;
+  transform: translateX(-100%);
+  visibility: hidden;
+  transition: transform 0.2s ease, visibility 0.2s;
+}
+
+.outline-panel.open {
+  transform: translateX(0);
+  visibility: visible;
+}
+
+.outline-msg {
+  color: #8b949e;
+  padding: 14px 16px;
+  line-height: 1.6;
+}
+
+.outline-msg::before {
+  content: attr(data-label);
+}
+
+.outline-item {
+  position: relative;
+  display: block;
+  padding: 6px 30px 6px 12px; /* 右侧留白给页码 ::after */
+  color: #e6edf3;
+  line-height: 1.5;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.outline-item::before {
+  content: attr(data-title);
+}
+
+.outline-item[data-page] {
+  cursor: pointer;
+}
+
+.outline-item[data-page]:hover {
+  background: rgba(240, 246, 252, 0.08);
+}
+
+.outline-item[data-page]::after {
+  content: attr(data-page);
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: #8b949e;
+  font-size: 11px;
+}
+
+.outline-item.active {
+  background: rgba(47, 128, 237, 0.18);
+  box-shadow: inset 3px 0 0 #2f80ed;
+}
+
+/* 解析不出页码的书签：置灰、不可点（与 Chrome 的灰显行为一致） */
+.outline-item.no-page {
+  color: #8b949e;
+}
