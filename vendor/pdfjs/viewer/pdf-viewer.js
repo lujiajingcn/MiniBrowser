@@ -617,14 +617,38 @@
         if (n) goToPage(n);
       });
 
-      // 文本层按顺序分批构建：首屏可以先看画布，全部完成后通知宿主可以铺标注。
-      for (let i = 0; i < pages.length; i++) {
-        await buildTextLayer(pages[i]);
-        if (i % 4 === 3) await new Promise((r) => setTimeout(r, 0));
+      // 文本层逐页构建、每页让出事件循环，首屏页优先：书级 PDF（数百页）原先
+      // 一口气跑完整个循环要数分钟，渲染进程被饿死（滚动/输入/CDP evaluate
+      // 全部排队），标签像冻住。现在当前页及邻近页先建，其余经
+      // requestIdleCallback（回退 setTimeout）排队，主线程全程保持响应。
+      // 注意：mb-pdf-text-ready 仍然等**全部**页建完才发——标注锚点是全文字符
+      // 偏移，构建未完成就铺标注会在部分文本上包错偏移。
+      const used = new Array(pages.length).fill(false);
+      const order = [];
+      for (let d = 0; d <= 3 && order.length < pages.length; d++) {
+        for (const n of [currentPage - d, currentPage + d]) {
+          const idx = n - 1;
+          if (idx >= 0 && idx < pages.length && !used[idx]) { used[idx] = true; order.push(idx); }
+        }
       }
-      state.ready = true;
-      window.__mbPdfViewer.ready = true;
-      try { window.dispatchEvent(new Event('mb-pdf-text-ready')); } catch (_) { /* ignore */ }
+      for (let i = 0; i < pages.length; i++) {
+        if (!used[i]) { used[i] = true; order.push(i); }
+      }
+      let built = 0;
+      const schedule = (fn) => {
+        if (typeof requestIdleCallback === 'function') requestIdleCallback(fn, { timeout: 500 });
+        else setTimeout(fn, 0);
+      };
+      const buildNext = () => {
+        if (built >= order.length) {
+          state.ready = true;
+          window.__mbPdfViewer.ready = true;
+          try { window.dispatchEvent(new Event('mb-pdf-text-ready')); } catch (_) { /* ignore */ }
+          return;
+        }
+        buildTextLayer(pages[order[built++]]).then(() => schedule(buildNext));
+      };
+      schedule(buildNext);
     } catch (e) {
       fatal('PDF 打开失败：' + ((e && e.message) || String(e)));
     }
