@@ -3,7 +3,7 @@
 /**
  * 文档标注端到端诊断（Electron）。
  *
- * 验证五件事：
+ * 验证：
  *  1. 宿主 preload 成功注入标注 UI（#mb-anno-root 存在）
  *  2. guest 收到 mb-anno-apply 后能渲染出高亮/下划线/批注/书签 span
  *  3. guest 选中文字后能上报锚点（宿主 UI 的 pendingAnchor 非空）
@@ -11,6 +11,9 @@
  *  5. 书签按钮优先用选区当锚点：选中文字后点 ⚑书签，存下的应是
  *     选区本身（文本 + start/end 偏移），而不是 guest「视口顶部文本」
  *     捕获路径的产物（PDF 页顶常是节标题，旧路径会锚错位置）
+ *  6. 书签偏移漂移后仍能按上下文/heading 重定位包住正确字符（见检查 7）
+ *  7. 面板书签行点击后 guest 真实滚动到该标注（onPanelClick → mb-anno-jump
+ *     → anScrollTo 端到端；旧格式视点书签 + 偏移漂移的最坏形态）
  *
  * 用 electron --no-sandbox diag-annotations.js 运行；结果写到
  * %TEMP%/mb-annotations-diag/result.json
@@ -85,6 +88,7 @@ function buildResult() {
     floating: null,
     bookmarkSel: null,
     bookmarkDrift: null,
+    panelJump: null,
     errors: [],
     pass: false
   };
@@ -390,6 +394,60 @@ app.whenReady().then(async () => {
       result.bookmarkDrift = { spanText: spanText, ok: spanText === '价' };
     } catch (e) { result.errors.push('书签漂移: ' + e.message); }
 
+    // 8. 面板书签行点击 → guest 发起跳转（端到端，覆盖用户路径
+    //    onPanelClick → mb-anno-jump → anScrollTo → scrollIntoView）。
+    //    用旧格式视点书签（anchorText 字段之前保存的：text 即 heading、只有
+    //    裸偏移+前后文）叠加「文档上方插入过内容」的偏移漂移——日记类文档
+    //    最常见形态：前后文不再紧贴偏移、anchorText 缺失，只有 heading 兜底
+    //    能包住（检查 7 验证包裹侧，本检查验证点击跳转侧）。
+    //    断言契约：guest 回 mb-anno-jumped{ok:true}（span 找到、滚动已发起）。
+    //    不断言像素滚动位置：诊断窗口 show:false，渲染进程 rAF 被节流，
+    //    smooth 滚动不推进；真实可见窗口里滚动发起即生效。
+    try {
+      const key = pathToFileURL(DOC_HTML).href;
+      // 漂移版视点书签：裸偏移指向别处且前后文不再紧贴（模拟日记追加内容后偏移失效）
+      const drifted = {
+        id: 'diag-viewpoint', type: 'bookmark', text: '第一章 市场的运行', note: '',
+        color: 'default', createdAt: new Date().toISOString(),
+        anchor: {
+          start: 513, end: 513, prefix: '市场这只', suffix: '看不见的手引导',
+          scrollY: 1000, heading: '第一章 市场的运行', probe: ''
+        }
+      };
+      const sv = A.saveAnnotation(key, '标注诊断文档', drifted);
+      if (!sv.ok) throw new Error(sv.error || '保存失败');
+      // 宿主侧监听 guest 的跳转回执（webview ipc-message）
+      await win.webContents.executeJavaScript(
+        '(function(){var wv=document.querySelector("webview");' +
+        'wv.addEventListener("ipc-message",function(e){' +
+        'if(e.channel==="mb-anno-jumped")window.__jumped=e.args[0];});return true;})()'
+      );
+      // 打开面板（loadAndApply 会异步拉最新列表并铺标注），等行渲染出来再点
+      await win.webContents.executeJavaScript(
+        '(function(){var f=document.getElementById("mb-anno-fab");' +
+        'var p=document.getElementById("mb-anno-panel");' +
+        'if(f&&p&&p.classList.contains("hidden"))f.click();return true;})()'
+      );
+      await sleep(600);
+      const rowClicked = await win.webContents.executeJavaScript(
+        '(function(){var r=document.querySelector(\'#mb-anno-item[data-id="diag-viewpoint"]\');' +
+        'if(!r)return "no-row";r.click();return "clicked";})()'
+      );
+      if (rowClicked !== 'clicked') throw new Error('面板行点击失败: ' + rowClicked);
+      await sleep(800);
+      const jumped = await win.webContents.executeJavaScript('window.__jumped || null');
+      const spanCount = await guestEval(guest,
+        'document.querySelectorAll(\'[data-anno-id="diag-viewpoint"]\').length');
+      result.panelJump = {
+        jumped, spanCount,
+        ok: !!jumped && jumped.ok === true && jumped.id === 'diag-viewpoint' && spanCount === 1
+      };
+      await win.webContents.executeJavaScript(
+        '(function(){var c=document.querySelector(\'#mb-anno-panel button[data-act="panel-close"]\');' +
+        'if(c)c.click();return true;})()'
+      );
+    } catch (e) { result.errors.push('面板跳转: ' + e.message); }
+
   } catch (e) {
     result.errors.push('主流程: ' + (e && e.stack || String(e)));
   } finally {
@@ -407,6 +465,7 @@ app.whenReady().then(async () => {
       result.floating.panelAboveFab === true && result.floating.reset === 18 &&
       result.bookmarkSel && result.bookmarkSel.ok === true &&
       result.bookmarkDrift && result.bookmarkDrift.ok === true &&
+      result.panelJump && result.panelJump.ok === true &&
       result.errors.length === 0;
     saveResult(result);
     console.log('DIAG_ANNO_RESULT ' + JSON.stringify({
@@ -429,6 +488,7 @@ app.whenReady().then(async () => {
         guestMarked: result.bookmarkSel.guestMarked
       },
       bookmarkDrift: result.bookmarkDrift,
+      panelJump: result.panelJump,
       errors: result.errors
     }));
     cleanupFixtures();
