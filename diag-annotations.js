@@ -3,11 +3,14 @@
 /**
  * 文档标注端到端诊断（Electron）。
  *
- * 验证四件事：
+ * 验证五件事：
  *  1. 宿主 preload 成功注入标注 UI（#mb-anno-root 存在）
  *  2. guest 收到 mb-anno-apply 后能渲染出高亮/下划线/批注/书签 span
  *  3. guest 选中文字后能上报锚点（宿主 UI 的 pendingAnchor 非空）
  *  4. 保存标注后重新加载文档，标注能自动恢复（走存储 → apply 链路）
+ *  5. 书签按钮优先用选区当锚点：选中文字后点 ⚑书签，存下的应是
+ *     选区本身（文本 + start/end 偏移），而不是 guest「视口顶部文本」
+ *     捕获路径的产物（PDF 页顶常是节标题，旧路径会锚错位置）
  *
  * 用 electron --no-sandbox diag-annotations.js 运行；结果写到
  * %TEMP%/mb-annotations-diag/result.json
@@ -76,6 +79,7 @@ function buildResult() {
     selection: null,
     restored: null,
     floating: null,
+    bookmarkSel: null,
     errors: [],
     pass: false
   };
@@ -285,6 +289,69 @@ app.whenReady().then(async () => {
       })()`);
     } catch (e) { result.errors.push('浮动布局: ' + e.message); }
 
+    // 6. 书签按钮优先用选区当锚点：选中「价格机制」后点 ⚑书签，
+    //    存下的书签应是选区本身（文本 + start/end），并在 guest 里渲染出来。
+    //    若退回旧的 guest 捕获路径，存的会是「第一章 市场的运行」之类的
+    //    视口顶部标题——用文本内容即可区分两条路径。
+    try {
+      const key = pathToFileURL(DOC_HTML).href;
+      const beforeIds = new Set((A.listAnnotations(key).items || []).map((x) => x.id));
+      const picked = await guestEval(guest, [
+        '(function(){',
+        '  var full = document.body.textContent;',
+        '  var i = full.indexOf("价格机制");',
+        '  if (i < 0) return "not-found";',
+        '  var w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);',
+        '  var tot = 0, node = null, off = 0;',
+        '  while (w.nextNode()) {',
+        '    var n = w.currentNode, L = (n.nodeValue || "").length;',
+        '    if (i >= tot && i < tot + L) { node = n; off = i - tot; break; }',
+        '    tot += L;',
+        '  }',
+        '  if (!node) return "no-node";',
+        '  var r = document.createRange();',
+        '  r.setStart(node, off); r.setEnd(node, off + 4);',
+        '  var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);',
+        '  document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, button: 0, clientX: 120, clientY: 220 }));',
+        '  return true;',
+        '})()'
+      ].join('\n'));
+      if (picked !== true) throw new Error('选区失败: ' + picked);
+      await sleep(400);
+      const hostAnchor = await win.webContents.executeJavaScript(
+        '(function(){var a=window.mbAnnotations&&window.mbAnnotations.getAnchor&&window.mbAnnotations.getAnchor();' +
+        'return a?{start:a.start,end:a.end,text:a.text}:null;})()'
+      );
+      if (!hostAnchor || hostAnchor.text !== '价格机制') {
+        throw new Error('宿主未拿到选区锚点: ' + JSON.stringify(hostAnchor));
+      }
+      const clicked = await win.webContents.executeJavaScript(
+        '(function(){var b=document.querySelector(\'#mb-anno-toolbar button[data-act="bookmark"]\');' +
+        'if(!b)return false;b.click();return true;})()'
+      );
+      if (!clicked) throw new Error('书签按钮不存在');
+      await sleep(600);
+      const added = (A.listAnnotations(key).items || []).filter((x) => !beforeIds.has(x.id));
+      const bm = added.filter((x) => x.type === 'bookmark');
+      const newId = (added.length === 1 && bm.length === 1) ? String(bm[0].id || '') : '';
+      let guestMarked = 0;
+      if (newId) {
+        guestMarked = await guestEval(guest,
+          'document.querySelectorAll(\'.mb-anno-bookmark[data-anno-id="' +
+          newId.replace(/"/g, '\\"') + '"]\').length');
+      }
+      result.bookmarkSel = {
+        hostAnchor,
+        added: added.map((x) => ({ type: x.type, text: x.text, start: x.anchor.start, end: x.anchor.end })),
+        guestMarked,
+        ok: added.length === 1 && bm.length === 1 &&
+          bm[0].text === '价格机制' &&
+          bm[0].anchor.start === hostAnchor.start &&
+          bm[0].anchor.end === hostAnchor.end &&
+          guestMarked === 1
+      };
+    } catch (e) { result.errors.push('书签选区: ' + e.message); }
+
   } catch (e) {
     result.errors.push('主流程: ' + (e && e.stack || String(e)));
   } finally {
@@ -300,6 +367,7 @@ app.whenReady().then(async () => {
       result.floating.before === 18 && result.floating.after >= 50 &&
       result.floating.noOverlap === true && result.floating.panelOpen === true &&
       result.floating.panelAboveFab === true && result.floating.reset === 18 &&
+      result.bookmarkSel && result.bookmarkSel.ok === true &&
       result.errors.length === 0;
     saveResult(result);
     console.log('DIAG_ANNO_RESULT ' + JSON.stringify({
@@ -315,6 +383,12 @@ app.whenReady().then(async () => {
       selection: result.selection,
       restored: result.restored,
       floating: result.floating,
+      bookmarkSel: result.bookmarkSel && {
+        ok: result.bookmarkSel.ok,
+        hostText: result.bookmarkSel.hostAnchor && result.bookmarkSel.hostAnchor.text,
+        added: result.bookmarkSel.added,
+        guestMarked: result.bookmarkSel.guestMarked
+      },
       errors: result.errors
     }));
     cleanupFixtures();

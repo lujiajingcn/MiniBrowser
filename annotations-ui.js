@@ -52,6 +52,8 @@
   let currentTitle = '';
   let currentItems = [];
   let pendingAnchor = null;    // 当前选区缓存（工具栏点击时 guest 选区可能已丢）
+  let pendingAnchorDocKey = ''; // 选区所属文档。两个本地文档标签间切换时工具栏
+                                // 可能还挂着旧选区，书签只认同文档的选区
   let pendingType = '';        // 批注输入时记住要保存的类型
   let bookmarkTimer = 0;
 
@@ -406,7 +408,7 @@
       return;
     }
     if (type === 'bookmark') {
-      // 保留 guest 捕获的位置（PDF 没有标题，靠正文偏移定位）；只补默认值。
+      // 锚点来自选区缓存或 guest 捕获（PDF 没有标题，靠正文偏移定位）；只补默认值。
       anchor = {
         start: Number(anchor.start) || 0,
         end: Number(anchor.end) || 0,
@@ -565,7 +567,21 @@
       toolbar.classList.add('hidden');
       const wv = activeWebview();
       if (!wv) return;
-      // 书签不要选区锚点，向 guest 要滚动位置 + 最近标题
+      const url = safeGetUrl(wv);
+      const key = normalizeDocKey(url);
+      // 有选区时优先用选区当书签锚点：用户点书签时眼前的就是这段文字，
+      // 比「视口顶部 140px 带内的第一条文本」精确得多——PDF 页顶常是
+      // 节标题，旧路径会锚到标题上而不是正在读的句子。
+      // 必须同文档才可用：两个本地文档标签间切换时工具栏可能还挂着旧选区。
+      const sel = (pendingAnchor && pendingAnchorDocKey === key) ? pendingAnchor : null;
+      if (sel && Number.isFinite(sel.start) && Number.isFinite(sel.end) &&
+          sel.end > sel.start && String(sel.text || '').trim()) {
+        currentDocKey = key;
+        currentTitle = docTitleOf(wv, url);
+        saveAnno('bookmark', sel, '');
+        return;
+      }
+      // 没有可用选区：退回旧路径，向 guest 要滚动位置 + 最近标题
       clearTimeout(bookmarkTimer);
       bookmarkTimer = setTimeout(() => { toast('书签捕获超时'); }, 4000);
       pendingBookmarkWv = wv;
@@ -619,6 +635,7 @@
       currentDocKey = normalizeDocKey(url);
       currentTitle = docTitleOf(wv, url);
       pendingAnchor = payload.anchor || null;
+      pendingAnchorDocKey = currentDocKey;
       hideBubble();
       noteBox.classList.add('hidden');
       let r;
