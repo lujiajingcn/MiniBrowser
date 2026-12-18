@@ -1680,6 +1680,16 @@ function wireWebview(tab) {
       closePanelsOnOutsideClick();
       return;
     }
+    if (e.channel === 'mb-eraser-esc') {
+      // 页面侧橡皮擦被 Esc 退出（element-eraser.js 的捕获处理器已同步停掉页面拾取器）：
+      // 同步宿主状态与按钮。否则 eraserActive 残留，既「按钮亮着但功能已关」，
+      // 又会在下次导航/刷新时被 dom-ready 按残留状态静默重新注入（橡皮擦复活）。
+      if (eraserActive) {
+        eraserActive = false;
+        setEraserButtonState(false);
+      }
+      return;
+    }
     if (e.channel === 'mb-context-menu') {
       const payload = e.args && e.args[0] ? e.args[0] : {};
       const link = payload.link;
@@ -2003,9 +2013,9 @@ function applyEraser(wv, on) {
   }
   // 注入脚本：element-eraser.js 执行时会把 start/stop 挂到 window 上，
   // 这里只补一个统一切换入口 __mbEraserToggle，启停都走它。
-  // 注：页面内按 Esc 只会停用页面侧的拾取器，不回传宿主（主世界拿不到 ipcRenderer，
-  // executeJavaScript 也无法把回调带回宿主）。为避免「按钮亮着但功能已关」的状态不一致，
-  // 退出统一由按钮控制。
+  // 注：页面内按 Esc 停用页面侧拾取器后，webview-preload 会在捕获阶段经
+  // data-mb-eraser 属性察觉（它先于橡皮擦的 Esc 处理器触发）并经 mb-eraser-esc
+  // 通道同步宿主状态——按钮与功能不会再「亮着但已关」，导航也不会静默复活。
   const code =
     'try{' +
     src +
@@ -2634,6 +2644,29 @@ function bmStartEditBookmark(node) {
   renderBookmarksPopover();
 }
 
+/**
+ * 按「当前页」用两种 URL 形态查找书签。
+ * 背景：PDF 标签的 tab.url 是阅读器 URL（mb-view://pdf/...），bmAddCurrent 存的是它；
+ * 而地址栏显示值是 displayUrlOf 解码回的 file:///...pdf。星标/弹层/header 历史上
+ * 只按显示值查，永远命中不了 mb-view:// 形态的书签——星标不亮、点星标又提示
+ * 「该地址已在收藏夹中」死循环。这里先查显示值、再查标签真实 URL。
+ * @returns {{node: object, url: string}|null} url 是实际命中的形态（删除必须用它）。
+ */
+function findCurrentBookmark(root) {
+  const shown = String(urlInput.value || '');
+  if (shown) {
+    const node = window.BookmarksIO.findBookmarkByUrl(root, shown);
+    if (node) return { node: node, url: shown };
+  }
+  const tab = activeTab();
+  const real = tab && tab.url ? String(tab.url) : '';
+  if (real && real !== shown) {
+    const node = window.BookmarksIO.findBookmarkByUrl(root, real);
+    if (node) return { node: node, url: real };
+  }
+  return null;
+}
+
 function renderBmHeader() {
   const url = urlInput.value;
   bmHeader.innerHTML = '';
@@ -2645,7 +2678,10 @@ function renderBmHeader() {
     bmHeader.appendChild(info);
     return;
   }
-  const marked = window.BookmarksIO.findBookmarkByUrl(getBookmarks(), url);
+  const markedHit = findCurrentBookmark(getBookmarks());
+  const marked = markedHit ? markedHit.node : null;
+  // 取消收藏必须按实际命中的形态删：PDF 书签存的是 mb-view://，按显示值删不掉。
+  const markedUrl = markedHit ? markedHit.url : url;
 
   // 当前页对应的书签正在就地编辑：用编辑行取代信息 + 操作按钮。
   // 这条书签可能位于任意文件夹（不一定是 _bmCurrent 的直接子节点），
@@ -2696,7 +2732,7 @@ function renderBmHeader() {
     btn.textContent = '★ 取消收藏';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      window.BookmarksIO.removeBookmarkByUrl(getBookmarks(), url);
+      window.BookmarksIO.removeBookmarkByUrl(getBookmarks(), markedUrl);
       saveBookmarks(getBookmarks());
       _bmHeaderEditing = null;
       renderBookmarks();
@@ -2807,7 +2843,12 @@ function bmAddCurrent() {
     return;
   }
   const root = getBookmarks();
-  if (window.BookmarksIO.findBookmarkByUrl(root, url)) {
+  // 双形态查重：本次按标签真实 URL（PDF 为 mb-view://）存，但旧书签可能存的是
+  // 地址栏显示形态（file://，6fc08cb 之前收藏的 PDF）——任一命中都算已收藏，
+  // 避免同一文档出现两条书签。
+  const shownUrl = String(urlInput.value || '');
+  if (window.BookmarksIO.findBookmarkByUrl(root, url) ||
+      (shownUrl && shownUrl !== url && window.BookmarksIO.findBookmarkByUrl(root, shownUrl))) {
     toast('该地址已在收藏夹中');
     closeBookmarksPopover();
     return;
@@ -2850,12 +2891,13 @@ function bmOpenBookmark(node) {
 }
 
 function toggleBookmark() {
-  const url = urlInput.value;
-  if (!url) return;
   const root = getBookmarks();
-  if (window.BookmarksIO.findBookmarkByUrl(root, url)) {
-    // 已收藏 -> 一键取消
-    window.BookmarksIO.removeBookmarkByUrl(root, url);
+  // 双形态查找（见 findCurrentBookmark）：PDF 书签存的是标签真实 URL（mb-view://），
+  // 只按地址栏显示值（file://）查会永不命中——星标死循环的根因。
+  const hit = findCurrentBookmark(root);
+  if (hit) {
+    // 已收藏 -> 一键取消（按实际命中的形态删）
+    window.BookmarksIO.removeBookmarkByUrl(root, hit.url);
     saveBookmarks(root);
     renderBookmarks();
     refreshBookmarkStar();
@@ -2867,8 +2909,9 @@ function toggleBookmark() {
 }
 
 function refreshBookmarkStar() {
-  const url = urlInput.value;
-  const marked = !!url && !!window.BookmarksIO.findBookmarkByUrl(getBookmarks(), url);
+  // 双形态查找：与 toggleBookmark/renderBmHeader 用同一套命中口径，
+  // 否则星标记不得书签、点了星标又提示已收藏。
+  const marked = !!findCurrentBookmark(getBookmarks());
   // 两种状态：实心星（已收藏）/ 中空星（未收藏），并同步提示文字与可访问性标签
   setButtonIcon(bookmarkBtn, marked ? 'i-star-filled' : 'i-star');
   bookmarkBtn.title = marked ? '取消收藏' : '收藏当前页';
@@ -3137,8 +3180,11 @@ function toast(msg) {
 function invokeDownloadVideo(source, title) {
   if (!source || !source.url) return;
   if (!window.electronAPI || !window.electronAPI.downloadVideo) return;
-  const wv = activeWebview();
-  const pageUrl = wv ? wv.src || '' : '';
+  // 必须用 activePageUrl()（优先问 guest 拿真实当前地址 getURL()，退回 tab.url）：
+  // wv.src 是属性反射值——「带 Referer 新标签」流程里它停在 about:blank，页内导航后
+  // 也停留在首次加载地址。拿它当 Referer 兜底会被防盗链 CDN 403
+  // （与 07e42f7 给 window.open 修掉的正是同一类问题）。
+  const pageUrl = activePageUrl();
   window.electronAPI
     .downloadVideo({
       url: source.url,
@@ -5721,7 +5767,12 @@ function readUrlViaHiddenWebview(rawUrl) {
         console.log('[mb] 隐藏 webview 加载失败', { url, code: ev && ev.errorCode, desc: ev && ev.errorDescription });
         finish({ url, title: '', text: '', error: '链接加载失败（' + ((ev && ev.errorDescription) || '未知') + '）' }, '加载失败');
       });
-      (container || document.body).appendChild(wv);
+      // 必须挂 document.body，不能挂 #webview-container：styles.css 有全局规则
+      // `.webview-container webview:not(.active){display:none}`，本 webview 没有 .active 类，
+      // 挂进容器就会被压成 display:none —— guest 无布局，上面那套「移出屏幕但保留尺寸」
+      // 全部失效，SPA 站点（知乎等）body.innerText 为空，读正文必然超时拿不到内容。
+      // getWebChatSession 的隐藏 webview 同样挂 body，保持一致。
+      document.body.appendChild(wv);
       wv.src = url;
       timer = setTimeout(() => {
         if (lastRead && lastRead.text) {

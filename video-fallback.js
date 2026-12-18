@@ -25,7 +25,7 @@ const { ipcMain, webContents, BrowserWindow, app, desktopCapturer } = require('e
 const core = require('./video-fallback-core');
 const inject = require('./video-capture-inject');
 const { getSetting } = require('./settings-store');
-const { ffmpegCandidates } = require('./video-ffmpeg');
+const { ffmpegCandidates, escapeConcatPath } = require('./video-ffmpeg');
 const { uniquePath } = require('./downloads');
 
 const sessions = new Map(); // sessionId -> 捕获会话
@@ -209,26 +209,51 @@ async function finishCapture(event, payload) {
     return { ok: false, error: '写入文件失败：' + (e && e.message) };
   }
 
+  let finalPath = savePath;
+  let warning = '';
   if (plan.format === 'ts') {
     // TS → MP4 转封装（-c copy 无损）
     const tmp = savePath + '.remux.mp4';
     const ok = await runFfmpeg([
       '-y', '-i', savePath, '-c', 'copy', '-bsf:a', 'aac_adtstoasc',
       '-movflags', '+faststart', tmp
-    ]);
+    ], 300000);
+    let renamed = false;
     if (ok) {
-      try { fs.renameSync(tmp, savePath); } catch (_) {}
+      try { fs.renameSync(tmp, savePath); renamed = true; } catch (_) {}
     }
+    if (!renamed) {
+      // 转封装失败不能谎报成功：清掉半成品 tmp，把产物按 .ts 保存（拼接的 TS 流
+      // 用 VLC/PotPlayer 等仍可播放），并在结果里如实说明。旧实现失败后仍回
+      // ok:true，用户拿到的是扩展名 .mp4、内容实为原始 TS 字节的文件。
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      const tsPath = savePath.replace(/\.mp4$/i, '.ts');
+      try {
+        fs.renameSync(savePath, tsPath);
+        finalPath = tsPath;
+        warning = 'TS 转封装 MP4 失败，已按 .ts 保存（VLC/PotPlayer 等可播放）';
+      } catch (_) {
+        sessions.delete(rec.id);
+        stopPollingIfIdle();
+        return { ok: false, error: '转封装失败且无法改名为 .ts：' + savePath };
+      }
+    }
+  } else if (plan.format === 'fmp4' && plan.initSegments === 0) {
+    // 缺 init 段的 fMP4 拼接后没有 moov 元数据，实际上无从修复——如实告知，
+    // 不再沿用 core 里「需 ffmpeg 尝试修复」的虚假承诺。
+    warning = 'fMP4 分片缺少 init 段，拼接产物可能无法播放（缺少 moov 元数据）';
+  } else if (plan.format === 'unknown') {
+    warning = '分片格式未识别，拼接产物可能无法播放';
   }
 
   const result = {
     ok: true,
-    savePath,
+    savePath: finalPath,
     sessionId: rec.id,
     count: rec.chunks.length,
     format: plan.format,
     strategy: plan.strategy,
-    note: plan.note,
+    note: warning ? (plan.note ? plan.note + '；' + warning : warning) : plan.note,
     drm: rec.drm
   };
   sessions.delete(rec.id);
@@ -237,16 +262,33 @@ async function finishCapture(event, payload) {
   return result;
 }
 
-function runFfmpeg(args) {
+function runFfmpeg(args, timeoutMs) {
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(findFfmpeg(), args, { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     } catch (_) { resolve(false); return; }
     let err = '';
+    let settled = false;
+    let timer = null;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(v);
+    };
+    // 可选超时：不传则 ffmpeg 挂起时 Promise 永不 resolve、调用它的 IPC 跟着挂死。
+    // 只给转封装这类秒级~分钟级的 -c copy 操作传；区域录屏的 libx264 编码
+    // 可能合法地跑很久，由用户取消，不设超时。
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch (_) { /* ignore */ }
+        finish(false);
+      }, timeoutMs);
+    }
     child.stderr.on('data', (b) => { err += String(b).slice(0, 2000); });
-    child.on('error', () => resolve(false));
-    child.on('close', (code) => resolve(code === 0));
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
   });
 }
 
@@ -351,10 +393,12 @@ async function stopRecording(event, payload) {
     const cur = frames[i].ts;
     const nxt = i + 1 < frames.length ? frames[i + 1].ts : cur + 100;
     const dur = Math.max(20, Math.min(2000, nxt - cur)) / 1000;
-    list += "file '" + frames[i].file.replace(/\\/g, '/') + "'\n";
+    // escapeConcatPath：反斜杠转正斜杠 + 单引号按 shell 风格转义（tmpdir 路径
+    // 可能含撇号，如用户名 O'Brien；不转义则 concat 清单行被截断、合成必失败）
+    list += "file '" + escapeConcatPath(frames[i].file) + "'\n";
     list += 'duration ' + dur.toFixed(3) + '\n';
   }
-  list += "file '" + frames[frames.length - 1].file.replace(/\\/g, '/') + "'\n";
+  list += "file '" + escapeConcatPath(frames[frames.length - 1].file) + "'\n";
   try { fs.writeFileSync(listFile, list, 'utf8'); } catch (e) {
     return { ok: false, error: '生成帧列表失败：' + (e && e.message) };
   }

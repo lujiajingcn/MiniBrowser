@@ -79,9 +79,14 @@ async function main() {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
 
-  // 透传常用参数（如 --disable-gpu）
+  // 透传常用参数（如 --disable-gpu）。
+  // 注意：只传 Electron 开关（无非开关参数）时必须补上 ROOT——否则 Electron 找不到
+  // 应用路径会加载内置 default_app，MiniBrowser 根本不出现；且开关要放在应用路径
+  // 之前（与下方 dnsFixArgs 同理），否则会被当作应用参数。
+  // 含非开关参数时（如 node start.js diag-qwen-risk.js 把 .js 当应用入口）维持原样透传。
   const extraArgs = process.argv.slice(2);
-  const args = extraArgs.length ? extraArgs : [ROOT];
+  const hasAppArg = extraArgs.some((a) => !a.startsWith('-'));
+  const args = hasAppArg ? extraArgs : [...extraArgs, ROOT];
 
   // GitHub DNS 劫持修复：若 github.com 被解析到非官方 IP，追加
   // --host-resolver-rules 强制映射到官方 IP（仅影响本 Electron 进程）。

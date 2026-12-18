@@ -167,7 +167,13 @@ function writeTo(stream, args) {
     return;
   }
   try {
-    const iconv = require('iconv-lite');
+    // 优先 vendor 副本（打包后 node_modules 不进包），退回 node_modules；都没有则走下方 UTF-8 兜底
+    let iconv;
+    try {
+      iconv = require('./vendor/iconv-lite');
+    } catch (_) {
+      iconv = require('iconv-lite');
+    }
     stream.write(iconv.encode(text + '\n', enc));
   } catch (_) {
     // iconv-lite 不可用时退回 UTF-8（可能乱码，但至少不会丢日志）

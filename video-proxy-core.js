@@ -47,14 +47,22 @@ function proxyPathFor(targetUrl, entryOrigin) {
  *
  * @param {string} proxyPath 形如 /a/b.m3u8?x=1 或 /__mb/https/host/a/b.ts
  * @param {string} entryOrigin 入口地址的 origin
- * @returns {string} 上游地址；无法解析返回 ''
+ * @param {Set<string>} [allowedHosts] /__mb/ 跨源转发的允许主机白名单（小写 host[:port]）。
+ *   由 video-proxy.js 按「入口清单重写时实际引用到的主机」填充。不传则不校验
+ *   （保持纯函数可单测）；生产路径必须传——否则回环代理可被本机任意进程当作
+ *   携带嗅探到的 Authorization/x-* 头、转发到任意外网主机的开放中继。
+ * @returns {string} 上游地址；无法解析 / 不在白名单返回 ''
  */
-function targetUrlFor(proxyPath, entryOrigin) {
+function targetUrlFor(proxyPath, entryOrigin, allowedHosts) {
   if (typeof proxyPath !== 'string' || proxyPath.charAt(0) !== '/') return '';
   if (proxyPath.indexOf(PROXY_PREFIX) === 0) {
     const rest = proxyPath.slice(PROXY_PREFIX.length);
     const m = /^(https?)\/([^/]+)(\/.*)?$/.exec(rest);
     if (!m) return '';
+    if (allowedHosts && typeof allowedHosts.has === 'function' &&
+        !allowedHosts.has(String(m[2]).toLowerCase())) {
+      return '';
+    }
     return m[1] + '://' + m[2] + (m[3] || '/');
   }
   if (!entryOrigin) return '';

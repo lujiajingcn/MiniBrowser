@@ -18,7 +18,15 @@
  */
 
 const zlib = require('node:zlib');
-const iconv = require('iconv-lite');
+// iconv-lite 优先用 vendor 副本：打包后 build.files 排除了 node_modules，
+// 只有 vendor 进包（与 pdf-render.js 的 @napi-rs/canvas 同一策略）。
+// vendor 缺失时（极端情况）退回 node_modules；两者都没有才让异常上抛。
+let iconv;
+try {
+  iconv = require('./vendor/iconv-lite');
+} catch (_) {
+  iconv = require('iconv-lite');
+}
 const { readZip, entryOf, normalizeEntryPath } = require('./zip-reader');
 
 const MAX_HTML_CHARS = 2000000;
@@ -320,7 +328,9 @@ function convertXlsx(source, ctx) {
     const rows = [];
     for (const rm of xml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
       if (rows.length >= MAX_TABLE_ROWS) break;
-      const cells = new Array(Math.min(MAX_TABLE_COLS, 1)).fill('');
+      // 预填充整行：稀疏行（中间有空单元格）若数组长度不足，cells[idx]= 会挖出
+      // 空洞，而 map 跳洞、join 并洞 → 列对齐塌缩串列。尾部空串由下方 pop 循环裁掉。
+      const cells = new Array(MAX_TABLE_COLS).fill('');
       for (const cm of rm[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi)) {
         const attrs = cm[1] || '';
         const body = cm[2] || '';

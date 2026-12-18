@@ -464,11 +464,25 @@ function withSegmentArgs(args, options) {
  * @returns {{args: string[], listFile: string, content: string}}
  *   listFile 为拼接清单路径，content 为要写入的清单内容，调用方负责落盘与清理。
  */
+/**
+ * concat 清单里的路径规范化：反斜杠转正斜杠，单引号按 shell 风格转义成 '\''
+ * （闭引号 + 反斜杠转义引号 + 重新开引号）。
+ *
+ * 【为什么必须转义】concat demuxer 以单引号定界文件名，且**不**认引号内的反斜杠
+ * 转义、也不支持双引号（两种写法都实测失败）。路径里的单引号来自真实场景：
+ * 英文标题的撇号（safeBaseName 不过滤 '）、Windows 用户名（如 O'Brien）。
+ * 不转义时清单行在撇号处被截断，分段全部下载完成后合并必失败、且重试永远失败。
+ * 实测（ffmpeg 8.x）：file 'it'\''s part1.mp4' 可正确打开含撇号的文件。
+ */
+function escapeConcatPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/'/g, "'\\''");
+}
+
 function buildConcatCopyArgs(parts, outPath) {
   const list = (parts || []).filter(Boolean).map((p) => (typeof p === 'string' ? p : p.path));
   if (!list.length) throw new Error('没有可拼接的分段');
   const listFile = String(outPath) + '.concat-list.txt';
-  const content = list.map((p) => "file '" + String(p).replace(/\\/g, '/') + "'").join('\n');
+  const content = list.map((p) => "file '" + escapeConcatPath(p) + "'").join('\n');
   const args = ['-y', '-f', 'concat', '-safe', '0', '-i', listFile,
     '-c', 'copy', '-movflags', '+faststart', String(outPath)];
   return { args, listFile, content };
@@ -498,6 +512,7 @@ function ffmpegCandidates(platform) {
 
 module.exports = {
   safeBaseName,
+  escapeConcatPath,
   parseProxyResult,
   withScheme,
   originOf,

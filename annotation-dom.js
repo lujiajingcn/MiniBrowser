@@ -127,18 +127,20 @@ function anLocateByContext(root, anchor) {
   const suffix = String(anchor.suffix || '');
   if (!text) return null;
 
-  // 优先 prefix + text（更靠前、歧义少），再 text + suffix，最后裸 text
+  // 优先 prefix + text（更靠前、歧义少），再 text + suffix，最后裸 text。
+  // offset = text 在 needle 里的起始位置：prefix 开头的候选是 prefix.length，
+  // text 开头的候选是 0。（旧实现对所有候选一律加 prefix.length，导致
+  // prefix 非空时 text 开头的候选校验必失败——重定位路径是死代码。）
   const candidates = [];
-  if (prefix && suffix) candidates.push(prefix + text + suffix);
-  if (prefix) candidates.push(prefix + text);
-  if (suffix) candidates.push(text + suffix);
-  candidates.push(text);
+  if (prefix && suffix) candidates.push({ needle: prefix + text + suffix, offset: prefix.length });
+  if (prefix) candidates.push({ needle: prefix + text, offset: prefix.length });
+  if (suffix) candidates.push({ needle: text + suffix, offset: 0 });
+  candidates.push({ needle: text, offset: 0 });
 
-  for (let i = 0; i < candidates.length; i++) {
-    const needle = candidates[i];
-    const at = full.indexOf(needle);
+  for (const c of candidates) {
+    const at = full.indexOf(c.needle);
     if (at < 0) continue;
-    const textAt = at + (prefix ? prefix.length : 0);
+    const textAt = at + c.offset;
     if (full.slice(textAt, textAt + text.length) === text) {
       return [textAt, textAt + text.length];
     }
@@ -166,6 +168,31 @@ function anResolveOffsets(root, anchor, textHint) {
     prefix: anchor.prefix,
     suffix: anchor.suffix
   });
+}
+
+/**
+ * 保守校验视点书签的前后文是否仍紧贴保存偏移（不依赖句子正文）。
+ * 供 anchorText 字段之前保存的旧书签使用：start 正前方的 prefix 与 end 后
+ * 紧邻的 suffix 与保存内容一致（空白归一化后比较）时，保存的位置仍可信。
+ * 语义是保守的：前后文区域有任何内容移位/插入（含空白）都会判不可信，
+ * 由调用方退回 heading / 裸偏移兜底路径——不会比旧行为更差。
+ */
+function anHasIntactContext(root, anchor) {
+  if (!anchor || !Number.isFinite(anchor.start)) return false;
+  const full = anTextOf(root);
+  const start = Number(anchor.start);
+  const end = Number.isFinite(anchor.end) ? Number(anchor.end) : start;
+  const prefix = String(anchor.prefix || '');
+  const suffix = String(anchor.suffix || '');
+  if (!prefix && !suffix) return false;
+  const norm = (s) => String(s || '').replace(/\s+/g, '');
+  if (prefix && norm(full.slice(Math.max(0, start - prefix.length), start)) !== norm(prefix)) {
+    return false;
+  }
+  if (suffix && norm(full.slice(end, end + suffix.length)) !== norm(suffix)) {
+    return false;
+  }
+  return true;
 }
 
 /** 由 [start,end) 构造 Range（跨文本节点）。失败返回 null。 */
@@ -233,7 +260,11 @@ function anWrapAnnotation(root, anno) {
     // 1) 选区书签（新格式）：item.text 就是选中原文——先按保存偏移做文本
     //    校验，不一致（文档重排/文本层差异导致偏移漂移）时用前后文重定位。
     //    旧逻辑只认裸偏移：一旦漂移就会跳错位置，或包裹失败后静默不跳。
-    // 2) 旧书签：text 常是标题或「书签」占位，跳过文本校验，按 heading 精确定位。
+    // 2) 视点书签（text 是 heading 或「书签」占位）：先用 anchorText（捕获时
+    //    的句子正文，新格式）做偏移校验 + 前后文重定位；旧格式没有该字段时
+    //    检查 prefix/suffix 是否仍紧贴保存偏移。都不行才落到 heading 首次
+    //    出现——带目录的文档里 indexOf(heading) 命中的是目录条目而非正文，
+    //    不再是首选。
     // 3) 兜底：保存时的裸偏移。
     const full = anTextOf(root);
     const heading = String((anno.anchor && anno.anchor.heading) || '');
@@ -243,6 +274,17 @@ function anWrapAnnotation(root, anno) {
         anno.anchor && Number.isFinite(anno.anchor.start)) {
       const r = anResolveOffsets(root, anno.anchor, text);
       if (r) p = r[0];
+    }
+    if (p < 0 && anno.anchor && Number.isFinite(anno.anchor.start)) {
+      const at = String(anno.anchor.anchorText || '');
+      if (at) {
+        const r = anResolveOffsets(root, anno.anchor, at);
+        if (r) p = r[0];
+      }
+      // 旧视点书签（anchorText 字段之前保存的）：前后文仍紧贴保存偏移即可信。
+      if (p < 0 && anHasIntactContext(root, anno.anchor)) {
+        p = Number(anno.anchor.start) || 0;
+      }
     }
     if (p < 0 && heading) {
       const at = full.indexOf(heading);
@@ -421,6 +463,10 @@ function anCaptureBookmark(root) {
     start,
     end: start + (anchorText ? anchorText.length : 0),
     text: heading || anchorText || '书签',
+    // 捕获时的句子正文（前 40 字）：解析时用它做偏移校验与前后文重定位。
+    // text 在有 heading 时是 heading，句子正文本身会丢——带目录的文档里
+    // indexOf(heading) 会命中目录条目而非正文章节。
+    anchorText: String(anchorText || ''),
     prefix: full.slice(Math.max(0, start - AN_PREFIX_LEN), start),
     suffix: full.slice(start + (anchorText ? anchorText.length : 0),
       start + (anchorText ? anchorText.length : 0) + AN_PREFIX_LEN),
@@ -440,7 +486,7 @@ function anValidAnchor(anchor) {
 module.exports = {
   AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS,
   anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear,
-  anLocateByContext, anResolveOffsets, anRangeFromOffsets,
+  anLocateByContext, anResolveOffsets, anHasIntactContext, anRangeFromOffsets,
   anEnsureStyle, anWrapAnnotation, anUnwrapAnnotation, anClearAll,
   anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor
 };

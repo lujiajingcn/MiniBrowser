@@ -203,7 +203,19 @@ function makeBlocks(index) {
       if (!ch || ch.img || !ch.t) continue;
       imgOnly = false;
       const piece = '\n【第 ' + p + ' 页】\n' + ch.t;
-      if (chars + piece.length > MAX_BLOCK_CHARS) break;
+      if (chars + piece.length > MAX_BLOCK_CHARS) {
+        // 首页就超限（单页 chunk 可达 8000 字 > 块上限 6000）：截断收录而非整块丢弃——
+        // 否则 text='' 会生成「没有可提取的文字」占位摘要，且 sha256('') 被 hash 缓存
+        // 固化，之后每次重建都复用占位符、永不重算。截断时避开代理对 halves。
+        if (chars === 0) {
+          let cut = MAX_BLOCK_CHARS;
+          const last = piece.charCodeAt(cut - 1);
+          if (last >= 0xd800 && last <= 0xdbff) cut--;
+          text = piece.slice(0, cut);
+          chars = text.length; // chars 会进统计（stats.chars），截断收录也要计数
+        }
+        break;
+      }
       text += piece;
       chars += piece.length;
     }

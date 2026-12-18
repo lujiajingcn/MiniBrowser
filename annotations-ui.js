@@ -356,6 +356,17 @@
     const key = normalizeDocKey(url);
     if (!key) return;
 
+    if (key !== currentDocKey) {
+      // 切到了另一篇文档：作废旧选区锚点与浮动工具栏。否则用户点高亮/下划线/批注
+      // 会把上一篇文档的选区锚点写进当前文档的标注文件（书签路径早有同文档校验，
+      // 其余路径历史上没有；而 Ctrl+W / 智能体 switch_tab 切标签不触发宿主
+      // mousedown，「点外部收工具栏」的监听器拦不住这种切换）。
+      pendingAnchor = null;
+      pendingAnchorDocKey = '';
+      pendingType = '';
+      toolbar.classList.add('hidden');
+      noteBox.classList.add('hidden');
+    }
     currentWebview = wv;
     currentDocKey = key;
     currentTitle = docTitleOf(wv, url);
@@ -413,6 +424,9 @@
         start: Number(anchor.start) || 0,
         end: Number(anchor.end) || 0,
         text: String(anchor.text || anchor.heading || '书签'),
+        // 视点书签保存时捕获的「视口顶部首段正文」：解析时用它做偏移校验与
+        // 前后文重定位（heading 在带目录的文档里会命中目录条目而非正文）。
+        anchorText: String(anchor.anchorText || ''),
         prefix: String(anchor.prefix || ''),
         suffix: String(anchor.suffix || ''),
         scrollY: Number(anchor.scrollY) || 0,
@@ -545,6 +559,16 @@
     if (act === 'note-save') {
       const note = String(noteText.value || '').trim();
       if (!note) { toast('批注内容不能为空'); return; }
+      // 同文档校验的第二道防线：loadAndApply 切文档时已作废锚点，这里兜住
+      // 批注框跨切换仍开着的极端时序（如智能体 switch_tab 切标签）。
+      if (!pendingAnchor || pendingAnchorDocKey !== currentDocKey) {
+        noteBox.classList.add('hidden');
+        noteText.value = '';
+        pendingAnchor = null;
+        pendingAnchorDocKey = '';
+        toast('文档已切换，批注作废');
+        return;
+      }
       const type = pendingType || 'comment';
       const anchor = pendingAnchor;
       noteBox.classList.add('hidden');
@@ -588,9 +612,13 @@
       try { wv.send('mb-anno-capture-bookmark'); } catch (_) { /* ignore */ }
       return;
     }
-    if (!pendingAnchor) {
+    // 同文档校验（与书签路径的 pendingAnchorDocKey 口径一致）：切文档后工具栏
+    // 可能还挂着旧选区锚点，直接写入会把 A 文档的锚点存进 B 文档的标注文件。
+    if (!pendingAnchor || pendingAnchorDocKey !== currentDocKey) {
       toast('选区已失效，请重新选中文字');
       toolbar.classList.add('hidden');
+      pendingAnchor = null;
+      pendingAnchorDocKey = '';
       return;
     }
     if (act === 'comment') {

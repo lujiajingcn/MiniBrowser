@@ -84,6 +84,13 @@ class McpClient {
     });
     proc.on('error', (e) => this._failAll(entry, 'MCP server 进程错误：' + e.message));
     proc.on('exit', (code) => this._failAll(entry, 'MCP server 已退出（code=' + code + '）'));
+    // stdin 也必须挂 error 监听：进程死亡竞态窗口内写已销毁的流会异步抛
+    // error（ERR_STREAM_WRITE_AFTER_END / ERR_STREAM_DESTROYED），_request/_notify
+    // 里的同步 try/catch 拦不住；无监听者即成 uncaughtException，
+    // crash-guard 的策略是 exit(1)——一个 MCP server 崩溃会拖垮整个浏览器。
+    if (proc.stdin) {
+      proc.stdin.on('error', (e) => this._failAll(entry, 'MCP server stdin 错误：' + e.message));
+    }
 
     const init = await this._request(entry, 'initialize', {
       protocolVersion: '2024-11-05',

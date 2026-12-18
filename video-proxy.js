@@ -77,9 +77,18 @@ function startKernelProxy(options) {
         : null;
     }).filter(Boolean)
   );
+  // /__mb/ 跨源转发白名单：初始只有入口主机；此后每份被重写的清单里实际出现的
+  // 跨源主机都会登记进来（见 handle 的扫描）。targetUrlFor 只放行白名单内主机的
+  // /__mb/ 请求——否则这个回环代理就是「携带嗅探到的鉴权头转发到任意外网主机」
+  // 的开放中继，本机任意进程探到端口即可借它外带凭据。
+  let entryHost = '';
+  try {
+    entryHost = new URL(entryOrigin).hostname.toLowerCase();
+  } catch (_) { /* entryOrigin 已校验过，兜底而已 */ }
+  const allowedHosts = new Set(entryHost ? [entryHost] : []);
 
   const server = http.createServer((req, res) => {
-    handle(req, res, entryOrigin, replay, replayHeaders).catch((e) => {
+    handle(req, res, entryOrigin, replay, replayHeaders, allowedHosts).catch((e) => {
       const why = String((e && (e.message || e.code)) || e).slice(0, 200);
       try {
         if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'text/plain' });
@@ -120,8 +129,10 @@ function startKernelProxy(options) {
   });
 }
 
-async function handle(req, res, entryOrigin, replay, replayHeaders) {
-  const target = core.targetUrlFor(req.url, entryOrigin);
+async function handle(req, res, entryOrigin, replay, replayHeaders, allowedHosts) {
+  // allowedHosts 之外的 /__mb/ 目标一律拒绝（targetUrlFor 返回 '' → 400）：
+  // 防止本代理被当作携带鉴权头转发到任意外网主机的开放中继。
+  const target = core.targetUrlFor(req.url, entryOrigin, allowedHosts);
   if (!target) {
     res.writeHead(400, { 'Content-Type': 'text/plain' });
     res.end('bad proxy path');
@@ -245,6 +256,14 @@ async function handle(req, res, entryOrigin, replay, replayHeaders) {
       }
       const text = Buffer.concat(chunks).toString('utf8');
       const rewritten = core.rewritePlaylist(text, kind, target, entryOrigin);
+      // 把重写后的清单里实际出现的跨源主机登记进白名单。时序上必然早于 ffmpeg
+      // 对这些地址发起的分片请求（清单返回后它们才可见），不会误伤正常下载流；
+      // 白名单外主机的 /__mb/ 请求会被 targetUrlFor 拒绝。
+      // 注意 /__mb/ 路径格式是 /__mb/<protocol无冒号>/<host>/<path>（proxyPathFor
+      // 用 u.protocol.slice(0,-1) 去掉了冒号），正则不能带冒号。
+      let hm;
+      const hostRe = /\/__mb\/https?\/([^/'"\s\\]+)/gi;
+      while ((hm = hostRe.exec(rewritten))) allowedHosts.add(hm[1].toLowerCase());
       const body = Buffer.from(rewritten, 'utf8');
       delete outHeaders['content-length'];
       outHeaders['content-type'] = kind === 'm3u8' ? 'application/vnd.apple.mpegurl' : 'application/dash+xml';

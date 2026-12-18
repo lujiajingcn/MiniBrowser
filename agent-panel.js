@@ -844,6 +844,12 @@
           const out = { role: m.role, content: String(m.content || '') };
           if (m.role === 'tool' && m.name) out.name = m.name;
           if (m.at) out.at = m.at;
+          // assistant 的 tool_calls / webEnd 也要带上：saveRawSession 依赖它们
+          // 原样落盘，加载时丢掉的话一次续写就把工具记录抹掉了。
+          if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
+            out.toolCalls = m.toolCalls;
+          }
+          if (m.webEnd) out.webEnd = m.webEnd;
           return out;
         });
       el.messages.innerHTML = '';
@@ -1423,6 +1429,10 @@
     const wantsFile = /保存|存为|存成|写入|导出/.test(text) &&
       /文件|文档|表格|json|markdown|\.md\b|\.txt\b|\.csv\b|excel|ppt|word/i.test(text);
     let wroteFile = false;
+    // 本轮被「停止」打断过：webChat.send 被中止时返回空串，必须立即收场——
+    // 空回复若继续走 agentWebTurn 会被判为 final，命中纠正分支后 continue，
+    // 下一轮 webChatSend 会把 sess.aborted 复位并重新发给网页端（循环停不下来）。
+    let turnAborted = false;
 
     for (let round = 0; round < WEB_MAX_ROUNDS; round++) {
       let full = '';
@@ -1440,6 +1450,7 @@
             }
           },
           onAborted: () => {
+            turnAborted = true;
             if (answerEl) answerEl.textContent = '已取消。';
             finishStream();
           },
@@ -1452,6 +1463,11 @@
         return;
       }
       reply = String(reply || full || '');
+
+      // 用户已点「停止」（onAborted 触发过、send 返回了空串）：立即收场，
+      // 不再进 agentWebTurn / 纠正轮——否则空回复被判 final 后循环会继续
+      // 向网页端重发，且期间审批卡片因 requestId 变化不再显示。
+      if (turnAborted) return;
 
       // 交给主进程：解析工具调用 → 执行（含用户确认）→ 返回要回填的结果。
       // 与 API Key 模式共用同一套工具实现，所以网页端也能读当前页 / 搜索 / 开标签 / 存收藏。

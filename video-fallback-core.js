@@ -81,15 +81,16 @@ function planFragmentMerge(chunks) {
   }
   let format = 'unknown';
   let strategy = 'ffmpeg-probe';
-  let note = '分片格式未识别，按二进制拼接后交给 ffmpeg 探测';
+  let note = '分片格式未识别，按二进制拼接，产物可能无法播放';
   if (fmp4 > 0 && fmp4 >= ts) {
     format = 'fmp4';
     // fMP4 的分片（init + moof/mdat）按序 concat 后本身就是合法 MP4；
-    // 仅当 init 缺失（捕获启动太晚）才需要 ffmpeg 补封装。
+    // init 缺失（捕获启动太晚）时拼接产物没有 moov 元数据，实际无从修复——
+    // 文案如实说明风险，不再承诺「ffmpeg 尝试修复」（finishCapture 并没有这一步）。
     strategy = init > 0 ? 'concat-mp4' : 'ffmpeg-probe';
     note = init > 0
       ? 'fMP4 分片含 init segment，按序拼接后即为可播放 MP4'
-      : 'fMP4 分片缺少 init segment，拼接后需 ffmpeg 尝试修复';
+      : 'fMP4 分片缺少 init segment，拼接产物缺少 moov 元数据，可能无法播放';
   } else if (ts > 0) {
     format = 'ts';
     strategy = 'concat-ts';

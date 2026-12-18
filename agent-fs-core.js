@@ -1,10 +1,11 @@
 'use strict';
 
 /**
- * 智能体本地文件读写：纯逻辑（不依赖 Electron / fs，可在 Node 中直接单测）。
+ * 智能体本地文件读写：纯逻辑（不依赖 Electron，可在 Node 中直接单测；
+ * 路径校验用到 node:fs 的 lstat/realpath，均为 Node 内置、无 Electron 依赖）。
  *
  * 只做三件事：
- *  - 把模型给的相对路径约束在工作区根目录内（防 ../ 与绝对路径逃逸）
+ *  - 把模型给的相对路径约束在工作区根目录内（防 ../、绝对路径与符号链接逃逸）
  *  - 大小 / 文本校验（拒绝二进制，避免把图片塞进 LLM 上下文）
  *  - 把工具参数校验成安全值
  *
@@ -48,7 +49,49 @@ function resolveWorkspacePath(root, raw) {
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
     return { ok: false, error: '路径超出工作区范围' };
   }
+  // 符号链接/junction 防线：readFileSync/writeFileSync 跟随链接，词法校验挡不住
+  // 「工作区内的链接指向工作区外」（网盘同步、其他软件或历史操作都可能留下）。
+  // 把最深存在祖先解析成真实路径、拼回不存在的尾巴再复查一次。
+  // 注：check-then-use 的 TOCTOU 竞态是固有属性（本地单用户场景可接受）。
+  const linkCheck = checkRealPathWithinBase(base, full);
+  if (!linkCheck.ok) return linkCheck;
   return { ok: true, path: full, rel: rel || '.' };
+}
+
+/**
+ * 把 full 的最深存在祖先解析为真实路径（realpath 会展开符号链接与 junction），
+ * 拼回不存在尾巴后复查是否仍在 base 的真实路径内。
+ * base 不存在时其下不可能有链接，词法校验已足够——直接放行（也避免一路
+ * 上走到文件系统根导致误杀新建文件）。
+ */
+function checkRealPathWithinBase(base, full) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  let baseExists = false;
+  try { fs.lstatSync(base); baseExists = true; } catch (_) { baseExists = false; }
+  if (!baseExists) return { ok: true };
+
+  let cur = full;
+  const tail = [];
+  for (;;) {
+    let exists = false;
+    try { fs.lstatSync(cur); exists = true; } catch (_) { exists = false; }
+    if (exists) break;
+    tail.unshift(path.basename(cur));
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  let real;
+  try { real = fs.realpathSync(cur); } catch (_) { real = path.resolve(cur); }
+  const candidate = tail.length ? path.join(real, ...tail) : real;
+  let realBase;
+  try { realBase = fs.realpathSync(base); } catch (_) { realBase = path.resolve(base); }
+  const rel = path.relative(realBase, candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { ok: false, error: '路径的实际位置超出工作区范围（符号链接/目录联接防御）' };
+  }
+  return { ok: true };
 }
 
 /** 文件列表项校验：只保留 name / 类型 / 大小，不暴露绝对路径。 */

@@ -81,9 +81,12 @@
     "asar": true,
     "asarUnpack": [
       "pdf-parser.js",
+      "pdf-render.js",
       "ocr-win.ps1",
       "vendor/pdfjs/*",
-      "vendor/pdfjs/**/*"
+      "vendor/pdfjs/**/*",
+      "vendor/napi-canvas/*",
+      "vendor/napi-canvas/**/*"
     ],
     "directories": {
       "output": "release",
@@ -113,6 +116,7 @@
       "zip-reader.js",
       "doc-convert.js",
       "vendor/marked.js",
+      "vendor/iconv-lite/**/*",
       "vendor/napi-canvas/*",
       "vendor/napi-canvas/index.js",
       "preload.js",
@@ -152,6 +156,7 @@
       "video-proxy.js",
       "video-sniff.js",
       "video-dash.js",
+      "video-record-audio.js",
       "save-page.js",
       "bookmarks-io.js",
       "agent-protocol.js",

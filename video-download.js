@@ -617,31 +617,48 @@ async function startVideoDownload(event, descriptor) {
   }
 
   // ---- DASH：先枚举 MPD 的流，才能按用户所选 Representation 精确选流 ----
-  const want = (descriptor && descriptor.dash) || {};
-  const streams = await probeStreams(url, rec.descriptor, proxy);
-  const again = active.get(id);
-  if (!again) return { ok: true, id, canceled: true };
-
+  // added 事件已发出（渲染层条目已存在）：此后任何异常/失败路径都必须给面板收尾
+  // （发 done），否则条目永远停在「下载中」——暂停/取消找不到记录，「清空」也删不掉。
+  let streams = null;
   let videoStream = null;
   let audioStream = null;
-  if (streams && streams.length) {
-    const pick = dash.pickDashStreams(streams, want);
-    videoStream = pick.video;
-    audioStream = pick.audio;
-    if (pick.videoFallback) {
-      send(win, {
-        type: 'updated',
-        id,
-        pct: 0,
-        state: 'progressing',
-        kind: 'video',
-        note: '未找到所选清晰度，已改用最接近的一档'
-      });
+  try {
+    const want = (descriptor && descriptor.dash) || {};
+    streams = await probeStreams(url, rec.descriptor, proxy);
+    const cur = active.get(id);
+    if (!cur) return { ok: true, id, canceled: true };
+    if (streams && streams.length) {
+      const pick = dash.pickDashStreams(streams, want);
+      videoStream = pick.video;
+      audioStream = pick.audio;
+      if (pick.videoFallback) {
+        send(win, {
+          type: 'updated',
+          id,
+          pct: 0,
+          state: 'progressing',
+          kind: 'video',
+          note: '未找到所选清晰度，已改用最接近的一档'
+        });
+      }
     }
+  } catch (e) {
+    finishError(id, (e && e.message) || String(e));
+    return { ok: false, error: (e && e.message) || String(e) };
   }
+  const again = active.get(id);
+  if (!again) return { ok: true, id, canceled: true };
   if (!videoStream && streams && streams.length) {
     closeKernelProxy(again);
     active.delete(id);
+    // 确定性失败路径（纯音频 MPD）：补发 done，僵尸条目的直接成因就是这里只删了记录。
+    send(win, {
+      type: 'done',
+      id,
+      state: 'interrupted',
+      kind: 'video',
+      error: 'MPD 里没有可下载的视频流'
+    });
     return { ok: false, error: 'MPD 里没有可下载的视频流' };
   }
 
@@ -1465,6 +1482,57 @@ function setupVideoDownloads() {
       /* ignore */
     }
   });
+
+  // 退出时收尾活跃下载：Node 子进程不随父进程自动终止（Windows 尤其如此），
+  // ffmpeg 会变孤儿进程继续拉流、写半成品分段，而内存 active 表丢失后下次启动
+  // 也无从对账。这里先杀全部子进程，并扣住退出流程等它们死透（文件句柄释放），
+  // 再删文件——杀掉立刻删在 Windows 上会因句柄占用 unlink 必失败，白留孤儿
+  // （与 cancelDownload 的先后约束同理）。暂停中的任务同样清理：重启后本就不
+  // 支持断点续传，留下的分段只是垃圾。
+  let quitConfirmed = false;
+  app.on('before-quit', (e) => {
+    if (quitConfirmed) return;
+    const recs = Array.from(active.values());
+    if (!recs.length) return;
+    const kids = recs.filter((r) => r.child).map((r) => r.child);
+    const cleanupAll = () => {
+      for (const r of Array.from(active.values())) {
+        try { closeKernelProxy(r); } catch (_) { /* ignore */ }
+        try { cleanupRecFiles(r); } catch (_) { /* ignore */ }
+      }
+      active.clear();
+    };
+    if (!kids.length) {
+      // 没有进程要等（全部处于暂停/等待态）：直接清文件后放行退出。
+      cleanupAll();
+      return;
+    }
+    e.preventDefault();
+    let left = kids.length;
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      cleanupAll();
+      quitConfirmed = true;
+      app.quit(); // 二次进入 before-quit：quitConfirmed 已置位，正常放行
+    };
+    timer = setTimeout(finish, 2500); // 兜底：SIGTERM 被吞等极端情况，不能无限扣住退出
+    for (const kid of kids) {
+      kid.once('close', () => {
+        if (--left <= 0) finish();
+      });
+    }
+    for (const kid of kids) {
+      try {
+        kid.kill('SIGTERM');
+      } catch (_) {
+        if (--left <= 0) finish();
+      }
+    }
+  });
 }
 
 /**
@@ -1548,13 +1616,13 @@ function retryDownload(id) {
   continueDownload(id, 'interrupted');
 }
 
-function cancelDownload(id) {
-  const rec = active.get(id);
-  if (!rec) return;
-  // 必须先从 active 移除：ffmpeg 的 close 回调会把「记录还在」当作失败，
-  // 首次失败还会触发重编码重试 —— 点取消反而重新下载一遍。
-  active.delete(id);
-  closeKernelProxy(rec);
+/**
+ * 清掉一条记录的全部分片/清单/半成品文件。
+ * 【时机约束】必须等 ffmpeg 子进程退出后才能调：Windows 上进程持有分段打开句柄时
+ * unlinkSync 必失败（EPERM），而 unlinkQuiet 会静默吞掉——先删后杀每次取消都留孤儿
+ * .seg 文件，且记录已删、再无人清理。
+ */
+function cleanupRecFiles(rec) {
   (rec.tracks || []).forEach((t) => {
     clearParts(t);
     cleanTrackSegArtifacts(t);
@@ -1562,9 +1630,38 @@ function cancelDownload(id) {
     unlinkQuiet(t.savePath);
   });
   unlinkQuiet(rec.savePath);
+}
+
+function cancelDownload(id) {
+  const rec = active.get(id);
+  if (!rec) return;
+  // 必须先从 active 移除：ffmpeg 的 close 回调会把「记录还在」当作失败，
+  // 首次失败还会触发重编码重试 —— 点取消反而重新下载一遍。
+  active.delete(id);
+  closeKernelProxy(rec);
   rec.state = 'cancelled';
-  if (rec.child) rec.child.kill('SIGTERM');
   send(rec.win, { type: 'done', id, state: 'cancelled', kind: 'video' });
+  if (rec.child) {
+    // 先杀进程、等 close 之后再删文件（见 cleanupRecFiles 的时机约束）。
+    // kill 是异步的——挂一次性 close 回调做清理；2 秒兜底（SIGTERM 被吞等极端情况）。
+    let cleaned = false;
+    let timer = null;
+    const fin = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (timer) clearTimeout(timer);
+      try { cleanupRecFiles(rec); } catch (_) { /* ignore */ }
+    };
+    rec.child.once('close', fin);
+    timer = setTimeout(fin, 2000);
+    try {
+      rec.child.kill('SIGTERM');
+    } catch (_) {
+      fin();
+    }
+  } else {
+    try { cleanupRecFiles(rec); } catch (_) { /* ignore */ }
+  }
 }
 
 module.exports = {

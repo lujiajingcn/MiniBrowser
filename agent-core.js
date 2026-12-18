@@ -341,14 +341,27 @@ function saveRawSession(payload) {
   const id = isValidSessionId(p.id) ? p.id : createSession().id;
   const msgs = Array.isArray(p.messages) ? p.messages : [];
   const title = String(p.title || '').trim().slice(0, 60) || '网页端对话';
+  // 覆盖已存在会话时必须合并保留元数据：渲染层传来的 title 恒为「首问前 24 字」
+  // 的机械值，从头重建会把用户手动改名/自动总结的标题打回去，还会静默丢掉
+  // pinned、docKey（某书笔记绑定）、sourceUrl、createdAt。
+  const prev = isValidSessionId(p.id) ? loadSession(p.id) : null;
+  const keepTitle = !!(prev && prev.title && prev.title !== '新对话' &&
+    (prev.titleSource === 'manual' || prev.titleSource === 'auto'));
   const session = {
     id,
-    title,
-    titleSource: 'manual',
+    title: keepTitle ? prev.title : title,
+    titleSource: keepTitle ? prev.titleSource : 'manual',
     source: 'web',
-    sourceUrl: '', sourceTitle: '', sourceHost: '', sourceScanned: true,
-    createdAt: now,
+    sourceUrl: (prev && prev.sourceUrl) || '',
+    sourceTitle: (prev && prev.sourceTitle) || '',
+    sourceHost: (prev && prev.sourceHost) || '',
+    sourceScanned: prev ? prev.sourceScanned !== false : true,
+    createdAt: (prev && prev.createdAt) || now,
     updatedAt: now,
+    ...(prev && prev.pinned ? { pinned: true } : {}),
+    ...(prev && prev.docKey
+      ? { docKey: prev.docKey, ...(prev.docTitle ? { docTitle: prev.docTitle } : {}) }
+      : {}),
     // 保留 tool 消息：网页端的「执行产物」面板靠扫描会话里的工具记录来列文件，
     // 以前这里把所有非 assistant 都写成 user，工具记录落盘即丢失。
     messages: msgs.map((m) => {
@@ -370,12 +383,16 @@ function saveRawSession(payload) {
         displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
         // 网页端模式的收尾原因：排查「工具块没执行」时用来区分
         // 「模型压根没输出工具块」和「我们提前收尾了」。
-        ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {})
+        ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {}),
+        // assistant 的 tool_calls 原样带回：产物面板与历史渲染都依赖它，
+        // 旧实现只留 content，网页端续写一次就把工具记录抹掉了。
+        ...(role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length
+          ? { toolCalls: m.toolCalls } : {})
       });
     })
   };
   const r = saveSession(session);
-  return r.ok ? { ok: true, sessionId: id, title } : r;
+  return r.ok ? { ok: true, sessionId: id, title: session.title } : r;
 }
 
 async function deleteSession(id) {
@@ -485,9 +502,70 @@ async function exportSession(id, win) {
 }
 
 function trimHistory(session) {
-  if (session.messages.length <= P.MAX_HISTORY_MESSAGES) return;
-  // 保留系统上下文之外的最近消息；只从头部裁整轮，避免把 assistant/tool 配对拆开。
-  session.messages = session.messages.slice(-P.MAX_HISTORY_MESSAGES);
+  const msgs = session.messages;
+  if (msgs.length <= P.MAX_HISTORY_MESSAGES) return;
+  // 从头部裁，但切口必须落在 user 消息（轮次起点）上：assistant(tool_calls) 与
+  // 其 tool 响应是一个整体，从中间切开会产生孤儿消息，OpenAI 兼容接口整请求 400。
+  // 找不到 user 边界时（尾部是一整个超长轮次）退回定长切片，由 repairToolPairing 兜底。
+  const minKeep = msgs.length - P.MAX_HISTORY_MESSAGES;
+  let cut = -1;
+  for (let i = minKeep; i < msgs.length; i++) {
+    if (msgs[i] && msgs[i].role === 'user') { cut = i; break; }
+  }
+  session.messages = cut > 0 ? msgs.slice(cut) : msgs.slice(-P.MAX_HISTORY_MESSAGES);
+}
+
+/**
+ * 修复历史序列里 assistant(tool_calls) / tool 消息的配对，否则 OpenAI 兼容接口
+ * 会以 400 拒绝整个请求，且该会话之后每次提问都失败（用户只能删会话）：
+ *  - 孤儿 tool 消息（前面没有配对的 assistant tool_calls）：丢弃；
+ *  - 悬空 assistant(tool_calls)（「停止」/崩溃导致 tool 消息缺失）：保留有响应的
+ *    tool_calls；一个响应都没有就降级为普通 assistant（正文保留）。
+ * 在发送时调用（不回写 session.messages）：幂等，且能自愈已存在的脏会话数据。
+ */
+function repairToolPairing(messages) {
+  const list = Array.isArray(messages) ? messages : [];
+  const out = [];
+  let i = 0;
+  while (i < list.length) {
+    const m = list[i];
+    if (m && m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
+      const byId = new Map();
+      for (const c of m.toolCalls) if (c && c.id) byId.set(String(c.id), c);
+      const kept = [];
+      let j = i + 1;
+      while (j < list.length) {
+        const t = list[j];
+        if (t && t.role === 'tool' && byId.has(String(t.tool_call_id))) {
+          kept.push(t);
+          byId.delete(String(t.tool_call_id));
+          j++;
+        } else {
+          break;
+        }
+      }
+      if (kept.length === 0) {
+        // 完全没有响应：降级为普通 assistant（保留正文），避免悬空 tool_calls
+        out.push({ role: 'assistant', content: m.content || '', at: m.at });
+      } else {
+        const keptIds = new Set(kept.map((t) => String(t.tool_call_id)));
+        out.push(Object.assign({}, m, {
+          toolCalls: m.toolCalls.filter((c) => c && keptIds.has(String(c.id)))
+        }));
+        for (const t of kept) out.push(t);
+      }
+      i = j;
+      continue;
+    }
+    if (m && m.role === 'tool') {
+      // 孤儿 tool 消息：丢弃
+      i++;
+      continue;
+    }
+    out.push(m);
+    i++;
+  }
+  return out;
 }
 
 function toLlmMessage(m) {
@@ -1609,8 +1687,11 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
   // 写回去会被 saveConfig 一起落盘（配置文件会越滚越大）。
   const promptCfg = Object.assign({}, cfg, { loadedSkills: loadedSkills(cfg) });
   const systemPrompt = P.buildSystemPrompt(promptCfg);
+  // repairToolPairing：发送前自愈——上一次「停止」/崩溃留下的悬空
+  // assistant(tool_calls)、裁剪产生的孤儿 tool 消息都会让 OpenAI 兼容接口
+  // 整请求 400，且不修的话该会话之后每次提问都失败（只能删会话）。
   const llmMessages = [{ role: 'system', content: systemPrompt }]
-    .concat(session.messages.map(toLlmMessage));
+    .concat(repairToolPairing(session.messages).map(toLlmMessage));
   const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
   ctrl.delegateCount = 0;
 
@@ -2051,6 +2132,7 @@ module.exports = {
   listSessions,
   loadSession,
   saveSession,
+  saveRawSession,
   deleteSession,
   renameSession,
   pinSession,
@@ -2081,6 +2163,8 @@ module.exports = {
   testConfig,
   requestApproval,
   abortController,
+  repairToolPairing,
+  trimHistory,
   // 三期导出（供诊断脚本直测）
   getMcpClient,
   syncMcpServers,
