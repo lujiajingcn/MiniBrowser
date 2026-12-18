@@ -1597,6 +1597,28 @@ if (typeof window !== 'undefined' && window.addEventListener) {
   });
 }
 
+// PDF 阅读器顶部工具栏：缩放/查找/打开文件按钮 → 宿主执行
+// （宿主走与智能体 control_document 同一个调度器；翻页类按钮阅读器内部自理）。
+// 工具栏就绪时也让宿主推一次当前缩放百分比，避免标签停留在默认值。
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('mb-pdf-toolbar-cmd', (e) => {
+    const args = e && e.detail && e.detail.args ? e.detail.args : {};
+    try { ipcRenderer.sendToHost('mb-pdf-toolbar-cmd', { args }); } catch (_) { /* ignore */ }
+  });
+  window.addEventListener('mb-pdf-toolbar-ready', () => {
+    try { ipcRenderer.sendToHost('mb-pdf-toolbar-cmd', { args: { action: 'toolbar_ready' } }); } catch (_) { /* ignore */ }
+  });
+}
+
+// 宿主推送缩放百分比 → 转成页面 DOM 事件，阅读器工具栏据此更新标签
+ipcRenderer.on('mb-pdf-zoom-push', (_e, payload) => {
+  try {
+    window.dispatchEvent(new CustomEvent('mb-pdf-zoom', {
+      detail: { percent: payload && payload.percent }
+    }));
+  } catch (_) { /* ignore */ }
+});
+
 // 宿主下发整篇文档的标注列表 → 渲染
 ipcRenderer.on('mb-anno-apply', (_e, payload) => {
   try {

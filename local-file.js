@@ -1,4 +1,10 @@
 'use strict';
+
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const contentConvert = require('./content-convert.js');
+const PDFURL = require('./pdf-url.js');
+
 /**
  * 本地文件筛选（纯逻辑，不依赖 Electron API，便于单测）。
  *
@@ -119,7 +125,44 @@ function rejectionMessage(result) {
   return label + ext + '暂不支持，请选择 PDF / EPUB / MOBI / Word(docx) / Excel(xlsx) / PPT(pptx) / RTF / CSV / 网页 / 文本 / 图片 / 音视频文件';
 }
 
+/**
+ * 本地文件绝对路径 → 可在标签页打开的 URL。
+ * 与「打开文件」对话框共用同一套判定（分类 → 内容转换通道 / 自带 PDF 阅读器 /
+ * file:// 内嵌），避免对话框与智能体 open_file 两处逻辑漂移。
+ * 调用方需先确认文件存在（fs.statSync）。
+ * @returns {{ok:true, url:string, name:string, kind:string, converted:boolean, filePath:string}}
+ *          | {{ok:false, error:string}}
+ */
+function resolveLocalPathToTab(filePath) {
+  const abs = path.resolve(String(filePath || ''));
+  const name = path.basename(abs);
+  const kind = classifyFile(abs);
+  if (kind.mode !== 'tab') {
+    return { ok: false, error: rejectionMessage(kind) };
+  }
+  // Markdown 等需要内容转换的格式走 mb-view:// 通道（渲染后的 HTML），
+  // 其余仍直接 file:// 交给 Chromium 原生渲染。
+  if (contentConvert.isConvertible(kind.ext)) {
+    const viewKind = contentConvert.kindOf(kind.ext);
+    return {
+      ok: true, converted: true, kind: viewKind, name, filePath: abs,
+      url: contentConvert.buildViewUrl(viewKind, abs)
+    };
+  }
+  // 本地 PDF 走自带 pdf.js 阅读器（文本层可划词/标注）；MVB 可关闭回退 Chromium。
+  if (kind.kind === 'pdf' && process.env.MB_PDF_VIEWER !== '0') {
+    return {
+      ok: true, converted: true, kind: 'pdf', name, filePath: abs,
+      url: PDFURL.buildPdfViewUrl(abs)
+    };
+  }
+  return {
+    ok: true, converted: false, kind: kind.kind, name, filePath: abs,
+    url: pathToFileURL(abs).href
+  };
+}
+
 module.exports = {
   TAB_EXTENSIONS, REJECTED_KINDS, REJECTED_LABELS, OPEN_FILTERS,
-  extensionOf, classifyFile, rejectionMessage
+  extensionOf, classifyFile, rejectionMessage, resolveLocalPathToTab
 };

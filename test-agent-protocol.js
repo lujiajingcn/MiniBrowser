@@ -289,6 +289,51 @@ test('网页端：渲染形态里的非白名单工具名同样不触发', () =>
   const rendered = 'minibrowser_tool' + '\n\n' + '复制' + '\n\n' + '{"name": "rm_rf", "arguments": {}}';
   assert.equal(P.extractWebToolCalls(rendered).length, 0);
 });
+
+test('文档控制：control_document 参数校验与风险分级', () => {
+  // 工具已注册（API 与网页端共用 TOOL_DEFINITIONS）
+  assert.ok(P.TOOL_DEFINITIONS.some((d) => d.function.name === 'control_document'));
+  assert.ok(P.buildSystemPrompt(null).includes('control_document'));
+
+  // 合法用例
+  const g = P.parseToolArguments('control_document', '{"action":"goto_page","page":777}');
+  assert.equal(g.ok, true);
+  assert.equal(g.args.page, 777);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"next_page"}').ok, true);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"last_page"}').ok, true);
+  const z = P.parseToolArguments('control_document', '{"action":"zoom","percent":150}');
+  assert.equal(z.ok, true);
+  assert.equal(z.args.percent, 150);
+  const f = P.parseToolArguments('control_document', '{"action":"find","text":" StrVec "}');
+  assert.equal(f.ok, true);
+  assert.equal(f.args.text, 'StrVec');
+  const s = P.parseToolArguments('control_document', '{"action":"switch_tab","query":"知乎"}');
+  assert.equal(s.ok, true);
+  assert.equal(s.args.query, '知乎');
+  const o = P.parseToolArguments('control_document', '{"action":"open_file","path":"D:\\\\books\\\\C++Primer.pdf"}');
+  assert.equal(o.ok, true);
+  assert.equal(o.args.path, 'D:\\books\\C++Primer.pdf');
+
+  // 非法用例
+  assert.equal(P.parseToolArguments('control_document', '{"action":"format_disk"}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"goto_page","page":"abc"}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"find","text":""}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"switch_tab"}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"open_file","path":"books/x.pdf"}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"open_file","path":"D:\\\\books\\\\..\\\\x.pdf"}').ok, false);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"open_file","path":""}').ok, false);
+
+  // 越界收敛而非报错：页码 1~1e6，缩放 30~300
+  assert.equal(P.parseToolArguments('control_document', '{"action":"goto_page","page":-5}').args.page, 1);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"goto_page","page":99999999}').args.page, 1000000);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"zoom","percent":1000}').args.percent, 300);
+  assert.equal(P.parseToolArguments('control_document', '{"action":"zoom","percent":5}').args.percent, 30);
+
+  // 直接执行（用户要求不打断）；未知工具仍 fail-closed
+  assert.equal(P.toolNeedsApproval('control_document'), false);
+  assert.equal(P.toolNeedsApproval('delete_file'), true);
+});
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }

@@ -85,11 +85,8 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1') {
 const { app, BrowserWindow, webContents, ipcMain, dialog, protocol, session, clipboard } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { pathToFileURL } = require('node:url');
 const localFile = require('./local-file');
-const contentConvert = require('./content-convert');
 const contentProtocol = require('./content-protocol');
-const PDFURL = require('./pdf-url.js');
 
 // mb-view:// 必须在 app ready 之前声明为 standard scheme，
 // 否则 Markdown 里的相对图片 URL 无法正确解析。
@@ -589,28 +586,10 @@ app.whenReady().then(() => {
     } catch (e) {
       return { ok: false, error: e && e.message ? e.message : String(e) };
     }
-    const name = path.basename(filePath);
-    const kind = localFile.classifyFile(filePath);
-    if (kind.mode !== 'tab') {
-      return { ok: false, error: localFile.rejectionMessage(kind) };
-    }
-    // Markdown 等需要内容转换的格式走 mb-view:// 通道（渲染后的 HTML），
-    // 其余仍直接 file:// 交给 Chromium 原生渲染。
-    if (contentConvert.isConvertible(kind.ext)) {
-      const viewKind = contentConvert.kindOf(kind.ext);
-      return {
-        ok: true, mode: 'tab', converted: true, kind: viewKind, name,
-        url: contentConvert.buildViewUrl(viewKind, filePath)
-      };
-    }
-    // 本地 PDF 走自带 pdf.js 阅读器（文本层可划词/标注）；MVB 可关闭回退 Chromium。
-    if (kind.kind === 'pdf' && process.env.MB_PDF_VIEWER !== '0') {
-      return {
-        ok: true, mode: 'tab', converted: true, kind: 'pdf', name, filePath,
-        url: PDFURL.buildPdfViewUrl(filePath)
-      };
-    }
-    return { ok: true, mode: 'tab', url: pathToFileURL(filePath).href, name, kind: kind.kind };
+    // 路径 → URL 判定在 local-file.js（与智能体 open_file 共用，防两处漂移）。
+    const resolved = localFile.resolveLocalPathToTab(filePath);
+    if (!resolved.ok) return resolved;
+    return Object.assign({ ok: true, mode: 'tab', name }, resolved);
   }
   // 清除某个站点的登录态（网页端登录的「退出登录」用）。
   // 只允许 http(s) 域名，避免误删本机其它存储。

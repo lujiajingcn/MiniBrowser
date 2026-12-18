@@ -26,6 +26,7 @@ const PDFURL = require('./pdf-url.js');
 const BOOK = require('./book-index.js');
 const SUMMARY = require('./book-summary.js');
 const TOOLS = require('./agent-tools-core.js');
+const LOCALFILE = require('./local-file.js');
 const { McpClient } = require('./agent-mcp-client.js');
 
 const CONFIG_NAME = 'agent-config.json';
@@ -38,6 +39,8 @@ const TEST_TIMEOUT_MS = 20000;
 const CONTEXT_TIMEOUT_MS = 20000;
 // 搜索结果由渲染层隐藏 webview 读取（其内部已有 12 秒超时），主进程留一点余量。
 const SEARCH_TIMEOUT_MS = 16000;
+// 文档控制命令：渲染层跳页最多重试 6 秒（20×300ms），这里留出余量。
+const DOC_COMMAND_TIMEOUT_MS = 10000;
 const TITLE_TIMEOUT_MS = 15000;
 const TITLE_MAX_CHARS = 24;
 const TITLE_BACKFILL_BATCH = 12;
@@ -47,6 +50,7 @@ let mcpClient = null; // 三期：MCP server 客户端（延迟创建，退出�
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
 const pendingSearches = new Map(); // token -> { finish }，等待渲染层隐藏读取搜索结果
+const pendingDocCommands = new Map(); // token -> { finish }，等待渲染层执行文档控制命令
 const pendingApprovals = new Map(); // token -> { finish }，等待中的工具审批
 const titlingInFlight = new Set(); // 正在生成标题的 session id，避免重复请求模型
 let titleBackfillRunning = false;
@@ -637,6 +641,32 @@ function requestRendererSearch(ctrl, query) {
     }
     if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-search-request', { token, query: q, url })) {
       finish({ text: '', error: '无法向页面请求搜索结果' });
+    }
+  });
+}
+
+/**
+ * 请求渲染层执行文档控制命令（跳页/翻页/缩放/查找/切标签/打开文件）。
+ * 标签与阅读器状态全在渲染层（webview 是独立 guest），主进程只负责把命令送过去并等结果。
+ * open_file 的路径→URL 解析在主进程完成（与打开文件对话框同一套判定），见 executeTool。
+ */
+function requestRendererDocCommand(ctrl, args) {
+  return new Promise((resolve) => {
+    const token = 'doc-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
+    let done = false;
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: '文档操作执行超时（' + (DOC_COMMAND_TIMEOUT_MS / 1000) + ' 秒），文档可能仍在加载' });
+    }, DOC_COMMAND_TIMEOUT_MS);
+    function finish(r) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      pendingDocCommands.delete(token);
+      resolve(r || { ok: false, error: '文档操作无返回' });
+    }
+    pendingDocCommands.set(token, { finish });
+    if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-doc-command', { token, args })) {
+      finish({ ok: false, error: '无法下发文档操作（窗口已关闭）' });
     }
   });
 }
@@ -1308,6 +1338,26 @@ async function executeTool(name, args, ctrl) {
       ? { ok: true, opened: url, note: '已打开：' + url }
       : { ok: false, error: '无法打开新标签（窗口已关闭）' };
   }
+  if (name === 'control_document') {
+    // open_file：本地路径 → 可打开的 URL 要在主进程解析（classifyFile /
+    // contentConvert / PDFURL 都在这边），解析完以 open_url 下发渲染层开标签。
+    if (args.action === 'open_file') {
+      const filePath = path.resolve(String(args.path || '').trim());
+      let st = null;
+      try { st = fs.statSync(filePath); } catch (_) { /* 不存在走统一错误 */ }
+      if (!st || !st.isFile()) {
+        return { ok: false, error: '文件不存在或不可读：' + filePath };
+      }
+      const resolved = LOCALFILE.resolveLocalPathToTab(filePath);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      const r = await requestRendererDocCommand(ctrl, {
+        action: 'open_url', url: resolved.url, name: resolved.name
+      });
+      if (r.ok) r.note = '已打开：' + resolved.name;
+      return r;
+    }
+    return requestRendererDocCommand(ctrl, args);
+  }
   if (name === 'save_text_clip') {
     return saveTextClip(args);
   }
@@ -1965,6 +2015,13 @@ function setupAgent() {
     const token = payload && payload.token;
     const entry = pendingSearches.get(token);
     if (entry) entry.finish(payload.payload || {});
+  });
+
+  // 文档控制命令回传（渲染层执行完跳页/缩放/查找等后回传结果）。
+  ipcMain.on('mb-agent-doc-command-response', (_e, payload) => {
+    const token = payload && payload.token;
+    const entry = pendingDocCommands.get(token);
+    if (entry) entry.finish(payload.payload || { ok: false, error: '文档操作无返回' });
   });
 
   // 工具审批回传同样是 send（fire-and-forget），用 ipcMain.on 接收。

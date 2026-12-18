@@ -292,7 +292,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('mb-agent-search-request', listener);
   },
   agentSearchResponse: (token, payload) =>
-    ipcRenderer.send('mb-agent-search-response', { token, payload })
+    ipcRenderer.send('mb-agent-search-response', { token, payload }),
+  // 主进程下发文档控制命令（control_document 工具：跳页/缩放/查找/切标签/开文件），
+  // 渲染层执行后经 agentDocCommandResponse 回传结果。
+  onAgentDocCommand: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-agent-doc-command', listener);
+    return () => ipcRenderer.removeListener('mb-agent-doc-command', listener);
+  },
+  agentDocCommandResponse: (token, payload) =>
+    ipcRenderer.send('mb-agent-doc-command-response', { token, payload })
 });
 
 // 本地文档 UI 判定层：先注入，供标注/索引/摘要/词典/进度共用。

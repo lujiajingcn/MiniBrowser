@@ -77,6 +77,13 @@ const SYSTEM_PROMPT = [
   '这三个工具针对当前打开的本地 PDF：若返回「索引尚未建立/正在建立」，如实告诉用户全文索引还在后台构建、请稍后再问，',
   '绝不能拿当前一两页冒充全书，也不要用自己的知识编造书里没有的章节。',
   '若结果里标注某些页是图片页，说明这些页没有文字层，涉及它们时要提醒用户核对原页。',
+  '文档控制：control_document 可以直接操作浏览器里的文档/标签——跳页与翻页（goto_page、next_page、prev_page、first_page、last_page，仅本地 PDF）、',
+  '滚动到顶/底（scroll_top/scroll_bottom）、按百分比缩放（zoom，30~300）、文内查找高亮（find/find_stop）、',
+  '按标题或网址关键词切换已开标签（switch_tab）、打开本地文件（open_file，需绝对路径）。',
+  '用户说「跳到第 777 页」「下一页」「放大到 150%」「帮我在当前文档里找 X」「打开 D:\\books\\xx.pdf」这类操作指令时，直接调用 control_document，',
+  '操作会立即执行、无需确认；执行后按返回结果如实告知（如「已跳到第 777 / 1384 页」）。',
+  '当前标签不是 PDF 时翻页会返回错误，此时不要反复重试，可改用缩放/查找或如实说明限制。',
+  'find 返回无匹配时，可建议用户换关键词，不要谎称找到了。',
   '若上下文里有「选中链接正文」，那是用户所选文字所属文章的全文，回答应优先依据它，',
   '不要再说“没有找到相关信息”；只有正文读取失败时才如实说明并基于选中文字本身回答。',
   '调用工具后根据返回结果继续回答；没有工具结果支撑的事实要明确说明不确定。',
@@ -101,6 +108,9 @@ const TOOL_RISK = {
   search_web: 'safe',
   list_dir: 'safe',
   read_file: 'safe',
+  // 文档控制只改变浏览位置（跳页/缩放/查找/切标签），可随时改回，视为安全操作；
+  // 用户明确要求这类命令直接执行、不打断阅读。
+  control_document: 'safe',
   open_tab: 'confirm',
   save_text_clip: 'confirm',
   write_file: 'confirm',
@@ -220,6 +230,32 @@ const TOOL_DEFINITIONS = [
         type: 'object',
         properties: { url: { type: 'string', description: '完整 http(s) 网址' } },
         required: ['url'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'control_document',
+      description: '直接操作浏览器里打开的文档/标签页（用户说「跳到第 N 页」「下一页」「放大到 150%」「帮我在当前文档找 X」「打开 D:\\books\\xx.pdf」「切到 XX 那个标签」时使用，操作立即执行）。action 取值：goto_page/next_page/prev_page/first_page/last_page（翻页，仅本地 PDF）、scroll_top/scroll_bottom（滚动到顶/底）、zoom（按百分比缩放 30~300）、find/find_stop（文内查找高亮/清除，任意标签页）、switch_tab（按标题或网址关键词切换已开标签）、open_file（打开本地文件，需绝对路径）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['goto_page', 'next_page', 'prev_page', 'first_page', 'last_page',
+              'scroll_top', 'scroll_bottom', 'zoom', 'find', 'find_stop',
+              'switch_tab', 'open_file'],
+            description: '要执行的文档操作'
+          },
+          page: { type: 'integer', description: 'goto_page 的目标页码（1 起）' },
+          percent: { type: 'integer', description: 'zoom 的缩放百分比（30~300）' },
+          text: { type: 'string', description: 'find 的查找关键词（≤100 字）' },
+          query: { type: 'string', description: 'switch_tab 的标签标题/网址关键词' },
+          path: { type: 'string', description: 'open_file 的本地文件绝对路径（如 D:\\books\\xx.pdf）' }
+        },
+        required: ['action'],
         additionalProperties: false
       }
     }
@@ -565,6 +601,48 @@ function parseToolArguments(name, raw) {
     if (args.topic !== undefined && args.topic !== null) {
       const topic = String(args.topic).trim().slice(0, 100);
       if (topic) out.topic = topic;
+    }
+    return { ok: true, args: out };
+  }
+  if (name === 'control_document') {
+    // 按操作逐个校验参数：翻页要页码、缩放要百分比，路径必须绝对且不许 .. 上跳。
+    const DOC_ACTIONS = new Set([
+      'goto_page', 'next_page', 'prev_page', 'first_page', 'last_page',
+      'scroll_top', 'scroll_bottom', 'zoom', 'find', 'find_stop',
+      'switch_tab', 'open_file'
+    ]);
+    const action = String(args.action || '').trim();
+    if (!DOC_ACTIONS.has(action)) return { ok: false, error: '未知的文档操作：' + (action || '(空)') };
+    const out = { action };
+    if (action === 'goto_page') {
+      let page = parseInt(args.page, 10);
+      if (!Number.isFinite(page)) return { ok: false, error: '页码必须是数字' };
+      out.page = Math.max(1, Math.min(1000000, page));
+    }
+    if (action === 'zoom') {
+      let pct = parseInt(args.percent, 10);
+      if (!Number.isFinite(pct)) return { ok: false, error: '缩放百分比必须是数字' };
+      out.percent = Math.max(30, Math.min(300, pct));
+    }
+    if (action === 'find') {
+      const text = String(args.text || '').trim().slice(0, 100);
+      if (!text) return { ok: false, error: '查找关键词为空' };
+      out.text = text;
+    }
+    if (action === 'switch_tab') {
+      const query = String(args.query || '').trim().slice(0, 100);
+      if (!query) return { ok: false, error: '切换标签的关键词为空' };
+      out.query = query;
+    }
+    if (action === 'open_file') {
+      const p = String(args.path || '').trim();
+      if (!p) return { ok: false, error: '缺少要打开的文件路径' };
+      if (/(^|[\\/])\.\.([\\/]|$)/.test(p)) return { ok: false, error: '路径不合法（不允许 .. 上跳）' };
+      // 只接受绝对路径（盘符 / UNC / POSIX 根），相对路径模型拿不准就直接拒绝。
+      if (!/^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(p)) {
+        return { ok: false, error: '只接受本地文件的绝对路径（如 D:\\books\\xx.pdf）' };
+      }
+      out.path = p;
     }
     return { ok: true, args: out };
   }

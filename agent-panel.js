@@ -1898,6 +1898,21 @@
         if (api.agentSearchResponse) api.agentSearchResponse(token, payload);
       });
     }
+    // control_document：执行主进程下发的文档控制命令（跳页/缩放/查找/切标签/开文件），
+    // 具体动作由 renderer.js 的 mbAgentHost.docCommand 统一调度。
+    if (api.onAgentDocCommand) {
+      api.onAgentDocCommand(async ({ token, args }) => {
+        let result = { ok: false, error: '当前环境不支持文档控制' };
+        if (window.mbAgentHost && window.mbAgentHost.docCommand) {
+          try {
+            result = (await window.mbAgentHost.docCommand(args)) || result;
+          } catch (e) {
+            result = { ok: false, error: '文档控制执行失败：' + ((e && e.message) || String(e)) };
+          }
+        }
+        if (api.agentDocCommandResponse) api.agentDocCommandResponse(token, result);
+      });
+    }
   }
 
   /** 供 renderer.js 右键菜单调用：展开侧边栏、带上选区与来源链接并预填问题。 */

@@ -1627,6 +1627,19 @@ function wireWebview(tab) {
       else openFindBar();
       return;
     }
+    if (e.channel === 'mb-pdf-toolbar-cmd') {
+      // 自带 PDF 阅读器顶部工具栏的按钮（缩放/查找/打开文件），
+      // 走与智能体 control_document 同一个调度器；翻页类按钮阅读器内部自理。
+      const payload = (e.args && e.args[0]) || {};
+      const tbArgs = payload.args || {};
+      if (tbArgs.action === 'toolbar_ready') {
+        // 工具栏刚就绪：把当前缩放百分比推过去，标签不再停留在默认 100%
+        pushZoomToPdfToolbar(wv, currentZoomPercent());
+        return;
+      }
+      mbDocCommand(tbArgs).catch(() => { /* 调度器内部已兜底 */ });
+      return;
+    }
     if (e.channel === 'mb-shortcut') {
       // 网页聚焦时宿主收不到 keydown，guest 转发到这里走同一套快捷键逻辑。
       const payload = e.args && e.args[0] ? e.args[0] : {};
@@ -1722,6 +1735,8 @@ function wireWebview(tab) {
   wv.addEventListener('zoom-changed', (e) => {
     if (typeof e.zoomLevel !== 'number') return;
     tab.zoomLevel = e.zoomLevel;
+    // PDF 阅读器工具栏缩放标签同步
+    pushZoomToPdfToolbar(wv, zoomPercent(e.zoomLevel));
     if (tab.id === activeTabId) updateZoomIndicator();
   });
 
@@ -4511,6 +4526,8 @@ function applyZoomToTab(tab) {
   } catch (_) {
     /* 页面尚未就绪时忽略 */
   }
+  // PDF 阅读器工具栏上的缩放标签同步（非 PDF 页面是空操作）
+  pushZoomToPdfToolbar(tab.webview, zoomPercent(tab.zoomLevel || 0));
   if (tab.id === activeTabId) updateZoomIndicator();
 }
 
@@ -7011,6 +7028,161 @@ async function webChatSendRecovered(providerId, question, handlers) {
     }
   }
 }
+// ---------- 智能体文档控制（control_document 工具 / PDF 工具栏按钮共用） ----------
+// 跳页带重试：阅读器文本层未就绪时轮询等待（与阅读进度卡的 gotoPdfPage 同一套节奏）。
+async function mbDocGotoPage(wv, page) {
+  const n = Math.max(1, Math.floor(Number(page) || 1));
+  for (let i = 0; i < 20; i++) {
+    try {
+      const ok = await wv.executeJavaScript(
+        '(() => { const v = window.__mbPdfViewer; if (!v || !v.ready) return false; v.goToPage(' + n + '); return true; })()'
+      );
+      if (ok) return true;
+    } catch (_) { /* 页面还没加载好 */ }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return false;
+}
+
+/** 读自带阅读器的当前页/总页数；未就绪返回 null。 */
+async function mbDocPdfState(wv) {
+  try {
+    const st = await wv.executeJavaScript(
+      'window.__mbPdfViewer && window.__mbPdfViewer.getState ? window.__mbPdfViewer.getState() : null'
+    );
+    return st && st.total ? { page: Number(st.page) || 0, total: Number(st.total) || 0, ready: !!st.ready } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 把最新缩放百分比推给 PDF 工具栏标签（经 webview-preload 中继，非 PDF 页面无效果）。 */
+function pushZoomToPdfToolbar(wv, pct) {
+  if (!wv) return;
+  try {
+    wv.send('mb-pdf-zoom-push', { percent: Math.round(Number(pct) || 100) });
+  } catch (_) { /* 页面未就绪 */ }
+}
+
+/**
+ * 文档控制命令统一调度。
+ * 来源两路：主进程 control_document 工具（经 agent-panel 转发）与
+ * PDF 工具栏按钮（webview-preload 中继的 mb-pdf-toolbar-cmd）。
+ * 返回结构化结果，模型靠它向用户如实反馈。
+ */
+async function mbDocCommand(args) {
+  const action = String(args && args.action || '');
+  const tab = activeTab();
+  const wv = activeWebview();
+  if (!wv) return { ok: false, error: '当前没有活动标签页' };
+
+  if (action === 'zoom') {
+    const pct = Math.max(30, Math.min(300, Math.floor(Number(args.percent) || 100)));
+    setZoomPercent(pct);
+    return { ok: true, percent: pct, note: '已缩放到 ' + pct + '%' };
+  }
+  if (action === 'find') {
+    const text = String(args.text || '').trim();
+    if (!text) return { ok: false, error: '查找关键词为空' };
+    findInput.value = text;
+    openFindBar();
+    runFind(true);
+    return { ok: true, note: '已在当前文档查找「' + text + '」，命中处已高亮' };
+  }
+  if (action === 'find_stop') {
+    closeFindBar();
+    return { ok: true, note: '已清除查找高亮' };
+  }
+  if (action === 'scroll_top' || action === 'scroll_bottom') {
+    const y = action === 'scroll_top' ? '0' : 'document.body.scrollHeight';
+    try {
+      await wv.executeJavaScript('window.scrollTo(0, ' + y + '); true');
+    } catch (_) {
+      return { ok: false, error: '滚动失败（页面未就绪）' };
+    }
+    return { ok: true, note: action === 'scroll_top' ? '已滚动到顶部' : '已滚动到底部' };
+  }
+  if (action === 'switch_tab') {
+    const q = String(args.query || '').trim().toLowerCase();
+    if (!q) return { ok: false, error: '切换标签的关键词为空' };
+    const hit = tabs.find((t) =>
+      String(t.title || '').toLowerCase().includes(q) ||
+      String(t.url || '').toLowerCase().includes(q));
+    if (!hit) return { ok: false, error: '没有找到标题或网址包含「' + args.query + '」的标签页' };
+    setActiveTab(hit.id);
+    return { ok: true, title: String(hit.title || ''), note: '已切换到标签：' + (hit.title || hit.url) };
+  }
+  if (action === 'open_url') {
+    // open_file 的路径→URL 已在主进程解析完成，这里只负责开/切标签。
+    const url = String(args.url || '');
+    if (!/^(https?:|file:|mb-view:)/i.test(url)) return { ok: false, error: '不支持的地址：' + url };
+    const exist = tabs.find((t) => samePageUrl(t.url, url));
+    if (exist) {
+      setActiveTab(exist.id);
+      return { ok: true, note: '已在标签页打开：' + (exist.title || args.name || url) };
+    }
+    createTab(url);
+    return { ok: true, note: '已打开：' + (args.name || url) };
+  }
+  if (action === 'open_file_dialog') {
+    // 仅 PDF 工具栏的 📂 按钮使用（弹系统文件框）；智能体走 open_file。
+    openLocalFile();
+    return { ok: true, note: '已弹出打开文件对话框' };
+  }
+
+  // ---- 以下为 PDF 翻页类操作 ----
+  if (!['goto_page', 'next_page', 'prev_page', 'first_page', 'last_page'].includes(action)) {
+    return { ok: false, error: '未知的文档操作：' + action };
+  }
+  // 探测阅读器类型：自带 pdf.js 查看器 / Chromium 内置阅读器 / 普通网页。
+  let kind = 'page';
+  try {
+    const probe = await wv.executeJavaScript(
+      'JSON.stringify({ v: !!window.__mbPdfViewer, e: !!document.querySelector(\'embed[type="application/pdf"]\') })'
+    );
+    if (probe) {
+      const o = JSON.parse(probe);
+      kind = o.v ? 'viewer' : (o.e ? 'builtin' : 'page');
+    }
+  } catch (_) { /* 探测失败按普通网页处理 */ }
+  if (kind === 'page') return { ok: false, error: '当前标签页不是 PDF 文档，无法翻页' };
+
+  let target = 1;
+  if (kind === 'builtin') {
+    // Chromium 内置阅读器（MB_PDF_VIEWER=0 回退）：用 #page=N 重载定位，
+    // 与阅读进度恢复（applyRestore）同一套路。
+    let cur = 1;
+    let total = 0;
+    try {
+      const st = await window.electronAPI.progressPdfState({ url: tab ? tab.url : '' });
+      if (st && st.ok && st.page) cur = Number(st.page) || 1;
+      total = Number(st && (st.totalPages || st.total)) || 0;
+    } catch (_) { /* 拿不到当前页就按第 1 页处理 */ }
+    if (action === 'goto_page') target = Math.max(1, Math.floor(Number(args.page) || 1));
+    else if (action === 'next_page') target = cur + 1;
+    else if (action === 'prev_page') target = Math.max(1, cur - 1);
+    else if (action === 'first_page') target = 1;
+    else if (action === 'last_page') target = total || cur;
+    const url = String(tab && tab.url || '').split('#')[0] + '#page=' + target;
+    try { await wv.loadURL(url); } catch (_) { return { ok: false, error: '跳转失败（页面未就绪）' }; }
+    if (tab) tab.url = url;
+    return { ok: true, page: target, ...(total ? { total } : {}), note: '已跳到第 ' + target + (total ? ' / ' + total : '') + ' 页' };
+  }
+
+  const st = await mbDocPdfState(wv);
+  if (!st) return { ok: false, error: 'PDF 阅读器尚未就绪，请稍后再试' };
+  if (action === 'goto_page') target = Math.max(1, Math.floor(Number(args.page) || 1));
+  else if (action === 'next_page') target = st.page + 1;
+  else if (action === 'prev_page') target = Math.max(1, st.page - 1);
+  else if (action === 'first_page') target = 1;
+  else if (action === 'last_page') target = st.total;
+  const jumped = await mbDocGotoPage(wv, target);
+  if (!jumped) return { ok: false, error: '跳转失败（阅读器未就绪）' };
+  const after = await mbDocPdfState(wv);
+  const page = after && after.page ? after.page : Math.min(target, st.total || target);
+  return { ok: true, page, total: st.total, note: '已跳到第 ' + page + ' / ' + st.total + ' 页' };
+}
+
 window.mbAgentHost = {
   getContext: async () => {
     const tab = activeTab();
@@ -7093,6 +7265,8 @@ window.mbAgentHost = {
     return ctx;
   },
   readUrl: (url) => readUrlViaHiddenWebview(url),
+  // 文档控制（control_document 工具 / PDF 工具栏共用调度器）
+  docCommand: (args) => mbDocCommand(args),
   // 网页端登录：复用浏览器里已登录的网页版会话，无需 API key。
   webChat: {
     providers: () => (webProviders() ? webProviders().listProviders() : []),
