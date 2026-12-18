@@ -589,7 +589,9 @@ app.whenReady().then(() => {
     // 路径 → URL 判定在 local-file.js（与智能体 open_file 共用，防两处漂移）。
     const resolved = localFile.resolveLocalPathToTab(filePath);
     if (!resolved.ok) return resolved;
-    return Object.assign({ ok: true, mode: 'tab', name }, resolved);
+    // resolved 已带 name/filePath/url/kind/converted，这里只补 mode；
+    // 不要再引用外部变量——重构时 const name 已删，残留引用会抛 ReferenceError。
+    return Object.assign({ ok: true, mode: 'tab' }, resolved);
   }
   // 清除某个站点的登录态（网页端登录的「退出登录」用）。
   // 只允许 http(s) 域名，避免误删本机其它存储。
