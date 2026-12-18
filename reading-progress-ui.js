@@ -473,6 +473,21 @@
   });
 
   // ---------------- 加载 / 续读 ----------------
+  /**
+   * 进度卡片焦点归属：只认「当前激活标签」。
+   *
+   * 启动恢复多个文档标签时，各标签的 did-finish-load 到达顺序是随机的；
+   * 如果后台标签的加载事件也能设置卡片焦点，卡片就会停在「最后加载完的
+   * 那个后台标签」上，与用户正在看的文档不一致。后台标签因此只对自己的
+   * 位置做静默续读，不写卡片的任何状态。初始化阶段 .active 还没挂上时，
+   * 退回共用判定层的可见性口径。
+   */
+  function hasCardFocus(wv) {
+    const active = document.querySelector('webview.active');
+    if (active) return isRealWebview(active) && active === wv;
+    try { return LD.activeWebview() === wv; } catch (_) { return false; }
+  }
+
   async function loadAndApply(wv, allowRestore) {
     if (!isRealWebview(wv)) return;
     const url = safeGetUrl(wv);
@@ -486,6 +501,20 @@
     const key = normalizeDocKey(url);
     if (!key) return;
 
+    let record = null;
+    try {
+      const r = await API.progressGet(key);
+      if (r && r.ok) record = r.record || null;
+    } catch (_) { /* ignore */ }
+
+    // await 期间用户可能已经切入/切走这个标签，写状态前复核一次焦点，
+    // 避免把过期标签的进度写成当前文档（启动恢复时尤其常见）。
+    if (!hasCardFocus(wv)) {
+      // 后台标签：只静默续读自己的位置，不抢卡片焦点、不弹提示。
+      if (allowRestore) applyRestore(wv, url, key, record, true);
+      return;
+    }
+
     currentWebview = wv;
     const switched = key !== currentDocKey;
     if (switched) {
@@ -493,28 +522,31 @@
       currentTitle = docTitleOf(wv, url);
       lastTickAt = 0;
       lastPdfPage = 0;
+      // 旧文档的位置不能留着：否则 tickElapsed 会把它记到新文档头上。
+      lastPosition = null;
     }
-
-    let record = null;
-    try {
-      const r = await API.progressGet(key);
-      if (r && r.ok) record = r.record || null;
-    } catch (_) { /* ignore */ }
     currentRecord = record;
     renderCard();
 
     if (!allowRestore || !record) return;
+    applyRestore(wv, url, key, record, false);
+  }
+
+  /** 续读：页码型跳页、滚动型下发恢复指令；每个 webview 对同一文档只自动续读一次。 */
+  function applyRestore(wv, url, key, record, silent) {
+    if (!record) return;
     let set = restoredOnce.get(wv);
     if (!set) { set = new Set(); restoredOnce.set(wv, set); }
     if (set.has(key)) return;
     set.add(key);
 
+    const say = (msg) => { if (!silent) toast(msg); };
     const savedPage = Number(record.page) || 0;
     if (record.mode === 'page' && savedPage > 1) {
       if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
         // 自建阅读器：不整页重载（会重建全部文本层），等就绪后直接跳页。
         gotoPdfPage(wv, savedPage).then((ok) => {
-          if (ok) toast('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+          if (ok) say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
         });
         return;
       }
@@ -522,7 +554,7 @@
       if (next !== url) {
         try {
           wv.loadURL(next);
-          toast('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+          say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
         } catch (_) { /* ignore */ }
       }
       return;
@@ -538,7 +570,7 @@
             viewportHeight: Number(record.viewportHeight) || 0
           });
         } catch (_) { /* ignore */ }
-        toast('已续读：' + (record.heading ? record.heading + ' · ' : '') +
+        say('已续读：' + (record.heading ? record.heading + ' · ' : '') +
           Math.round(ratio * 100) + '%');
       }
     }
@@ -666,6 +698,9 @@
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     const wv = activeWebview();
     if (!wv) return;
+    // 激活标签已经切到别的文档（卡片焦点还没来得及更新）时，
+    // 不能把时长继续记到旧文档头上。
+    if (normalizeDocKey(safeGetUrl(wv)) !== currentDocKey) return;
     if (Date.now() - lastSaveAt < SAVE_INTERVAL_MS) return;
     const addMs = addMsNow();
     if (addMs < 1000) return;

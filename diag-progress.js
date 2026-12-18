@@ -3,13 +3,17 @@
 /**
  * 阅读进度与续读端到端诊断（Electron）。
  *
- * 验证四件事：
+ * 验证七件事：
  *  1. 宿主 preload 成功注入阅读进度 UI（#mb-progress-root / window.mbReadingProgress）
  *  2. guest 滚动后经 IPC 落盘，主进程能读到 scrollY / ratio
  *  3. 进度提示条右侧关闭按钮只隐藏 UI，不清除记录，也不会被后续刷新弹回
  *  4. 重新加载文档后 guest 自动滚回上次位置（恢复链路）
  *  5. 浏览网页时不显示提示条、也不写入进度；只有本地文档才出现
  *  6. 清除进度走回收站，文件从 ReadingProgress/ 消失
+ *  7. 多文档标签启动恢复：后台标签最后加载完时，进度卡片焦点必须停在
+ *     激活标签的文档上（回归：曾经后台标签 did-finish-load 会抢焦点，
+ *     导致「当前页是文档 A，进度卡片却显示后台文档 B」）；后台标签只
+ *     静默续读自己的位置。激活标签是网页时，后台文档加载完也不弹卡片。
  *
  * 运行：electron --no-sandbox diag-progress.js
  * 结果：%TEMP%/mb-progress-diag/result.json
@@ -59,6 +63,62 @@ function cleanupFixtures() {
   try { fs.unlinkSync(HOST_HTML); } catch (_) { /* ignore */ }
 }
 
+/**
+ * 多文档标签宿主：wvA 激活、wvB 后台。
+ * wvB 初始只有 data-src，由页面内脚本在 wvA 加载完成后注入 src，
+ * 确定性复现「后台标签最后加载完」的启动顺序（真实应用里是随机的）。
+ */
+function writeFixturesMulti() {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const mkDoc = (name, seed) => {
+    const f = path.join(OUT_DIR, name);
+    const lines = [];
+    for (let i = 1; i <= 240; i++) {
+      lines.push(seed + ' 第 ' + i + ' 段：多标签焦点诊断用的长文档内容，' +
+        '每一段都足够长，确保文本视图出现滚动条。');
+    }
+    fs.writeFileSync(f, lines.join('\n'), 'utf8');
+    return f;
+  };
+  const docA = mkDoc('docA.txt', '文档A');
+  const docB = mkDoc('docB.txt', '文档B');
+  const preloadUrl = pathToFileURL(path.join(ROOT, 'webview-preload.js')).href;
+  fs.writeFileSync(HOST_HTML, [
+    '<!doctype html><html><head><meta charset="utf-8"><title>progress diag multi host</title>',
+    '<style>html,body{margin:0}',
+    '.app-main{position:absolute;left:0;top:0;width:800px;height:700px}',
+    'webview{position:absolute;left:0;top:0;width:100%;height:100%;border:0}',
+    'webview:not(.active){display:none}</style></head><body>',
+    '<div class="app-main">',
+    // wvA/wvB 都不带 src：等进度 UI 注入完成后再由脚本启动加载，
+    // 消除「guest 加载完早于 UI 注入」的竞态，保证回归场景确定性。
+    '<webview id="wvA" class="active" data-src="' + pathToFileURL(docA).href + '" preload="' + preloadUrl + '"></webview>',
+    '<webview id="wvB" data-src="' + pathToFileURL(docB).href + '" preload="' + preloadUrl + '"></webview>',
+    '</div>',
+    '<script>',
+    '(function(){',
+    '  window.__diag = { aDone: false, bDone: false };',
+    '  var wvA = document.getElementById("wvA");',
+    '  var wvB = document.getElementById("wvB");',
+    '  wvA.addEventListener("did-finish-load", function(){',
+    '    window.__diag.aDone = true;',
+    '    wvB.src = wvB.getAttribute("data-src");',
+    '  }, { once: true });',
+    '  wvB.addEventListener("did-finish-load", function(){',
+    '    window.__diag.bDone = true;',
+    '  }, { once: true });',
+    '  function startA(){',
+    '    if (!window.__mbReadingProgressUI) { setTimeout(startA, 20); return; }',
+    '    wvA.src = wvA.getAttribute("data-src");',
+    '  }',
+    '  startA();',
+    '})();',
+    '</script>',
+    '</body></html>'
+  ].join(''), 'utf8');
+  return { docA, docB };
+}
+
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function guestEval(guest, code) {
@@ -85,6 +145,7 @@ function buildResult() {
     restoredScrollY: -1,
     pageRestoreUrl: '',
     cleared: false,
+    multi: null,
     errors: [],
     pass: false
   };
@@ -147,6 +208,14 @@ app.whenReady().then(async () => {
     await win.webContents.executeJavaScript(
       "try{localStorage.removeItem('mb_progress_card_pos')}catch(e){}; true"
     );
+    // 注入时序兜底：若首次 did-finish-load 早于进度 UI 注入，宿主会不知道
+    // 当前文档；主动 refresh 一次对齐状态（幂等，不影响后续断言）。
+    try {
+      await win.webContents.executeJavaScript(
+        'if(window.mbReadingProgress)window.mbReadingProgress.refresh(); true'
+      );
+      await sleep(400);
+    } catch (_) { /* ignore */ }
 
     // 1. UI 注入
     try {
@@ -297,6 +366,88 @@ app.whenReady().then(async () => {
       await sleep(400);
       result.cleared = !fs.existsSync(P.docFilePath(key));
     } catch (e) { result.errors.push('清除: ' + e.message); }
+
+    // 7. 多文档标签启动恢复：后台标签 B 最后加载完，
+    //    进度卡片焦点必须仍在激活标签 A 的文档上，且 B 被静默续读。
+    const multi = { expectA: '', expectB: '', focusDocKey: '', focusScrollY: -1,
+      cardHidden: true, bgScrollY: -1, webDocKey: 'x', webCardHidden: false };
+    result.multi = multi;
+    try {
+      const { docA, docB } = writeFixturesMulti();
+      const keyA = pathToFileURL(docA).href;
+      const keyB = pathToFileURL(docB).href;
+      multi.expectA = keyA;
+      multi.expectB = keyB;
+      // 两个文档都预置进度（位置不同），模拟「上次都读过、都没关」。
+      P.saveProgress({ docKey: keyA, title: '文档A', mode: 'scroll',
+        scrollY: 400, scrollHeight: 6000, viewportHeight: 700, ratio: 0.08 });
+      P.saveProgress({ docKey: keyB, title: '文档B', mode: 'scroll',
+        scrollY: 2000, scrollHeight: 6000, viewportHeight: 700, ratio: 0.36 });
+
+      await win.loadFile(HOST_HTML);
+      // 等 A 加载完、B 被注入并加载完（页面内脚本保证 B 最后完成）。
+      for (let i = 0; i < 150; i++) {
+        const done = await win.webContents.executeJavaScript(
+          '!!(window.__diag && window.__diag.bDone)'
+        );
+        if (done) break;
+        await sleep(100);
+      }
+      await sleep(1500); // 等焦点判定、卡片渲染与 B 的静默续读完成
+
+      const focus = await win.webContents.executeJavaScript(`(function(){
+        var m = window.mbReadingProgress;
+        var root = document.getElementById('mb-progress-root');
+        var rec = m && m.getRecord ? m.getRecord() : null;
+        return {
+          docKey: m ? m.getDocKey() : '',
+          recScrollY: rec ? Number(rec.scrollY) : -1,
+          cardHidden: root.classList.contains('hidden')
+        };
+      })()`);
+      multi.focusDocKey = focus.docKey;
+      multi.focusScrollY = focus.recScrollY;
+      multi.cardHidden = focus.cardHidden;
+      multi.bgScrollY = Number(await win.webContents.executeJavaScript(
+        "document.getElementById('wvB').executeJavaScript('window.scrollY')"
+      ));
+
+      // 8. 激活标签换成网页、后台文档 B 再加载完：进度卡片不能弹出来。
+      await win.webContents.executeJavaScript(`(function(){
+        window.__diag.webDone = false; window.__diag.bReloadDone = false;
+        document.getElementById('wvA').addEventListener('did-finish-load', function(){
+          window.__diag.webDone = true; }, { once: true });
+        document.getElementById('wvB').addEventListener('did-finish-load', function(){
+          window.__diag.bReloadDone = true; }, { once: true });
+        return true;
+      })()`);
+      await win.webContents.executeJavaScript(
+        "document.getElementById('wvA').loadURL(" + JSON.stringify(WEB_URL) + '); true'
+      );
+      for (let i = 0; i < 100; i++) {
+        const done = await win.webContents.executeJavaScript('!!(window.__diag && window.__diag.webDone)');
+        if (done) break;
+        await sleep(100);
+      }
+      await sleep(600); // 等 mb-local-doc-change → leaveDoc 完成
+      await win.webContents.executeJavaScript(
+        "document.getElementById('wvB').reload(); true"
+      );
+      for (let i = 0; i < 100; i++) {
+        const done = await win.webContents.executeJavaScript('!!(window.__diag && window.__diag.bReloadDone)');
+        if (done) break;
+        await sleep(100);
+      }
+      await sleep(1200);
+      const webState = await win.webContents.executeJavaScript(`(function(){
+        var m = window.mbReadingProgress;
+        var root = document.getElementById('mb-progress-root');
+        return { docKey: m ? m.getDocKey() : 'x',
+          cardHidden: root.classList.contains('hidden') };
+      })()`);
+      multi.webDocKey = webState.docKey;
+      multi.webCardHidden = webState.cardHidden;
+    } catch (e) { result.errors.push('多标签焦点: ' + e.message); }
   } catch (e) {
     result.errors.push('主流程: ' + (e && e.stack || String(e)));
   } finally {
@@ -319,6 +470,13 @@ app.whenReady().then(async () => {
       result.restoredScrollY > 800 &&
       /#page=7$/.test(result.pageRestoreUrl) &&
       result.cleared === true &&
+      !!result.multi &&
+      result.multi.focusDocKey === result.multi.expectA &&
+      result.multi.focusScrollY >= 350 && result.multi.focusScrollY <= 450 &&
+      result.multi.cardHidden === false &&
+      result.multi.bgScrollY > 1500 &&
+      result.multi.webDocKey === '' &&
+      result.multi.webCardHidden === true &&
       result.errors.length === 0;
     saveResult(result);
     console.log('DIAG_PROGRESS_RESULT ' + JSON.stringify({
@@ -338,6 +496,7 @@ app.whenReady().then(async () => {
       restoredScrollY: result.restoredScrollY,
       pageRestoreUrl: result.pageRestoreUrl,
       cleared: result.cleared,
+      multi: result.multi,
       errors: result.errors
     }));
     cleanupFixtures();
