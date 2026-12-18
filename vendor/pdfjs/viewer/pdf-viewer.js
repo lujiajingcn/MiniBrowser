@@ -44,6 +44,9 @@
   let outlineItems = null;
   let outlineLoading = null;
   let outlineActiveEl = null;
+  // 折叠树展开状态：存「已展开的父条目下标」。默认收起——子级不在集合里就不渲染；
+  // 下标属于当前文档的 outlineItems，换文档重新解析时清空。
+  const outlineExpanded = new Set();
   const state = { ready: false, total: 0, filePath: '' };
 
   function decodePath() {
@@ -327,18 +330,30 @@
   //     都不受开合影响。
   const MAX_OUTLINE_ITEMS = 2000;
 
-  /** 把 getOutline() 的 {title,dest,items[]} 树按深度优先拍平成 [{title,dest,depth}]。 */
-  function flattenOutline(nodes, depth, out) {
+  /** 把 getOutline() 的 {title,dest,items[]} 树按深度优先拍平。
+   *  条目带 parent（父条目在 out 中的下标，顶层 -1）与 hasKids，供折叠树
+   *  判断可见性；默认收起：有子级的条目要显式展开后才渲染子级。 */
+  function flattenOutline(nodes, depth, out, parent) {
     if (!Array.isArray(nodes) || out.length >= MAX_OUTLINE_ITEMS) return;
     for (const n of nodes) {
       if (out.length >= MAX_OUTLINE_ITEMS) return;
       // 嵌套数组是旧版 pdf.js 的树形表示，这里只做防御性兼容。
-      if (Array.isArray(n)) { flattenOutline(n, depth, out); continue; }
+      if (Array.isArray(n)) { flattenOutline(n, depth, out, parent); continue; }
       if (!n || typeof n !== 'object') continue;
       const title = String(n.title == null ? '' : n.title)
         .replace(/\s+/g, ' ').trim().slice(0, 200);
-      if (title) out.push({ title, dest: n.dest || null, depth });
-      if (Array.isArray(n.items)) flattenOutline(n.items, depth + 1, out);
+      const kids = Array.isArray(n.items) ? n.items : null;
+      if (title) {
+        const idx = out.length;
+        out.push({ title, dest: n.dest || null, depth, parent, hasKids: false });
+        if (kids && kids.length) {
+          out[idx].hasKids = true;
+          flattenOutline(kids, depth + 1, out, idx);
+        }
+      } else if (kids && kids.length) {
+        // 无标题条目不占槽位，子级直接按原层级继续递归。
+        flattenOutline(kids, depth + 1, out, parent);
+      }
     }
   }
 
@@ -369,16 +384,21 @@
       let raw = null;
       try { raw = await pdfDoc.getOutline(); } catch (_) { raw = null; }
       const flat = [];
-      flattenOutline(Array.isArray(raw) ? raw : [], 0, flat);
+      flattenOutline(Array.isArray(raw) ? raw : [], 0, flat, -1);
       const items = [];
       for (let i = 0; i < flat.length; i += 24) {
         const batch = flat.slice(i, i + 24);
         const pagesOf = await Promise.all(batch.map((it) =>
           it.dest ? outlineDestToPage(it.dest) : Promise.resolve(0)));
         for (let k = 0; k < batch.length; k++) {
-          items.push({ title: batch[k].title, page: pagesOf[k] || 0, depth: batch[k].depth });
+          items.push({
+            title: batch[k].title, page: pagesOf[k] || 0, depth: batch[k].depth,
+            parent: batch[k].parent, hasKids: batch[k].hasKids
+          });
         }
       }
+      // 展开状态下标属于当前文档的 items，重新解析时全部收起（默认收起）。
+      outlineExpanded.clear();
       outlineItems = items;
       return items;
     })();
@@ -392,12 +412,34 @@
     return msg;
   }
 
-  function buildOutlineItem(it) {
+  /** 折叠树可见性：整条祖先链都展开才显示（默认全收起，只见顶层）。 */
+  function outlineItemVisible(it) {
+    let p = it ? it.parent : -1;
+    let guard = 0;
+    while (p != null && p >= 0 && guard++ < 64) {
+      if (!outlineExpanded.has(p)) return false;
+      p = outlineItems[p] ? outlineItems[p].parent : -1;
+    }
+    return true;
+  }
+
+  function buildOutlineItem(it, idx) {
     const el = document.createElement('div');
     el.className = it.page ? 'outline-item' : 'outline-item no-page';
     el.setAttribute('data-title', it.title);
     el.setAttribute('data-level', String(it.depth + 1));
+    el.setAttribute('data-idx', String(idx));
     el.style.paddingLeft = (12 + it.depth * 14) + 'px';
+    if (it.hasKids) {
+      el.setAttribute('data-children', '1');
+      if (outlineExpanded.has(idx)) el.classList.add('expanded');
+      // 展开箭头：真实空元素 + CSS ::before content（纯图形，不产生文本节点）。
+      // left 落在本级缩进的留白槽里（正文起点 12+depth*14 减去 12px 槽宽）。
+      const tw = document.createElement('span');
+      tw.className = 'twisty';
+      tw.style.left = Math.max(0, it.depth * 14) + 'px';
+      el.appendChild(tw);
+    }
     if (it.page) {
       el.setAttribute('data-page', String(it.page));
       el.setAttribute('role', 'button');
@@ -422,7 +464,9 @@
       return;
     }
     const frag = document.createDocumentFragment();
-    for (const it of outlineItems) frag.appendChild(buildOutlineItem(it));
+    outlineItems.forEach((it, idx) => {
+      if (outlineItemVisible(it)) frag.appendChild(buildOutlineItem(it, idx));
+    });
     outlinePanelEl.appendChild(frag);
   }
 
@@ -481,6 +525,8 @@
   if (outlinePanelEl) {
     // 事件委托：一个监听器服务全部书签条目（条目多时省内存）。
     const onActivate = (e) => {
+      // 点在展开箭头上不算「跳页」——那是折叠/展开操作。
+      if (e.target && e.target.closest && e.target.closest('.twisty')) return;
       const item = e.target && e.target.closest
         ? e.target.closest('.outline-item[data-page]') : null;
       if (!item) return;
@@ -488,9 +534,23 @@
       if (p > 0) goToPage(p);
     };
     outlinePanelEl.addEventListener('click', onActivate);
+    // 有子级的条目：点箭头展开/收起该子树（默认收起），不触发跳页。
+    outlinePanelEl.addEventListener('click', (e) => {
+      const tw = e.target && e.target.closest ? e.target.closest('.twisty') : null;
+      if (!tw) return;
+      const item = tw.closest('.outline-item[data-children]');
+      if (!item) return;
+      const idx = Number(item.getAttribute('data-idx'));
+      if (!Number.isFinite(idx)) return;
+      if (outlineExpanded.has(idx)) outlineExpanded.delete(idx);
+      else outlineExpanded.add(idx);
+      renderOutline();
+      syncOutlineActive();
+    });
     outlinePanelEl.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       if (!e.target || !e.target.closest) return;
+      if (e.target.closest('.twisty')) return;
       if (!e.target.closest('.outline-item[data-page]')) return;
       e.preventDefault();
       onActivate(e);

@@ -221,9 +221,14 @@ body {
    抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。
    书签按钮在文档工具栏最左侧（用户指定），复用 .tb-btn 样式。 */
 
-/* 书签按钮激活态：抽屉展开时高亮；其余布局/悬停/尺寸全部走 .tb-btn。
-   图标是「面板+列表」插图复刻（18px，比其它按钮的 12px 大——插图细节多），
-   纯图形无文字节点。 */
+/* 书签按钮：30px 按钮 + 27×19.6 横版图标（只保留用户圈选的三行列表，
+   viewBox 重新取景放大笔画），纯图形无文字节点。
+   双 class 提权确保尺寸稳定覆盖 .tb-btn。 */
+.tb-btn.tb-outline {
+  width: 30px;
+  height: 30px;
+}
+
 .tb-outline.active {
   background: #2f80ed;
   color: #fff;
@@ -304,4 +309,33 @@ body {
 /* 解析不出页码的书签：置灰、不可点（与 Chrome 的灰显行为一致） */
 .outline-item.no-page {
   color: #8b949e;
+}
+
+/* 折叠箭头（默认收起的子级展开入口）：真实空元素 + ::before content，
+   纯图形不产生文本节点——与书签面板的硬约束一致。箭头字形用 CSS unicode
+   转义（\25B8 ▸ / \25BE ▾）：样式资源不带 charset，直接写非 ASCII
+   字形可能被错误解码。left 由 JS 按层级缩进内联设置。 */
+.outline-item .twisty {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  margin-top: -6px;
+  color: #8b949e;
+  font-size: 11px;
+  line-height: 12px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.outline-item[data-children] .twisty::before {
+  content: '\25B8';
+}
+
+.outline-item[data-children].expanded .twisty::before {
+  content: '\25BE';
+}
+
+.outline-item .twisty:hover {
+  color: #e6edf3;
 }

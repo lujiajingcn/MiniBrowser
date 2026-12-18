@@ -297,11 +297,18 @@ app.whenReady().then(async () => {
     await sleep(400);
     result.outline = await guest.executeJavaScript(`(async () => {
       const out = { btnVisible: false, open: false, textSame: false,
-        items: [], jumpedPage: -1, activeTitle: '', btnText: 'x', btnLeft: -1,
-        inToolbar: false, isFirst: false, btnHitAfterOpen: false };
+        items: [], itemsExpanded: [], jumpedPage: -1, activeTitle: '',
+        btnText: 'x', btnLeft: -1, inToolbar: false, isFirst: false,
+        btnHitAfterOpen: false, hasTwisty: false };
       const btn = document.getElementById('mbPdfOutlineBtn');
       const panel = document.getElementById('mbPdfOutline');
       if (!btn || !panel) return out;
+      const mapItems = () => Array.from(panel.querySelectorAll('.outline-item')).map((el) => ({
+        title: el.getAttribute('data-title'),
+        page: Number(el.getAttribute('data-page')) || 0,
+        level: Number(el.getAttribute('data-level')) || 0,
+        kids: el.hasAttribute('data-children')
+      }));
       out.btnVisible = !btn.hidden;
       // 纯图标按钮：不得贡献任何文本节点（标注偏移安全）
       out.btnText = btn.textContent;
@@ -318,12 +325,17 @@ app.whenReady().then(async () => {
       const br = btn.getBoundingClientRect();
       const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
       out.btnHitAfterOpen = !!hit && (hit === btn || btn.contains(hit));
-      out.items = Array.from(panel.querySelectorAll('.outline-item')).map((el) => ({
-        title: el.getAttribute('data-title'),
-        page: Number(el.getAttribute('data-page')) || 0,
-        level: Number(el.getAttribute('data-level')) || 0
-      }));
-      // 核心安全断言：开合面板不得改变 body 文本流（标注锚点是字符偏移）
+      // 目录树默认收起：只可见顶层（第一章/第二章），子级「1.1」被收起
+      out.items = mapItems();
+      // 点第一个带子级条目的箭头 → 展开子级（用户要求默认收起、可展开）
+      const first = panel.querySelector('.outline-item[data-children]');
+      out.hasTwisty = !!(first && first.querySelector('.twisty'));
+      if (out.hasTwisty) {
+        first.querySelector('.twisty').click();
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      out.itemsExpanded = mapItems();
+      // 核心安全断言：开合面板/展开收起不得改变 body 文本流（标注锚点是字符偏移）
       out.textSame = document.body.textContent === before;
       const els = panel.querySelectorAll('.outline-item[data-page]');
       if (els[1]) {
@@ -356,13 +368,17 @@ app.whenReady().then(async () => {
       result.outline.inToolbar === true && result.outline.isFirst === true &&
       result.outline.btnHitAfterOpen === true &&
       result.outline.textSame === true &&
-      result.outline.items.length === 3 &&
+      // 目录树默认收起：只可见顶层两条；点箭头展开后子级出现
+      result.outline.items.length === 2 &&
       result.outline.items[0].title === '第一章 市场总论' &&
       result.outline.items[0].page === 1 && result.outline.items[0].level === 1 &&
-      result.outline.items[1].title === '1.1 The Invisible Hand' &&
-      result.outline.items[1].page === 2 && result.outline.items[1].level === 2 &&
-      result.outline.items[2].title === '第二章 价格机制' &&
-      result.outline.items[2].page === 2 && result.outline.items[2].level === 1 &&
+      result.outline.items[0].kids === true &&
+      result.outline.items[1].title === '第二章 价格机制' &&
+      result.outline.items[1].page === 2 && result.outline.items[1].kids === false &&
+      result.outline.hasTwisty === true &&
+      result.outline.itemsExpanded.length === 3 &&
+      result.outline.itemsExpanded[1].title === '1.1 The Invisible Hand' &&
+      result.outline.itemsExpanded[1].page === 2 && result.outline.itemsExpanded[1].level === 2 &&
       result.outline.jumpedPage === 2 &&
       result.outline.activeTitle === '第二章 价格机制' &&
       result.errors.length === 0);
