@@ -240,6 +240,57 @@ app.whenReady().then(async () => {
       .executeJavaScript("document.querySelectorAll('.mb-anno-highlight').length")
       .catch(() => -1);
 
+    // 书签选区恢复（真实 pdf.js 文本层）：划词 → 模拟点宿主按钮导致 guest 失焦坍缩
+    // → 点书签 → 验证选区靠宿主 selAnchor 恢复成完整原文（不是坍缩的首字）。
+    // 这条路径诊断脚本 diag-annotations.js 用合成 HTML，这里用真实 PDF 文本层补验。
+    result.bookmarkSel = { ok: false };
+    try {
+      const picked = await guest.executeJavaScript(`(() => {
+        const spans = Array.from(document.querySelectorAll('.textLayer span'))
+          .filter((s) => s.textContent.trim().length > 3);
+        if (!spans.length) return null;
+        const range = document.createRange();
+        range.selectNodeContents(spans[0]);
+        const sel = window.getSelection();
+        sel.removeAllRanges(); sel.addRange(range);
+        document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, clientX: 200, clientY: 200 }));
+        return sel.toString();
+      })()`);
+      await sleep(700);
+      const hostAnchor = await js(`(() => {
+        const a = window.mbAnnotations && window.mbAnnotations.getAnchor && window.mbAnnotations.getAnchor();
+        return a ? { start: a.start, end: a.end, text: a.text } : null;
+      })()`);
+      // 模拟失焦坍缩（真实鼠标点宿主工具栏按钮会发生，合成 click 不会）
+      const collapsed = await guest.executeJavaScript(`(() => {
+        const s = window.getSelection();
+        if (!s || !s.rangeCount) return 'no-range';
+        const r = s.getRangeAt(0); r.collapse(true);
+        s.removeAllRanges(); s.addRange(r);
+        return s.toString();
+      })()`);
+      const clicked = await js(`(() => {
+        const b = document.querySelector('#mb-anno-toolbar button[data-act="bookmark"]');
+        if (!b) return false;
+        b.click(); return true;
+      })()`);
+      await sleep(800);
+      const selAfter = await guest.executeJavaScript(
+        '(() => { const s = window.getSelection(); return s ? s.toString() : ""; })()'
+      );
+      result.bookmarkSel = {
+        picked,
+        hostText: hostAnchor ? hostAnchor.text : null,
+        collapsed,
+        clicked,
+        selAfter,
+        ok: !!(picked && hostAnchor && picked === hostAnchor.text &&
+          collapsed === '' && clicked === true && selAfter === picked)
+      };
+    } catch (e) {
+      result.bookmarkSel.error = (e && e.message) || String(e);
+    }
+
     // 翻页 → 阅读进度（page 模式）
     await guest.executeJavaScript('window.__mbPdfViewer.goToPage(3); true').catch(() => {});
     await sleep(4200);
@@ -357,6 +408,7 @@ app.whenReady().then(async () => {
       result.urlHelpers.normalized === result.viewerUrl &&
       result.toolbar && result.toolbar.hidden === false && result.toolbar.w > 10 &&
       result.highlightSpans >= 1 &&
+      result.bookmarkSel && result.bookmarkSel.ok === true &&
       result.progress && result.progress.mode === 'page' && result.progress.page === 3 &&
       result.currentPageText && result.currentPageText.page === 3 && result.currentPageText.hasChapter3 &&
       result.bookmarkAnchor && result.bookmarkAnchor.start > 0 &&

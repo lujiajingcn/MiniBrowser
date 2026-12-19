@@ -430,34 +430,46 @@ function anWrapAnnotation(root, anno) {
     const heading = String((anno.anchor && anno.anchor.heading) || '');
     const text = String(anno.text || '');
     let p = -1;
+    // 选区书签：text 是用户划中的原文，且锚点 [start,end) 覆盖整段。
+    // 必须保留解析出的完整范围，包住整段；否则会退化成视点书签的 [p,p]
+    // 只包首字——用户看到的就是「选中整段，点书签后只有第一个字被标记」。
     if (text && text !== '书签' && text !== heading &&
-        anno.anchor && Number.isFinite(anno.anchor.start)) {
+        anno.anchor && Number.isFinite(anno.anchor.start) &&
+        Number.isFinite(anno.anchor.end) && anno.anchor.end > anno.anchor.start) {
       const r = anResolveOffsets(root, anno.anchor, text);
-      if (r) p = r[0];
+      if (r && r[1] > r[0]) offsets = [r[0], r[1]];
     }
-    if (p < 0 && anno.anchor && Number.isFinite(anno.anchor.start)) {
-      const at = String(anno.anchor.anchorText || '');
-      if (at) {
-        const r = anResolveOffsets(root, anno.anchor, at);
+    // 视点书签 / 选区书签校验失败：只定位一个锚点。
+    if (!offsets) {
+      if (text && text !== '书签' && text !== heading &&
+          anno.anchor && Number.isFinite(anno.anchor.start)) {
+        const r = anResolveOffsets(root, anno.anchor, text);
         if (r) p = r[0];
       }
-      // 旧视点书签（anchorText 字段之前保存的）：前后文仍紧贴保存偏移即可信。
-      if (p < 0 && anHasIntactContext(root, anno.anchor)) {
-        p = Number(anno.anchor.start) || 0;
+      if (p < 0 && anno.anchor && Number.isFinite(anno.anchor.start)) {
+        const at = String(anno.anchor.anchorText || '');
+        if (at) {
+          const r = anResolveOffsets(root, anno.anchor, at);
+          if (r) p = r[0];
+        }
+        // 旧视点书签（anchorText 字段之前保存的）：前后文仍紧贴保存偏移即可信。
+        if (p < 0 && anHasIntactContext(root, anno.anchor)) {
+          p = Number(anno.anchor.start) || 0;
+        }
       }
+      if (p < 0 && heading) {
+        const at = full.indexOf(heading);
+        if (at >= 0) p = at;
+      }
+      if (p < 0) p = Number(anno.anchor && anno.anchor.start) || 0;
+      offsets = [p, p];
     }
-    if (p < 0 && heading) {
-      const at = full.indexOf(heading);
-      if (at >= 0) p = at;
-    }
-    if (p < 0) p = Number(anno.anchor && anno.anchor.start) || 0;
-    offsets = [p, p];
   } else {
     offsets = anResolveOffsets(root, anno.anchor, anno.text);
   }
   if (!offsets) return [];
-  // 书签没有可选文字。为了让它可见、可点击跳转，取锚点处的一个字符包成
-  // 标记 span（紫色左边框），不影响正文语义。
+  // 视点书签是零宽锚点：取锚点处一个字符包成标记 span（紫色左边框），
+  // 让它可见、可点击跳转。选区书签已有完整范围，不走这里。
   if (anno.type === 'bookmark' && offsets[0] === offsets[1]) {
     offsets[1] = Math.min(offsets[0] + 1, anTextOf(root).length);
   }
@@ -541,9 +553,53 @@ function anClearAll(root) {
   return removed;
 }
 
+/**
+ * 记录当前选区的文本偏移（不是 DOM 节点引用）。
+ * 铺标注会 normalize + surroundContents 重排文本节点，节点引用会失效；
+ * 文本偏移不受影响，可在重排后按偏移重建 Range。
+ */
+function anSelectionOffsets(root) {
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || !doc.getSelection) return null;
+  try {
+    const sel = doc.getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const r = sel.getRangeAt(0);
+    const start = anOffsetOf(root, r.startContainer, r.startOffset);
+    const end = anOffsetOf(root, r.endContainer, r.endOffset);
+    if (start < 0 || end <= start) return null;
+    return { start, end };
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 按文本偏移恢复选区；恢复失败时静默，不影响标注本身。 */
+function anRestoreSelection(root, offsets) {
+  if (!offsets) return;
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || !doc.getSelection) return;
+  try {
+    const range = anRangeFromOffsets(root, offsets.start, offsets.end);
+    if (!range) return;
+    const sel = doc.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+  } catch (_) { /* ignore */ }
+}
+
 /** 应用一批标注：先清空旧包裹，再逐条铺上。返回成功/失败数。 */
-function anApplyAnnotations(root, items) {
+function anApplyAnnotations(root, items, selAnchor) {
   if (!root) return { applied: 0, failed: 0, total: 0 };
+  // 铺标注会重排 DOM（normalize + surroundContents），当前选区的节点引用随之
+  // 失效/坍缩——用户选中文字点「书签」后选区缩到锚点处那 1 个字符就是这个问题。
+  // 恢复选区优先用宿主传来的 selAnchor（mouseup 时缓存的完整选区）：点宿主工具栏
+  // 按钮会让 guest 失焦、getSelection() 已坍缩，现读的偏移是坏的。selAnchor 只在
+  // 本轮保存触发的 apply 里带；loadAndApply 那类 apply 不带，退回读当前选区兜底。
+  const savedSelection = (selAnchor && Number.isFinite(selAnchor.start) &&
+    Number.isFinite(selAnchor.end) && selAnchor.end > selAnchor.start)
+    ? { start: selAnchor.start, end: selAnchor.end }
+    : anSelectionOffsets(root);
   anClearAll(root);
   let applied = 0, failed = 0;
   const list = Array.isArray(items) ? items : [];
@@ -558,6 +614,7 @@ function anApplyAnnotations(root, items) {
     if (spans.length) applied++;
     else failed++;
   }
+  anRestoreSelection(root, savedSelection);
   return { applied, failed, total: list.length };
 }
 
@@ -1711,8 +1768,11 @@ let lastAnnoItems = [];
 ipcRenderer.on('mb-anno-apply', (_e, payload) => {
   try {
     const items = (payload && payload.items) || [];
+    // 宿主在 mouseup 时缓存的完整选区锚点。点宿主工具栏按钮会让 guest 失焦、
+    // getSelection() 坍缩到 1 字，所以恢复选区必须以宿主传来的锚点为准。
+    const selAnchor = payload && payload.selAnchor;
     lastAnnoItems = items;
-    const r = anDom.anApplyAnnotations(document.body, items);
+    const r = anDom.anApplyAnnotations(document.body, items, selAnchor);
     ipcRenderer.sendToHost('mb-anno-applied', r);
   } catch (err) {
     ipcRenderer.sendToHost('mb-anno-applied', {

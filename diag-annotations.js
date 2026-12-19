@@ -342,12 +342,28 @@ app.whenReady().then(async () => {
       if (!hostAnchor || hostAnchor.text !== '价格机制') {
         throw new Error('宿主未拿到选区锚点: ' + JSON.stringify(hostAnchor));
       }
+      // 模拟真实鼠标点宿主工具栏按钮的副作用：guest 失焦 → getSelection() 坍缩到
+      // 首字。合成 b.click() 不会触发焦点转移，必须手工制造这个时序差异，否则
+      // 测不出「guest 现读选区是坏的、只能靠宿主 selAnchor 恢复」这条路径。
+      const collapsed = await guestEval(guest, [
+        '(function(){',
+        '  var s=window.getSelection();',
+        '  if(!s||!s.rangeCount) return "no-range";',
+        '  var r=s.getRangeAt(0); r.collapse(true);',
+        '  s.removeAllRanges(); s.addRange(r);',
+        '  return s.toString();',
+        '})()'
+      ].join('\n'));
       const clicked = await win.webContents.executeJavaScript(
         '(function(){var b=document.querySelector(\'#mb-anno-toolbar button[data-act="bookmark"]\');' +
         'if(!b)return false;b.click();return true;})()'
       );
       if (!clicked) throw new Error('书签按钮不存在');
       await sleep(600);
+      // 回归点：书签保存后 guest 重铺标注（mb-anno-apply）会 normalize + surroundContents
+      // 重排文本节点，旧实现让选区坍缩到锚点处那 1 个字符。这里验证选区仍完整。
+      const selAfter = await guestEval(guest,
+        '(function(){var s=window.getSelection();return s?s.toString():"";})()');
       const added = (A.listAnnotations(key).items || []).filter((x) => !beforeIds.has(x.id));
       const bm = added.filter((x) => x.type === 'bookmark');
       const newId = (added.length === 1 && bm.length === 1) ? String(bm[0].id || '') : '';
@@ -361,11 +377,15 @@ app.whenReady().then(async () => {
         hostAnchor,
         added: added.map((x) => ({ type: x.type, text: x.text, start: x.anchor.start, end: x.anchor.end })),
         guestMarked,
+        collapsedBeforeClick: collapsed,
+        selAfter,
         ok: added.length === 1 && bm.length === 1 &&
           bm[0].text === '价格机制' &&
           bm[0].anchor.start === hostAnchor.start &&
           bm[0].anchor.end === hostAnchor.end &&
-          guestMarked === 1
+          guestMarked === 1 &&
+          collapsed === '' &&
+          selAfter === '价格机制'
       };
     } catch (e) { result.errors.push('书签选区: ' + e.message); }
 
@@ -498,7 +518,9 @@ app.whenReady().then(async () => {
         ok: result.bookmarkSel.ok,
         hostText: result.bookmarkSel.hostAnchor && result.bookmarkSel.hostAnchor.text,
         added: result.bookmarkSel.added,
-        guestMarked: result.bookmarkSel.guestMarked
+        guestMarked: result.bookmarkSel.guestMarked,
+        collapsedBeforeClick: result.bookmarkSel.collapsedBeforeClick,
+        selAfter: result.bookmarkSel.selAfter
       },
       bookmarkDrift: result.bookmarkDrift,
       panelJump: result.panelJump,

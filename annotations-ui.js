@@ -423,7 +423,7 @@
   try { syncDocState(LD.snapshot ? LD.snapshot() : null); } catch (_) { /* ignore */ }
 
   // ---------------- 保存 ----------------
-  async function saveAnno(type, anchor, note) {
+  async function saveAnno(type, anchor, note, restoreSelection) {
     if (!anchor || !currentDocKey) {
       toast('没有可用的选区锚点');
       return;
@@ -464,7 +464,14 @@
       if (!panel.classList.contains('hidden')) renderList();
       const wv = activeWebview();
       if (wv) {
-        try { wv.send('mb-anno-apply', { items: currentItems }); } catch (_) { /* ignore */ }
+        // 带上「本次保存用的选区锚点」，让 guest 铺完标注后能恢复真实选区。
+        // 真实鼠标点宿主工具栏按钮会让 guest 失焦、当前 selection 坍缩到 1 字，
+        // guest 自己读 getSelection() 拿到的是坏的；宿主 pendingAnchor 是
+        // mouseup 那一刻序列化的完整选区，才是可信来源。
+        const selAnchor = restoreSelection ? {
+          start: anchor.start, end: anchor.end, text: String(anchor.text || '')
+        } : null;
+        try { wv.send('mb-anno-apply', { items: currentItems, selAnchor }); } catch (_) { /* ignore */ }
       }
       toast('已保存' + (TYPES[type] ? TYPES[type].label : '标注'));
     } catch (e) {
@@ -584,7 +591,7 @@
       noteBox.classList.add('hidden');
       noteText.value = '';
       pendingAnchor = null;
-      saveAnno(type, anchor, note);
+      saveAnno(type, anchor, note, true);
     }
   }
 
@@ -612,7 +619,7 @@
           sel.end > sel.start && String(sel.text || '').trim()) {
         currentDocKey = key;
         currentTitle = docTitleOf(wv, url);
-        saveAnno('bookmark', sel, '');
+        saveAnno('bookmark', sel, '', true);
         return;
       }
       // 没有可用选区：退回旧路径，向 guest 要滚动位置 + 最近标题
@@ -643,7 +650,7 @@
     const anchor = pendingAnchor;
     toolbar.classList.add('hidden');
     pendingAnchor = null;
-    saveAnno(type, anchor, '');
+    saveAnno(type, anchor, '', true);
   }
 
   let pendingBookmarkWv = null;
