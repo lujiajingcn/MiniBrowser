@@ -81,6 +81,10 @@ const setImportBookmarksBtn = document.getElementById('set-import-bookmarks');
 const setExportBookmarksBtn = document.getElementById('set-export-bookmarks');
 const impFileInput = document.getElementById('set-import-file');
 const toastEl = document.getElementById('toast');
+// 并排显示所有标签页（整窗平铺视图）
+const tileBtn = document.getElementById('tile-tabs');
+const tileView = document.getElementById('tile-view');
+const tileDragShield = document.getElementById('tile-drag-shield');
 // 收藏夹弹出层
 const bmPopover = document.getElementById('bm-popover');
 const bmCrumbs = document.getElementById('bm-crumbs');
@@ -104,6 +108,15 @@ let tabSeq = 0;
 let tabs = [];
 let activeTabId = null;
 let closedTabs = []; // 最近关闭的标签（用于 Ctrl+Shift+T 恢复）
+// 并排显示（内容区平铺）状态：tileMode 表示当前处于平铺视图；tileWeights 是各列宽度权重（和为 1）。
+// 进入/退出并排都只替换浏览器内容区，不改变窗口大小、不最大化/还原窗口。
+let tileMode = false;
+let tileWeights = [];
+let tileDragState = null;
+let tileTransitioning = false; // 进出平铺时正在异步采集各页滚动位置，期间忽略重复切换
+const TILE_DIVIDER_WIDTH = 8;
+const TILE_MIN_PANE_WIDTH = 160;
+const TILE_KEY_STEP = 24;
 // 「去除粗体」是全局开关，对所有标签页（含后台标签、之后新建的标签）生效，
 // 不再按标签各自保存状态；与透明模式一样持久化到 localStorage。
 let deboldEnabled = false;
@@ -255,6 +268,7 @@ function settleLoading(tab) {
     loadingBar.classList.remove('active');
     setButtonIcon(reloadBtn, 'i-reload');
   }
+  updateTilePane(tab);
 }
 
 function scheduleLoadingSettle(tab, ms) {
@@ -330,8 +344,13 @@ function createTab(url, setActive = true, options = {}) {
   if (deboldEnabled) applyPageDebold(webview, true);
   if (grayscaleEnabled) applyPageGrayscale(webview, true);
   renderTabElement(tab);
+  // 并排视图期间新建的标签（含智能体 open_tab / 页面 window.open）也立刻成为一列。
+  if (tileMode) addTilePaneForTab(tab);
   if (setActive) setActiveTab(id);
-  else saveTabs();
+  else {
+    updateTilePane(tab);
+    saveTabs();
+  }
   return tab;
 }
 
@@ -357,6 +376,8 @@ function renderTabElement(tab) {
   } else {
     fav.style.display = 'none';
   }
+  // 平铺视图里每列有自己的一份标题/图标/地址栏/加载态，随标签状态一起刷新。
+  updateTilePane(tab);
 }
 
 function setActiveTab(id) {
@@ -372,6 +393,7 @@ function setActiveTab(id) {
     const te = document.getElementById('tab-' + t.id);
     if (te) te.classList.toggle('active', isActive);
   });
+  if (tileMode) updateTilePanesActiveState();
   // 标签多到显示不全时，切到视野外的标签要自动滚动到可见位置（block:'nearest'
   // 避免连带滚动页面），否则用户看不到当前标签是哪一个。
   const activeEl = document.getElementById('tab-' + id);
@@ -420,6 +442,7 @@ function closeTab(id) {
   } catch (_) {
     /* ignore */
   }
+  if (tileMode) removeTilePaneForTab(id);
   tabs.splice(idx, 1);
   const te = document.getElementById('tab-' + id);
   if (te) te.remove();
@@ -469,6 +492,448 @@ function restoreTabs() {
     return false;
   }
 }
+
+// ---------- 并排显示所有标签页（内容区平铺视图） ----------
+// 设计要点：
+// 1) 进入后 #tile-view 占据工具栏/收藏夹栏下方的浏览器内容区（不改变窗口大小，不最大化；
+//    工具栏、收藏夹栏、侧边栏保持原样，只隐藏普通标签栏与网页容器），
+//    每个当前标签页占一列，列内自带「标题栏 + 导航地址栏 + 原 webview」，整列高度 = 内容区高度；
+// 2) webview 只是在宿主 DOM 里换父节点（普通容器 ↔ 列内 body），不会重建 guest，页面状态保留；
+// 3) 列宽用 SplitViewCore 的权重计算，分隔线拖动只改相邻两列，窗口尺寸变化时按比例伸缩。
+
+function updateTileButtonState() {
+  if (!tileBtn) return;
+  tileBtn.setAttribute('aria-pressed', tileMode ? 'true' : 'false');
+  tileBtn.setAttribute('aria-label', tileMode ? '退出并排显示' : '并排显示所有标签页');
+  tileBtn.title = tileMode
+    ? '退出并排显示'
+    : '并排显示所有标签页（拖动分隔线调整宽度）';
+  // 并排中只切换图标（三栏图标 ↔ 退出并排图标），不给按钮加高亮选中底色。
+  const use = tileBtn.querySelector('use');
+  if (use) use.setAttribute('href', tileMode ? '#i-tile-exit' : '#i-tiles');
+}
+
+function tileAvailableWidth() {
+  if (!tileView) return 0;
+  const count = tileView.querySelectorAll('.tile-pane').length;
+  return SplitViewCore.availableWidthFor(tileView.clientWidth, count, TILE_DIVIDER_WIDTH);
+}
+
+/** 把权重写到各列的 flex-grow 上；分隔线是固定宽度，因此列宽自动精确等于 可用宽度 × 权重。 */
+function applyTileWeights() {
+  if (!tileView) return;
+  const panes = Array.from(tileView.querySelectorAll('.tile-pane'));
+  if (!panes.length) {
+    tileWeights = [];
+    return;
+  }
+  if (tileWeights.length !== panes.length) tileWeights = SplitViewCore.equalWeights(panes.length);
+  else tileWeights = SplitViewCore.normalizeWeights(tileWeights);
+  panes.forEach((pane, i) => {
+    pane.style.flexGrow = String(tileWeights[i]);
+    pane.style.flexShrink = '1';
+    pane.style.flexBasis = '0px';
+  });
+}
+
+function updateTilePanesActiveState() {
+  if (!tileView) return;
+  tileView.querySelectorAll('.tile-pane').forEach((pane) => {
+    pane.classList.toggle('active', Number(pane.dataset.tabId) === activeTabId);
+  });
+}
+
+/** 刷新某一列自己的标题、图标、地址栏、安全锁与刷新/停止图标。 */
+function updateTilePane(tab) {
+  if (!tileMode || !tileView || !tab) return;
+  const pane = tileView.querySelector('.tile-pane[data-tab-id="' + tab.id + '"]');
+  if (!pane) return;
+
+  const titleEl = pane.querySelector('.tile-pane-title');
+  if (titleEl) {
+    titleEl.textContent = tab.title || tab.url || '';
+    titleEl.title = tab.title || tab.url || '';
+  }
+
+  const fav = pane.querySelector('.tile-pane-favicon');
+  if (fav) {
+    if (tab.favicon) {
+      fav.src = tab.favicon;
+      fav.style.display = 'inline-block';
+    } else {
+      fav.style.display = 'none';
+      fav.removeAttribute('src');
+    }
+  }
+
+  const urlBox = pane.querySelector('.tile-pane-url');
+  if (urlBox && document.activeElement !== urlBox) {
+    urlBox.value = displayUrlOf(tab.url || '');
+  }
+
+  const secure = /^https:/i.test(tab.url || '');
+  const lock = pane.querySelector('.tile-pane-lock');
+  if (lock) lock.title = secure ? '安全连接 (HTTPS)' : '未加密连接';
+  const lockUse = pane.querySelector('.tile-pane-lock use');
+  if (lockUse) lockUse.setAttribute('href', secure ? '#i-lock' : '#i-unlock');
+
+  const reloadUse = pane.querySelector('.tile-reload use');
+  if (reloadUse) reloadUse.setAttribute('href', tab.loading ? '#i-stop' : '#i-reload');
+
+  pane.classList.toggle('active', tab.id === activeTabId);
+}
+
+/** 创建一条列间分隔线；leftIndex 表示其左侧列的序号（0 起）。 */
+function createTileDivider(leftIndex) {
+  const divider = document.createElement('div');
+  divider.className = 'tile-divider';
+  divider.setAttribute('role', 'separator');
+  divider.setAttribute('aria-orientation', 'vertical');
+  divider.setAttribute('aria-label', '调整两侧标签页宽度');
+  divider.tabIndex = 0;
+  divider.dataset.index = String(leftIndex);
+  divider.title = '拖动调整两侧标签页宽度（双击平均分配，方向键微调）';
+
+  divider.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    beginTileDrag(divider, e);
+  });
+  divider.addEventListener('dblclick', () => {
+    if (!tileMode) return;
+    tileWeights = SplitViewCore.equalWeights(tileWeights.length);
+    applyTileWeights();
+  });
+  divider.addEventListener('keydown', (e) => {
+    if (!tileMode) return;
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const idx = parseInt(divider.dataset.index, 10);
+    if (!Number.isFinite(idx)) return;
+    const delta = e.key === 'ArrowRight' ? TILE_KEY_STEP : -TILE_KEY_STEP;
+    tileWeights = SplitViewCore.resizePair(
+      tileWeights,
+      idx,
+      delta,
+      tileAvailableWidth(),
+      TILE_MIN_PANE_WIDTH
+    );
+    applyTileWeights();
+  });
+  return divider;
+}
+
+function beginTileDrag(divider, e) {
+  if (!tileMode || tileDragState) return;
+  const idx = parseInt(divider.dataset.index, 10);
+  if (!Number.isFinite(idx)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  tileDragState = {
+    divider,
+    idx,
+    startX: e.clientX,
+    startWeights: tileWeights.slice()
+  };
+  document.body.classList.add('tile-resizing');
+  divider.classList.add('dragging');
+}
+
+function endTileDrag() {
+  if (!tileDragState) return;
+  const divider = tileDragState.divider;
+  tileDragState = null;
+  if (divider) divider.classList.remove('dragging');
+  document.body.classList.remove('tile-resizing');
+}
+
+/** 创建一个整高列：顶部两行浏览器外壳 + 下方网页容器。 */
+function createTilePane(tab) {
+  const pane = document.createElement('section');
+  pane.className = 'tile-pane';
+  pane.dataset.tabId = String(tab.id);
+  pane.innerHTML = [
+    '<div class="tile-pane-chrome">',
+    '  <div class="tile-pane-tabs">',
+    '    <div class="tile-pane-tab">',
+    '      <img class="tile-pane-favicon" alt="" />',
+    '      <span class="tile-pane-title"></span>',
+    '      <button type="button" class="tile-icon-btn tile-tab-close" title="关闭标签页 (Ctrl+W)" aria-label="关闭标签页"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg></button>',
+    '    </div>',
+    '  </div>',
+    '  <div class="tile-pane-toolbar">',
+    '    <button type="button" class="tile-icon-btn tile-back" title="后退" aria-label="后退"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-back"></use></svg></button>',
+    '    <button type="button" class="tile-icon-btn tile-forward" title="前进" aria-label="前进"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-forward"></use></svg></button>',
+    '    <button type="button" class="tile-icon-btn tile-reload" title="刷新 / 停止" aria-label="刷新"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-reload"></use></svg></button>',
+    '    <div class="tile-pane-urlbar">',
+    '      <span class="tile-pane-lock" title=""><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-lock"></use></svg></span>',
+    '      <input class="tile-pane-url" type="text" placeholder="输入网址" spellcheck="false" autocomplete="off" />',
+    '    </div>',
+    '  </div>',
+    '</div>',
+    '<div class="tile-pane-body"></div>'
+  ].join('');
+
+  // 捕获阶段先把该列设为活动标签（快捷键 Ctrl+W / Ctrl+F 等随点击的列切换）。
+  pane.addEventListener('mousedown', () => {
+    if (tileMode && tab.id !== activeTabId) setActiveTab(tab.id);
+  }, true);
+
+  const backButton = pane.querySelector('.tile-back');
+  const forwardButton = pane.querySelector('.tile-forward');
+  const reloadButton = pane.querySelector('.tile-reload');
+  const urlBox = pane.querySelector('.tile-pane-url');
+
+  backButton.addEventListener('click', () => {
+    try { if (tab.webview) tab.webview.goBack(); } catch (_) { /* ignore */ }
+  });
+  forwardButton.addEventListener('click', () => {
+    try { if (tab.webview) tab.webview.goForward(); } catch (_) { /* ignore */ }
+  });
+  reloadButton.addEventListener('click', () => {
+    if (!tab.webview) return;
+    if (tab.loading) tab.webview.stop();
+    else tab.webview.reload();
+  });
+  urlBox.addEventListener('focus', () => {
+    try { urlBox.select(); } catch (_) { /* ignore */ }
+  });
+  urlBox.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const url = normalizeUrl(urlBox.value);
+      if (!url) {
+        urlBox.value = displayUrlOf(tab.url || '');
+        return;
+      }
+      if (tab.webview) tab.webview.src = url;
+      urlBox.blur();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      urlBox.value = displayUrlOf(tab.url || '');
+      urlBox.blur();
+    }
+  });
+
+  pane.querySelector('.tile-tab-close').addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeTab(tab.id);
+  });
+  return pane;
+}
+
+/** 新增一列（并排模式中新建标签时调用）：接在末尾，原有列按比例让出宽度。 */
+function addTilePaneForTab(tab) {
+  if (!tileMode || !tileView || !tab) return null;
+  if (tileView.querySelector('.tile-pane[data-tab-id="' + tab.id + '"]')) return null;
+  const existing = tileView.querySelectorAll('.tile-pane').length;
+  if (tileWeights.length !== existing) tileWeights = SplitViewCore.equalWeights(existing);
+  tileWeights = SplitViewCore.addPaneWeight(tileWeights);
+  if (existing > 0) tileView.appendChild(createTileDivider(existing - 1));
+  const pane = createTilePane(tab);
+  tileView.appendChild(pane);
+  if (tab.webview) pane.querySelector('.tile-pane-body').appendChild(tab.webview);
+  applyTileWeights();
+  updateTilePane(tab);
+  return pane;
+}
+
+function reindexTileDividers() {
+  if (!tileView) return;
+  const panes = Array.from(tileView.querySelectorAll('.tile-pane'));
+  panes.forEach((pane, i) => {
+    if (i === 0) return;
+    const divider = pane.previousElementSibling;
+    if (divider && divider.classList && divider.classList.contains('tile-divider')) {
+      divider.dataset.index = String(i - 1);
+    }
+  });
+}
+
+/** 移除某标签对应的列与相邻分隔线，剩余列重新归一化宽度。 */
+function removeTilePaneForTab(tabId) {
+  if (!tileMode || !tileView) return;
+  if (tileDragState) endTileDrag();
+  const panes = Array.from(tileView.querySelectorAll('.tile-pane'));
+  const paneIndex = panes.findIndex((p) => Number(p.dataset.tabId) === Number(tabId));
+  if (paneIndex < 0) return;
+  if (tileWeights.length !== panes.length) tileWeights = SplitViewCore.equalWeights(panes.length);
+  const pane = panes[paneIndex];
+  if (panes.length > 1) {
+    const divider = paneIndex > 0 ? pane.previousElementSibling : pane.nextElementSibling;
+    if (divider && divider.classList && divider.classList.contains('tile-divider')) divider.remove();
+  }
+  pane.remove();
+  tileWeights = SplitViewCore.removePaneWeight(tileWeights, paneIndex);
+  reindexTileDividers();
+  applyTileWeights();
+}
+
+/**
+ * 在搬移 webview 之前异步采集所有标签页的滚动位置。
+ * webview 换父节点时 Chromium 会把 guest 的滚动位置重置为 0（页面 DOM/变量不丢），
+ * 重新挂载后再把滚动位置恢复，用户看到的就是页面原地保持不动。
+ */
+async function captureTileScrolls() {
+  const saved = new Map();
+  await Promise.all(tabs.map(async (tab) => {
+    if (!tab.webview) return;
+    let timer = null;
+    try {
+      // 单个页面卡顿/正在导航时 executeJavaScript 可能长时间不返回，
+      // 最多等 300ms 就放弃该页，不能让进出平铺被某一个 guest 卡死。
+      const pos = await Promise.race([
+        tab.webview.executeJavaScript(
+          '({ x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0) })'
+        ),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(null), 300); })
+      ]);
+      if (pos && (pos.x || pos.y)) saved.set(tab.id, { x: Math.round(pos.x), y: Math.round(pos.y) });
+    } catch (_) {
+      /* 页面尚未就绪或正在导航：没有可恢复的滚动位置 */
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }));
+  return saved;
+}
+
+/** 等新布局（列宽 / 最大化 / 普通容器）生效后，把搬移前记下的滚动位置写回各页。 */
+function restoreTileScrolls(saved, expectedTileMode) {
+  if (!saved || !saved.size) return;
+  const apply = () => {
+    if (tileMode !== expectedTileMode) return;
+    saved.forEach((pos, id) => {
+      const tab = tabs.find((t) => t.id === id);
+      if (!tab || !tab.webview) return;
+      try {
+        const p = tab.webview.executeJavaScript(
+          'window.scrollTo(' + Math.round(pos.x) + ',' + Math.round(pos.y) + ');'
+        );
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {
+        /* ignore */
+      }
+    });
+  };
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
+
+async function enterTileMode() {
+  if (tileMode || tileTransitioning || !tileView) return;
+  if (!tabs.length) createTab(homeUrl());
+  endTileDrag();
+  if (typeof hideContextMenu === 'function') hideContextMenu();
+  if (typeof hideZoomMenu === 'function') hideZoomMenu();
+  if (typeof closeBookmarksPopover === 'function') closeBookmarksPopover();
+  if (typeof closePanelsOnOutsideClick === 'function') closePanelsOnOutsideClick();
+  if (findBar && !findBar.classList.contains('hidden') && typeof closeFindBar === 'function') closeFindBar();
+
+  tileTransitioning = true;
+  let savedScrolls = new Map();
+  try {
+    savedScrolls = await captureTileScrolls();
+  } finally {
+    tileTransitioning = false;
+  }
+  if (tileMode) return;
+
+  tileMode = true;
+  // 先显示平铺覆盖层并搬移 webview，最后才隐藏普通浏览区：
+  // 避免 webview 经历额外的 display:none；滚动位置由 restoreTileScrolls 写回。
+  tileView.classList.add('tile-visible');
+  tileView.innerHTML = '';
+  tileWeights = SplitViewCore.equalWeights(tabs.length);
+  tabs.forEach((tab, i) => {
+    if (i > 0) tileView.appendChild(createTileDivider(i - 1));
+    const pane = createTilePane(tab);
+    tileView.appendChild(pane);
+    if (tab.webview) pane.querySelector('.tile-pane-body').appendChild(tab.webview);
+  });
+  applyTileWeights();
+  document.body.classList.add('tile-mode');
+  updateTileButtonState();
+  tabs.forEach(updateTilePane);
+  updateTilePanesActiveState();
+  restoreTileScrolls(savedScrolls, true);
+}
+
+async function exitTileMode() {
+  if (!tileMode || tileTransitioning) return;
+  endTileDrag();
+
+  tileTransitioning = true;
+  let savedScrolls = new Map();
+  try {
+    savedScrolls = await captureTileScrolls();
+  } finally {
+    tileTransitioning = false;
+  }
+  if (!tileMode) return;
+
+  tileMode = false;
+  const active = tabs.find((t) => t.id === activeTabId) || tabs[tabs.length - 1] || null;
+  // 退出顺序与进入相反：先恢复普通浏览区（此时平铺覆盖层仍显示着，避免列内 webview 被隐藏），
+  // 标记活动标签后优先把活动 webview 放回可见的普通容器，最后撤掉覆盖层并清空列。
+  document.body.classList.remove('tile-mode', 'tile-resizing');
+  if (active) setActiveTab(active.id);
+  if (active && active.webview && active.webview.parentNode !== container) {
+    try { container.appendChild(active.webview); } catch (_) { /* ignore */ }
+  }
+  tabs.forEach((tab) => {
+    if (tab.webview && tab.webview.parentNode !== container) {
+      try { container.appendChild(tab.webview); } catch (_) { /* ignore */ }
+    }
+  });
+  if (tileView) {
+    tileView.classList.remove('tile-visible');
+    tileView.innerHTML = '';
+  }
+  tileWeights = [];
+  updateTileButtonState();
+  restoreTileScrolls(savedScrolls, false);
+}
+
+function toggleTileMode() {
+  if (tileMode) exitTileMode();
+  else enterTileMode();
+}
+
+if (tileBtn) {
+  tileBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleTileMode();
+  });
+}
+
+// 拖拽分隔线：mousemove/mouseup 挂在 window 上，配合全窗遮罩，指针移进 webview 也不会中断拖动。
+window.addEventListener('mousemove', (e) => {
+  if (!tileDragState) return;
+  e.preventDefault();
+  const delta = e.clientX - tileDragState.startX;
+  tileWeights = SplitViewCore.resizePair(
+    tileDragState.startWeights,
+    tileDragState.idx,
+    delta,
+    tileAvailableWidth(),
+    TILE_MIN_PANE_WIDTH
+  );
+  applyTileWeights();
+});
+window.addEventListener('mouseup', endTileDrag);
+window.addEventListener('blur', endTileDrag);
+if (tileDragShield) tileDragShield.addEventListener('mouseup', endTileDrag);
+
+// 窗口缩放（或侧边栏宽度变化改变内容区）时重新钳制最小列宽，防止之前拖窄的列被压扁。
+window.addEventListener('resize', () => {
+  if (!tileMode) return;
+  const avail = tileAvailableWidth();
+  if (!(avail > 0)) return;
+  tileWeights = SplitViewCore.clampWeights(tileWeights, avail, TILE_MIN_PANE_WIDTH);
+  applyTileWeights();
+});
 
 // 异步视频菜单的代次：showVideoContextMenu 里 await 嗅探结果期间，
 // 用户可能点了页面（hideContextMenu）或又右键了别处，旧结果必须作废，
@@ -1542,6 +2007,7 @@ function wireWebview(tab) {
     }
     // 硬超时：无论 did-stop-loading 来不来，最多转 20 秒就收起加载态。
     scheduleLoadingSettle(tab, LOADING_HARD_TIMEOUT_MS);
+    updateTilePane(tab);
   });
   wv.addEventListener('did-finish-load', () => {
     // 主文档就绪 = 用户已经能看到页面内容。若此时还在 loading，
@@ -1577,6 +2043,7 @@ function wireWebview(tab) {
       urlInput.value = displayUrlOf(e.url);
       refreshBookmarkStar();
     }
+    updateTilePane(tab);
   });
   wv.addEventListener('page-title-updated', (e) => {
     tab.title = e.title;
@@ -1671,6 +2138,8 @@ function wireWebview(tab) {
       // 网页内容区左键点击 → 关闭浮层。
       // 必须在 mousedown 阶段就关掉：浮层是高层 UI，若等 click（mouseup 之后）
       // 才消失，视觉上会「点下去浮层还在、松手才消失」。
+      // 并排视图里点哪一列就激活哪个标签，Ctrl+W / Ctrl+F 等快捷键随之作用于该列。
+      if (tileMode && tab.id !== activeTabId) setActiveTab(tab.id);
       hideContextMenu();
       // 收藏夹弹层同理：它原本只在**外壳 document** 上监听 click，
       // 而 <webview> 是独立 guest 进程，网页内的点击不会冒泡到外壳 document，
@@ -1695,6 +2164,8 @@ function wireWebview(tab) {
     if (e.channel === 'mb-context-menu') {
       const payload = e.args && e.args[0] ? e.args[0] : {};
       const link = payload.link;
+      // 并排视图里右键某一列时，菜单动作（刷新/后退/选中文字处理等）应作用于被右键的那一列。
+      if (tileMode && tab.id !== activeTabId) setActiveTab(tab.id);
       const rect = wv.getBoundingClientRect();
       const x = rect.left + (payload.x || 0);
       const y = rect.top + (payload.y || 0);
@@ -5081,6 +5552,11 @@ document.addEventListener('keydown', (e) => {
     (videoPickerEl && !videoPickerEl.classList.contains('hidden')) ||
     (regionPicker && !regionPicker.classList.contains('hidden'));
   if (otherOverlayOpen) return;
+  // 并排视图：焦点在宿主界面（如列标题栏/分隔线）时按 Esc 退出平铺，回到普通浏览界面。
+  if (tileMode) {
+    exitTileMode();
+    return;
+  }
   if (isFrameless2()) exitFrameless2();
   else if (document.body.classList.contains('frameless')) applyFrameless(false);
 });
@@ -5588,7 +6064,17 @@ if (window.electronAPI && window.electronAPI.onFallbackEvent) {
   };
 
   update();
-  window.addEventListener('resize', update);
+  window.addEventListener('resize', () => {
+    update();
+    // 窗口缩到 560px 以下时侧边栏会播放 0.18s 的收起过渡：过渡期间内容区临时变窄，
+    // 工具栏可能瞬间折成更多行、把 --chrome-h 写成很大的中间值。隐藏/节流环境下
+    // rAF 与 ResizeObserver 可能错过过渡结束后的校正，这里在过渡结束后按真实位置补同步，
+    // 避免窄窗口下浮层面板仍沿用中间态的大高度。
+    setTimeout(apply, 260);
+    setTimeout(apply, 420);
+  });
+  const sidebarEl = document.getElementById('sidebar');
+  if (sidebarEl) sidebarEl.addEventListener('transitionend', apply);
   if (typeof ResizeObserver !== 'undefined') {
     try {
       const ro = new ResizeObserver(update);

@@ -41,7 +41,7 @@ app.whenReady().then(async () => {
   const BUTTON_IDS = [
     'back', 'forward', 'reload', 'home', 'open-file', 'go', 'bookmark', 'find', 'history',
     'devtools', 'downloads', 'video-dl', 'save-page', 'eraser', 'debold',
-    'grayscale', 'pin', 'settings', 'win-min', 'win-max', 'win-close'
+    'grayscale', 'pin', 'tile-tabs', 'settings', 'win-min', 'win-max', 'win-close'
   ];
   const icons = await wc.executeJavaScript(`(ids => ids.map(id => {
     const b = document.getElementById(id);

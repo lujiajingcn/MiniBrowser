@@ -1593,6 +1593,309 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
   display: none;
 }
 
+/* ---------- 并排显示所有标签页（浏览器内容区平铺视图） ----------
+   工具栏按钮进入后不改窗口大小、不最大化：工具栏、收藏夹栏与侧边栏保持原样，
+   隐藏普通标签栏与网页容器，#tile-view 占据工具栏/收藏夹栏下方的整块内容区（即截图红框范围）：
+   每个当前标签页占一列，列内自带标签标题栏 + 导航/地址栏 + 原 webview；
+   列与列之间是 8px 分隔条（中间可见 1px 分割线），整列高度 = 内容区高度。 */
+.toolbar .tile-tabs-btn .icon {
+  display: block;
+  pointer-events: none;
+}
+
+/* 进入并排后按钮不置为高亮选中态，只把图标换成 #i-tile-exit（由 renderer.js 切换）。 */
+
+/* 并排态只替换浏览器内容区：普通标签栏 / 进度条 / 查找条 / 网页容器让位，
+   工具栏、收藏夹栏、侧边栏保持原样（不改窗口大小，不最大化）。 */
+body.tile-mode #tab-bar,
+body.tile-mode #loading,
+body.tile-mode #find-bar,
+body.tile-mode #webview-container {
+  display: none !important;
+}
+
+/* 显隐由 .tile-visible 独立控制（而不是直接绑 body.tile-mode）：
+   进入时先把 webview 移到可见的列里，再隐藏普通浏览区；退出时先恢复普通浏览区并把
+   活动 webview 放回可见的容器，最后再撤掉平铺视图。任一时刻 webview 都不会因祖先
+   display:none 而丢失滚动位置。 */
+.tile-view {
+  display: none;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.tile-view.tile-visible {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--fg-app);
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+.tile-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+  background: var(--webview-bg);
+}
+
+.tile-pane-chrome {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--toolbar-shadow);
+}
+
+/* 第一行：单标签标题栏（仿截图里的独立浏览器窗口标签条）。
+   最小化 / 最大化 / 关闭窗口与退出并排都只在主工具栏保留，各列不再重复这些按钮。 */
+.tile-pane-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 38px;
+  padding: 4px 4px 0 6px;
+  overflow: hidden;
+  background: var(--tabbar-bg);
+}
+
+.tile-pane-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 0 10px;
+  overflow: hidden;
+  border-radius: 8px 8px 0 0;
+  background: var(--tab-bg);
+  color: var(--tab-fg);
+  font-size: 13px;
+}
+
+.tile-pane.active .tile-pane-tab {
+  background: var(--tab-active-bg);
+  color: var(--tab-active-fg);
+}
+
+.tile-pane-favicon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  display: none;
+  border-radius: 3px;
+}
+
+.tile-pane-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-pane .icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.tile-icon-btn {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--toolbar-fg);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+  -webkit-app-region: no-drag;
+}
+
+.tile-pane-tabs .tile-icon-btn {
+  width: 28px;
+  height: 28px;
+  color: var(--tab-fg);
+}
+
+.tile-pane-tabs .tile-tab-close {
+  width: 24px;
+  height: 24px;
+}
+
+.tile-pane-tab .tile-tab-close .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.tile-pane-tabs .tile-icon-btn:hover {
+  background: var(--toolbar-hover);
+  color: var(--tab-active-fg);
+}
+
+/* 第二行：后退 / 前进 / 刷新 + 居中的地址输入框。 */
+.tile-pane-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 42px;
+  padding: 4px 8px;
+  background: var(--toolbar-bg);
+  color: var(--toolbar-fg);
+}
+
+.tile-pane-toolbar .tile-icon-btn:hover {
+  background: var(--toolbar-hover);
+}
+
+.tile-pane-toolbar .tile-icon-btn:active {
+  background: var(--toolbar-active);
+}
+
+.tile-pane-urlbar {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+  padding: 0 12px;
+  border-radius: 16px;
+  background: var(--urlbar-bg);
+  color: var(--urlbar-fg);
+}
+
+.tile-pane-urlbar:focus-within {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.tile-pane-lock {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.85;
+}
+
+.tile-pane-lock .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.tile-pane-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--urlbar-fg);
+  font-size: 13px;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.tile-pane button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* 网页区：占满该列剩余高度；所有列的 webview 都保持显示（不像普通模式只显示 active）。 */
+.tile-pane-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+  background: var(--webview-bg);
+}
+
+.tile-pane-body webview {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: flex;
+}
+
+/* 分隔线：整列高、可拖动；命中宽度 8px，视觉上是一条居中的细线。 */
+.tile-divider {
+  flex: 0 0 8px;
+  width: 8px;
+  height: 100%;
+  position: relative;
+  z-index: 5;
+  cursor: col-resize;
+  background: var(--bg-app);
+  touch-action: none;
+  -webkit-app-region: no-drag;
+  outline: none;
+}
+
+.tile-divider::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--surface-border);
+  transition: width 0.12s ease, background 0.12s ease;
+}
+
+.tile-divider:hover::before,
+.tile-divider:focus-visible::before,
+.tile-divider.dragging::before {
+  width: 3px;
+  background: var(--accent);
+}
+
+/* 拖拽遮罩：覆盖整个窗口（含 webview），避免指针进入网页后宿主收不到 mousemove。 */
+.tile-drag-shield {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 9998;
+  background: transparent;
+  cursor: col-resize;
+  -webkit-app-region: no-drag;
+}
+
+body.tile-resizing {
+  cursor: col-resize;
+}
+
+body.tile-resizing .tile-drag-shield {
+  display: block;
+}
+
 /* ---------- 加载进度条 ---------- */
 .loading-bar {
   height: 2px;
