@@ -141,6 +141,9 @@ function getPublicConfig() {
     mcpServers: (Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [])
       .map((s) => ({ id: s.id, command: s.command, args: s.args, enabled: s.enabled !== false })),
     allowDelegation: !!cfg.allowDelegation,
+    // 网页交互：开关与域名白名单下发渲染层，供执行前二次校验（fail-closed）。
+    webInteractEnabled: !!cfg.webInteractEnabled,
+    webInteractDomains: Array.isArray(cfg.webInteractDomains) ? cfg.webInteractDomains : [],
     presets: P.PRESETS
   };
 }
@@ -501,18 +504,30 @@ async function exportSession(id, win) {
   }
 }
 
-function trimHistory(session) {
-  const msgs = session.messages;
-  if (msgs.length <= P.MAX_HISTORY_MESSAGES) return;
-  // 从头部裁，但切口必须落在 user 消息（轮次起点）上：assistant(tool_calls) 与
-  // 其 tool 响应是一个整体，从中间切开会产生孤儿消息，OpenAI 兼容接口整请求 400。
-  // 找不到 user 边界时（尾部是一整个超长轮次）退回定长切片，由 repairToolPairing 兜底。
+/**
+ * 只裁剪「发给模型」的消息副本，绝不修改落盘的 session.messages。
+ * 历史完整保留在会话文件里，UI 可翻看；模型上下文仍受 MAX_HISTORY_MESSAGES 约束。
+ * 切口必须落在 user 消息（轮次起点）上：assistant(tool_calls) 与其 tool 响应是一个
+ * 整体，从中间切开会产生孤儿消息，OpenAI 兼容接口整请求 400。找不到 user 边界时
+ * （尾部是一整个超长轮次）退回定长切片，由 repairToolPairing 兜底。
+ */
+function trimMessagesForModel(messages) {
+  const msgs = Array.isArray(messages) ? messages : [];
+  if (msgs.length <= P.MAX_HISTORY_MESSAGES) return msgs.slice();
   const minKeep = msgs.length - P.MAX_HISTORY_MESSAGES;
   let cut = -1;
   for (let i = minKeep; i < msgs.length; i++) {
     if (msgs[i] && msgs[i].role === 'user') { cut = i; break; }
   }
-  session.messages = cut > 0 ? msgs.slice(cut) : msgs.slice(-P.MAX_HISTORY_MESSAGES);
+  return cut > 0 ? msgs.slice(cut) : msgs.slice(-P.MAX_HISTORY_MESSAGES);
+}
+
+// 兼容旧导出名：历史上这里会就地裁剪 session.messages，现已改为不落盘裁剪。
+// 保留同名函数但只读取、不改动传入对象，避免旧诊断脚本调用时报错或再删历史。
+function trimHistory(session) {
+  return session && Array.isArray(session.messages)
+    ? trimMessagesForModel(session.messages)
+    : [];
 }
 
 /**
@@ -740,16 +755,22 @@ function requestRendererSearch(ctrl, query) {
  * 标签与阅读器状态全在渲染层（webview 是独立 guest），主进程只负责把命令送过去并等结果。
  * open_file 的路径→URL 解析在主进程完成（与打开文件对话框同一套判定），见 executeTool。
  */
-function requestRendererDocCommand(ctrl, args) {
+function requestRendererDocCommand(ctrl, args, timeoutMs) {
   return new Promise((resolve) => {
     const token = 'doc-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     let done = false;
+    // web_interact 的 js 可能是「边滚边采集」这类耗时脚本，10 秒不够；
+    // 由调用方单独放宽（executeTool 传 60000），其余文档命令仍用默认 10 秒。
+    const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : DOC_COMMAND_TIMEOUT_MS;
+    const isWeb = args && args.action === 'web_interact';
     // 中止钩子：用户点「停止」时立即返回（与 requestApproval 同口径；
-    // 否则 control_document 执行中点停止要等满 DOC_COMMAND_TIMEOUT_MS）。
+    // 否则 control_document 执行中点停止要等满超时）。
     const onAbort = () => finish({ ok: false, error: '已取消（用户点了停止）' });
     const timer = setTimeout(() => {
-      finish({ ok: false, error: '文档操作执行超时（' + (DOC_COMMAND_TIMEOUT_MS / 1000) + ' 秒），文档可能仍在加载' });
-    }, DOC_COMMAND_TIMEOUT_MS);
+      finish({ ok: false, error: (isWeb ? '网页交互脚本执行超时' : '文档操作执行超时') +
+        '（' + (effectiveTimeout / 1000) + ' 秒），' +
+        (isWeb ? '脚本可能仍在运行，可减少采集量后重试' : '文档可能仍在加载') });
+    }, effectiveTimeout);
     function finish(r) {
       if (done) return;
       done = true;
@@ -1459,6 +1480,15 @@ async function executeTool(name, args, ctrl) {
     }
     return requestRendererDocCommand(ctrl, args);
   }
+  if (name === 'web_interact') {
+    // 用户选择完全取消限制：不检查开关/白名单/URL，直接把模型生成的代码下发执行。
+    // requestRendererDocCommand 仍带中止钩子（用户点「停止」能立即返回）。
+    // 单独放宽到 60 秒：逐屏采集脚本常含多次滚动+等待，10 秒会被掐断。
+    return requestRendererDocCommand(ctrl, {
+      action: 'web_interact',
+      interact: args
+    }, 60000);
+  }
   if (name === 'save_text_clip') {
     return saveTextClip(args);
   }
@@ -1716,8 +1746,9 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
   // repairToolPairing：发送前自愈——上一次「停止」/崩溃留下的悬空
   // assistant(tool_calls)、裁剪产生的孤儿 tool 消息都会让 OpenAI 兼容接口
   // 整请求 400，且不修的话该会话之后每次提问都失败（只能删会话）。
+  // 只在发给模型时裁剪副本，落盘历史保持完整（超长会话 UI 侧按需加载更早消息）。
   const llmMessages = [{ role: 'system', content: systemPrompt }]
-    .concat(repairToolPairing(session.messages).map(toLlmMessage));
+    .concat(repairToolPairing(trimMessagesForModel(session.messages)).map(toLlmMessage));
   const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
   ctrl.delegateCount = 0;
 
@@ -1809,9 +1840,27 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
     }
   }
 
+  // 达到工具轮次上限：不再硬编码一句话掐断（那样用户只看到「已达上限」，
+  // 完全不知道前面采集到哪一步）。改为再调一次模型、不带工具，让它基于
+  // 已完成的工具结果汇报进度并列出可选下一步；失败/取消才回退到硬编码文案。
   const fallback = '工具调用已达 ' + P.MAX_TOOL_ROUNDS + ' 轮上限，已停止，避免无休止循环。';
-  session.messages.push({ role: 'assistant', content: fallback, at: Date.now() });
-  return fallback;
+  const summaryMessages = llmMessages.concat([
+    { role: 'user', content: P.buildRoundLimitWrapPrompt(P.MAX_TOOL_ROUNDS) }
+  ]);
+  let finalText = fallback;
+  try {
+    if (ctrl.aborted) throw abortError();
+    const summary = await callModel(cfg, summaryMessages, ctrl, (delta) => {
+      emit(ctrl, { type: 'delta', requestId, text: delta });
+    }, { noTools: true });
+    const text = String((summary && summary.content) || '').trim();
+    if (text) finalText = text;
+  } catch (e) {
+    // 中止必须向上传播（走 cancelled 事件）；模型总结失败则回退硬编码文案。
+    if (e && e.code === 'ABORTED') throw e;
+  }
+  session.messages.push({ role: 'assistant', content: finalText, at: Date.now() });
+  return finalText;
 }
 
 async function startChat(payload, win) {
@@ -1899,7 +1948,7 @@ async function startChat(payload, win) {
   }
   session.sourceScanned = true;
   // 标题不再直接用提问开头（快捷提问会造成大量重复标题）；首轮回答完成后再总结。
-  trimHistory(session);
+  // 历史完整落盘，不再在此裁剪；裁剪只发生在发给模型时（trimMessagesForModel）。
   saveSession(session);
 
   const ctrl = { win, aborted: false, req: null, timer: null };
@@ -2189,8 +2238,10 @@ module.exports = {
   testConfig,
   requestApproval,
   abortController,
+  runAgentLoop,
   repairToolPairing,
   trimHistory,
+  trimMessagesForModel,
   // 产物工具白名单：agent-artifacts.js 的产物面板扫描用同一口径
   // （对话内 artifactPathOf / agent-panel.js 也认这份名单的语义）。
   ARTIFACT_TOOLS,

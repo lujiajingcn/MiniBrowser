@@ -7658,6 +7658,62 @@ async function mbDocCommand(args, ownerTab) {
   const wv = activeWebview();
   if (!wv) return { ok: false, error: '当前没有活动标签页' };
 
+  // ---- 网页交互（web_interact）：点击元素 / 任意 JS（完全取消限制模式） ----
+  // 用户选择完全取消限制：不做域名白名单复核、不弹确认、不遮蔽任何全局。
+  // 模型生成的 JS 在当前页面上下文原样执行（含 fetch / 存储 / 导航 / 点击）。
+  if (action === 'web_interact') {
+    const interact = args.interact || {};
+    const ia = String(interact.action || '');
+    if (ia === 'click') {
+      const selector = String(interact.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        var tag = (el.tagName||'').toLowerCase();
+        try { el.scrollIntoView({block:'center'}); } catch (e) {}
+        el.click();
+        return {ok:true, tag:tag, text:(el.textContent||'').replace(/\s+/g,' ').trim().slice(0,120)};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '点击失败' };
+        return { ok: true, action: 'click', tag: r.tag, text: r.text, note: '已点击元素：' + (r.tag || '?') + '「' + (r.text || '') + '」' };
+      } catch (e) {
+        return { ok: false, error: '点击执行失败（页面可能已跳转）：' + String(e && e.message || e).slice(0, 120) };
+      }
+    }
+    if (ia === 'js') {
+      const code = String(interact.code || '');
+      if (!code || code.length > 10000) return { ok: false, error: '脚本为空或过长' };
+      // 原样执行模型代码：await 结果，支持 async/Promise；全局不遮蔽。
+      const script = `(async function(){
+        try {
+          var v = await (async function(){ return (${code}); })();
+          if (v === undefined) v = null;
+          var out;
+          try { out = JSON.stringify(v); } catch (e) { out = JSON.stringify(String(v)); }
+          if (out && out.length > 20000) out = out.slice(0, 20000) + '…(已截断)';
+          return {ok:true, value:out};
+        } catch (e) { return {ok:false, error:String(e && e.message || e).slice(0,200)}; }
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '脚本执行失败' };
+        let value = r.value;
+        try { value = JSON.parse(r.value); } catch (_) { /* 保留字符串 */ }
+        return { ok: true, action: 'js', value, note: '脚本已执行' };
+      } catch (e) {
+        return { ok: false, error: '脚本执行失败（页面可能已跳转）：' + String(e && e.message || e).slice(0, 120) };
+      }
+    }
+    return { ok: false, error: '未知的交互动作：' + (ia || '(空)') };
+  }
+
   if (action === 'zoom') {
     const pct = Math.max(30, Math.min(300, Math.floor(Number(args.percent) || 100)));
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。

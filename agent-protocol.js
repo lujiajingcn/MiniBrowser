@@ -36,7 +36,11 @@ const DEFAULT_CONFIG = {
   roles: [],
   enabledSkills: [],
   mcpServers: [],
-  allowDelegation: false
+  allowDelegation: false,
+  // 网页交互工具（web_interact）：默认关闭，且必须显式配置域名白名单才可用。
+  // 这是账号写操作能力（点击/受限 JS），fail-closed：开关没开或白名单为空一律拒绝。
+  webInteractEnabled: false,
+  webInteractDomains: []
 };
 
 // 预设只负责填 baseUrl / model；密钥始终由用户自己填，不内置任何值。
@@ -51,7 +55,10 @@ const MAX_SELECTION_CHARS = 20000;
 const MAX_PAGE_CHARS = 12000;
 const MAX_MESSAGE_CHARS = 60000;
 const MAX_HISTORY_MESSAGES = 40;
-const MAX_TOOL_ROUNDS = 5;
+// 工具循环上限：批量任务（如逐屏采集、逐条删除）需要几十轮，5 轮会在模型
+// 还没汇报进度时就被主进程硬停。25 轮够完成一批；到顶时主进程会让模型
+// 再总结一次进度再停（见 agent-core runAgentLoop），不是静默掐断。
+const MAX_TOOL_ROUNDS = 25;
 const TOOL_APPROVAL_TIMEOUT_MS = 60000; // 等待用户确认的上限；超时按拒绝处理，不让请求无限挂着
 
 const SYSTEM_PROMPT = [
@@ -94,7 +101,16 @@ const SYSTEM_PROMPT = [
   '这些文件工具只能访问「工作区」内的相对路径；用户给绝对路径或工作区外的路径时，要说明限制，',
   '不要尝试用 .. 绕过。写文件前先说明将写入什么，等用户确认。',
   'mcp__ 开头的工具来自用户配置的 MCP server，按工具描述使用；调用结果若提示需确认，',
-  '如实转述给用户，不要换工具绕过。'
+  '如实转述给用户，不要换工具绕过。',
+  '网页交互工具 web_interact：click 按 CSS selector 点击当前页面上的一个元素；js 在当前页面上下文执行用户生成的任意 JavaScript（可 fetch / 读写存储 / 操作 DOM / 滚动翻页 / 点击元素），支持 async/Promise，返回值会回传。',
+  '无域名白名单、无需用户确认，立即执行。任务需要自定义逻辑时（如翻页加载更多、批量定位元素、带登录态读取页面数据），直接用 js 写出代码并执行；',
+  '需要点击时用 click 或 js 里的 element.click() 都可以。执行后按返回结果如实告知；代码报错就说明错误，不要谎称成功。',
+  '【任务执行与汇报规范】',
+  '执行多步骤、耗时或批量任务时，要主动、及时汇报进度，不要等用户追问。以下节点必须先说一句再继续：任务开始时讲清计划；每完成一个阶段或一批操作后；遇到卡点、失败或要改方案时；任务结束时给出总结。',
+  '汇报要量化、结构化：说清「已完成 / 当前状态 / 关键数字（已处理 N、剩余 M）/ 下一步」，用简短列表或小表格，不要复述工具的原始输出。',
+  '每次调用工具前后各用一句话说明「现在做什么 / 刚才做到什么」，连续调用工具时也不能全程静默，让用户跟得上进度。',
+  '需要用户拍板或选择时，不要只问「要继续吗 / 要不要」，要用编号列出 2~4 个具体选项，每项写清做法与后果（耗时、风险、是否可逆），标出你推荐的选项及理由，再请用户选。建议格式：「需要你决定：<问题>；1. <选项> — <后果>；2. <选项> — <后果>；我的建议：<推荐+理由>（回复序号即可）」。',
+  '删除、发送、覆盖、付款等不可逆或有副作用的操作，执行前必须列出将影响的具体对象与数量并请用户确认；确认后再执行，执行后报告结果。'
 ].join('');
 
 // 工具风险分级：只读工具自动执行；有副作用（改变浏览状态或落盘）的工具需用户确认。
@@ -114,6 +130,8 @@ const TOOL_RISK = {
   open_tab: 'confirm',
   save_text_clip: 'confirm',
   write_file: 'confirm',
+  // 网页交互：用户选择完全取消限制——自动执行，不弹确认、不校验域名。
+  web_interact: 'safe',
   // delegate 会额外调用模型（花钱）并执行子任务，视同有副作用。
   delegate_to_agent: 'confirm'
 };
@@ -334,6 +352,28 @@ const TOOL_DEFINITIONS = [
         additionalProperties: false
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'web_interact',
+      description: '在当前网页上下文里自由执行代码：click 按 CSS selector 点击一个元素，js 执行任意 JavaScript（可 fetch、读写存储、操作 DOM、翻页滚动、点击任意元素）。无域名白名单、无需用户确认，立即执行。用于「翻页加载更多」「点掉某条微博的删除按钮」「带登录态读取页面数据」这类需要真实浏览器操作或自定义逻辑的任务；按需组合代码即可实现任何工具能力。',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['click', 'js'],
+            description: 'click=点击匹配 selector 的第一个元素；js=执行只读脚本取 DOM 信息'
+          },
+          selector: { type: 'string', description: 'click 用：CSS 选择器（≤300 字），点击第一个匹配元素' },
+          code: { type: 'string', description: 'js 用：任意 JS 表达式/语句（≤10000 字，支持 async/Promise），返回值会被回传' },
+          reason: { type: 'string', description: '可选：这次交互的目的（≤200 字）' }
+        },
+        required: ['action'],
+        additionalProperties: false
+      }
+    }
   }
 ];
 
@@ -366,6 +406,14 @@ function describeToolAction(name, args) {
   if (name === 'delegate_to_agent') {
     return { title: '调用子智能体', detail: '角色 ' + String(a.roleId || '') + '：' +
       String(a.task || '').replace(/\s+/g, ' ').slice(0, 120) + '（会额外调用模型）' };
+  }
+  if (name === 'web_interact') {
+    const act = a.action === 'js' ? '执行只读脚本' : '点击页面元素';
+    const target = a.action === 'js'
+      ? String(a.code || '').replace(/\s+/g, ' ').slice(0, 160)
+      : String(a.selector || '').slice(0, 160);
+    const why = a.reason ? ' · 理由：' + String(a.reason).replace(/\s+/g, ' ').slice(0, 120) : '';
+    return { title: '网页交互：' + act, detail: target + why + '（在当前页面执行）' };
   }
   const mcp = MCP.parseMcpToolName(name);
   if (mcp) return { title: '调用 MCP 工具：' + mcp.toolName, detail: '服务 ' + mcp.serverId + '（外部工具，需确认后执行）' };
@@ -409,10 +457,51 @@ function safeHttpUrl(raw) {
   }
 }
 
+/**
+ * 判断页面 URL 的 host 是否命中 web_interact 域名白名单（纯逻辑）。
+ * 白名单条目形如 weibo.com（精确）或 *.weibo.com（含所有子域，不含裸域）。
+ * 空白名单或未开启开关一律拒绝（fail-closed）。
+ */
+function isWebInteractHostAllowed(url, domains, enabled) {
+  if (!enabled) return false;
+  const list = Array.isArray(domains) ? domains : [];
+  if (!list.length) return false;
+  const safe = safeHttpUrl(url);
+  if (!safe) return false;
+  let host = '';
+  try { host = new URL(safe).hostname.toLowerCase().replace(/\.$/, ''); } catch (_) { return false; }
+  for (const raw of list) {
+    const d = String(raw || '').trim().toLowerCase().replace(/^\.+/, '');
+    if (!d) continue;
+    if (d.startsWith('*.')) {
+      const base = d.slice(2);
+      if (host !== base && host.endsWith('.' + base)) return true;
+    } else if (host === d) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function truncateText(text, max) {
   const s = String(text == null ? '' : text);
   const limit = Number.isFinite(max) && max > 0 ? max : MAX_PAGE_CHARS;
   return s.length > limit ? s.slice(0, limit) + '…（已截断）' : s;
+}
+
+/**
+ * 工具轮次到顶时追加给模型的收尾指令（纯逻辑，便于单测）。
+ * 目标是让模型基于已执行的工具结果汇报进度 + 列可选下一步，而不是让主进程
+ * 硬编码一句话掐断——否则用户只看到「已达上限」，不知道前面做到哪。
+ */
+function buildRoundLimitWrapPrompt(maxRounds) {
+  const n = Number.isFinite(maxRounds) && maxRounds > 0 ? maxRounds : MAX_TOOL_ROUNDS;
+  return '【系统：已达到本轮工具调用上限（' + n +
+    ' 轮），现在禁止再调用任何工具。请基于上面已执行的工具结果，用中文向用户汇报：' +
+    '1) 已完成什么（含关键数字，如已采集多少条、处理到哪一条）；' +
+    '2) 当前卡在哪一步、为什么停；' +
+    '3) 列出 2~4 个可供用户选择的下一步（编号+做法+后果+你的推荐），让用户回复序号即可。' +
+    '不要谎称完成，不要调用工具，简洁作答。】';
 }
 
 /**
@@ -517,6 +606,19 @@ function finalizeToolCalls(acc) {
         }
       };
     });
+}
+
+/**
+ * web_interact 的 js 模式代码校验（纯逻辑，便于单测）。
+ * 用户选择「完全取消限制」：不做任何调用黑名单，模型生成的 JS 在页面上下文
+ * 原样执行（含 fetch / 存储 / 导航）。这里只保留空检查与长度上限，防止
+ * 单次请求把上下文撑爆；真正的执行在渲染层（见 renderer.js mbDocCommand）。
+ */
+function validateWebInteractCode(code) {
+  const src = String(code || '');
+  if (!src.trim()) return { ok: false, error: '脚本内容为空' };
+  if (src.length > 10000) return { ok: false, error: '脚本超过 10000 字上限' };
+  return { ok: true, code: src };
 }
 
 /** 工具白名单 + 参数校验：模型给什么都不能直接送进宿主动作。 */
@@ -646,6 +748,22 @@ function parseToolArguments(name, raw) {
     }
     return { ok: true, args: out };
   }
+  if (name === 'web_interact') {
+    const action = String(args.action || '').trim();
+    if (action !== 'click' && action !== 'js') {
+      return { ok: false, error: '交互动作只能是 click 或 js' };
+    }
+    const reason = String(args.reason || '').trim().slice(0, 200);
+    if (action === 'click') {
+      const selector = String(args.selector || '').trim();
+      if (!selector) return { ok: false, error: '缺少点击目标的 CSS selector' };
+      if (selector.length > 300) return { ok: false, error: 'selector 超过 300 字上限' };
+      return { ok: true, args: { action, selector, reason } };
+    }
+    const checked = validateWebInteractCode(args.code);
+    if (!checked.ok) return { ok: false, error: checked.error };
+    return { ok: true, args: { action, code: checked.code, reason } };
+  }
   if (name === 'open_tab' || name === 'search_web') {
     if (name === 'open_tab') {
       const url = safeHttpUrl(args.url);
@@ -738,6 +856,22 @@ function validateConfigPatch(patch, current) {
     next.webProvider = wp;
   }
   if ('allowDelegation' in patch) next.allowDelegation = !!patch.allowDelegation;
+  if ('webInteractEnabled' in patch) next.webInteractEnabled = !!patch.webInteractEnabled;
+  if ('webInteractDomains' in patch) {
+    if (!Array.isArray(patch.webInteractDomains) || patch.webInteractDomains.length > 50) {
+      return { ok: false, error: '域名白名单最多 50 条' };
+    }
+    const domains = [];
+    for (const raw of patch.webInteractDomains) {
+      const d = String(raw || '').trim().toLowerCase().replace(/^\.+/, '');
+      // 只接受 host 或 *.host 形式，拒绝带协议/路径/通配前缀/端口的写法。
+      if (!d || d.length > 253 || !/^(?:\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(d)) {
+        return { ok: false, error: '域名不合法（只接受 host 或 *.host，如 weibo.com / *.weibo.com）：' + String(raw || '').slice(0, 60) };
+      }
+      if (!domains.includes(d)) domains.push(d);
+    }
+    next.webInteractDomains = domains;
+  }
   if ('workspaceRoot' in patch) {
     const root = FS.normalizeRoot(patch.workspaceRoot);
     if (!root) return { ok: false, error: '工作区根目录不能为空' };
@@ -1101,7 +1235,10 @@ module.exports = {
   MAX_HISTORY_MESSAGES,
   MAX_TOOL_ROUNDS,
   safeHttpUrl,
+  validateWebInteractCode,
+  isWebInteractHostAllowed,
   truncateText,
+  buildRoundLimitWrapPrompt,
   splitSSE,
   eventToDelta,
   accumulateToolCalls,

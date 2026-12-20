@@ -108,8 +108,34 @@ CORE.workspaceRoot = () => WS;
     CORE.workspaceRoot = origRoot;
     try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }
+  // ---- 历史裁剪：只裁发给模型的副本，绝不改落盘数据 ----
+  const P = require('./agent-protocol.js');
+  const LIMIT = P.MAX_HISTORY_MESSAGES;
+  // 构造 LIMIT+10 条：每轮 user + assistant，切口必须落在 user 上
+  const longMsgs = [];
+  for (let i = 0; i < LIMIT + 5; i++) {
+    longMsgs.push({ role: 'user', content: '第' + i + '轮' });
+    longMsgs.push({ role: 'assistant', content: '回答' + i });
+  }
+  const snapshot = JSON.stringify(longMsgs);
+  const trimmed = CORE.trimMessagesForModel(longMsgs);
+  assert.equal(JSON.stringify(longMsgs), snapshot, '裁剪不得修改原数组（落盘数据）');
+  assert.equal(trimmed.length <= LIMIT, true, '裁剪结果不超过上限');
+  assert.equal(trimmed.length >= LIMIT - 1, true, '裁剪只去掉超出的部分');
+  assert.equal(trimmed[0].role, 'user', '切口必须落在 user 轮次起点');
+  assert.equal(trimmed[trimmed.length - 1].content, '回答' + (LIMIT + 4));
+  // 未超限：返回副本、内容一致、但不共用引用
+  const short = [{ role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }];
+  const shortOut = CORE.trimMessagesForModel(short);
+  assert.equal(JSON.stringify(shortOut), JSON.stringify(short));
+  assert.notEqual(shortOut, short, '未超限也应返回副本');
+  // 兼容导出 trimHistory：同样不改入参
+  const compat = CORE.trimHistory({ messages: longMsgs });
+  assert.equal(JSON.stringify(longMsgs), snapshot, 'trimHistory 兼容层不得改入参');
+  assert.equal(compat.length <= LIMIT, true);
+
   console.log('test-agent-artifacts: ALL PASS (' + [
-    'resolve', 'extract', 'collect', 'dedupe', 'sort', 'read', 'whitelist'
+    'resolve', 'extract', 'collect', 'dedupe', 'sort', 'read', 'whitelist', 'history-trim'
   ].join(', ') + ')');
 })().catch((e) => {
   console.error(e);

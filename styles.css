@@ -1348,6 +1348,9 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-note { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); }
 .ag-note.error { color: var(--danger); }
 .ag-note.muted { opacity: 0.8; }
+/* 历史对话按需加载更早消息的按钮 */
+.ag-load-older { align-self: center; margin: 4px 0; padding: 4px 10px; font-size: 11px; cursor: pointer; color: var(--accent); background: var(--surface-bg); border: 1px solid var(--surface-border); border-radius: 5px; }
+.ag-load-older:hover { border-color: var(--accent); }
 
 /* 对话里列出的执行产物：文件名按钮，点击在右侧产物面板打开预览 */
 .ag-artifact-row { display: flex; }

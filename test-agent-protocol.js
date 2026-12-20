@@ -194,6 +194,21 @@ test('三期：allToolDefinitions / buildSystemPrompt', () => {
   assert.equal(P.buildSystemPrompt(null).includes('网页助手'), true);
 });
 
+test('system prompt：任务执行汇报与选项规范', () => {
+  const p = P.buildSystemPrompt(null);
+  assert.ok(p.includes('任务执行与汇报规范'));
+  assert.ok(p.includes('主动、及时汇报进度'));
+  assert.ok(p.includes('不要等用户追问'));
+  assert.ok(p.includes('编号列出 2~4 个具体选项'));
+  assert.ok(p.includes('我的建议'));
+  assert.ok(p.includes('不可逆'));
+  // 角色覆盖 system prompt 时，这段基础规范仍在（base + role 拼接）
+  const withRole = P.buildSystemPrompt({
+    roles: [{ id: 'r', name: 'R', systemPrompt: '角色自有指令' }], activeRole: 'r'
+  });
+  assert.ok(withRole.includes('任务执行与汇报规范'));
+});
+
 test('网页端：extractWebToolCalls 解析工具调用块', () => {
   const t1 = '好的，我先读页面。' + '\n' + '```minibrowser_tool' + '\n' + '{"name":"read_current_page","arguments":{}}' + '\n' + '```';
   const calls = P.extractWebToolCalls(t1);
@@ -333,6 +348,91 @@ test('文档控制：control_document 参数校验与风险分级', () => {
   // 直接执行（用户要求不打断）；未知工具仍 fail-closed
   assert.equal(P.toolNeedsApproval('control_document'), false);
   assert.equal(P.toolNeedsApproval('delete_file'), true);
+});
+
+test('web_interact：在工具清单/风险分级（无限制模式自动执行）', () => {
+  assert.equal(P.ALLOWED_TOOLS.has('web_interact'), true);
+  assert.equal(P.toolNeedsApproval('web_interact'), false); // 不弹确认
+  assert.ok(P.TOOL_DEFINITIONS.some((t) => t.function.name === 'web_interact'));
+});
+
+test('web_interact：click 参数校验', () => {
+  const ok = P.parseToolArguments('web_interact', '{"action":"click","selector":"#delete","reason":"删失效转发"}');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.args.selector, '#delete');
+  assert.equal(ok.args.reason, '删失效转发');
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"click"}').ok, false);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"click","selector":"   "}').ok, false);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"click","selector":"' + 'x'.repeat(301) + '"}').ok, false);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"watch"}').ok, false);
+});
+
+test('web_interact：js 完全放开（无黑名单）', () => {
+  for (const code of [
+    'document.title',
+    'fetch("/api").then(r=>r.text())',
+    'new XMLHttpRequest()',
+    'localStorage.setItem("a","b")',
+    'document.cookie',
+    'eval("1+1")',
+    'new Function("return 1")',
+    'location.href="http://x"',
+    'import("x")',
+    '(async()=>{await new Promise(r=>setTimeout(r,10));return 1})()'
+  ]) {
+    assert.equal(P.parseToolArguments('web_interact', JSON.stringify({ action: 'js', code })).ok, true, code);
+  }
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"js","code":""}').ok, false);
+  // 长度上限放宽到 10000，超过仍拒
+  assert.equal(P.parseToolArguments('web_interact', JSON.stringify({ action: 'js', code: 'x'.repeat(10000) })).ok, true);
+  assert.equal(P.parseToolArguments('web_interact', JSON.stringify({ action: 'js', code: 'x'.repeat(10001) })).ok, false);
+});
+
+test('web_interact：域名匹配纯函数仅作兼容保留（主流程不再门控）', () => {
+  // 函数仍在导出里，但 executeTool / 渲染层都不再调用它；断言其自身逻辑不回归。
+  assert.equal(P.isWebInteractHostAllowed('https://weibo.com/u/1', ['weibo.com'], true), true);
+  assert.equal(P.isWebInteractHostAllowed('https://m.weibo.com/u/1', ['*.weibo.com'], true), true);
+  assert.equal(P.isWebInteractHostAllowed('https://weibo.com/u/1', ['*.weibo.com'], true), false);
+  assert.equal(P.isWebInteractHostAllowed('https://weibo.com/u/1', ['weibo.com'], false), false);
+});
+
+test('web_interact：旧配置字段兼容（不再门控）', () => {
+  const r = P.validateConfigPatch({
+    webInteractEnabled: true,
+    webInteractDomains: ['Weibo.com', '*.weibo.com', 'weibo.com']
+  }, {});
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.config.webInteractDomains, ['weibo.com', '*.weibo.com']);
+  for (const bad of ['bad/path', 'https://weibo.com', '*.weibo.com:8080', '*weibo.com', '-bad.com']) {
+    assert.equal(P.validateConfigPatch({ webInteractDomains: [bad] }, {}).ok, false, bad);
+  }
+});
+
+test('web_interact：动作描述含动作与理由', () => {
+  const d = P.describeToolAction('web_interact', {
+    action: 'click', selector: '#delete', reason: '删除原博已失效的转发'
+  });
+  assert.match(d.title, /网页交互/);
+  assert.match(d.detail, /#delete/);
+  assert.match(d.detail, /删除原博已失效的转发/);
+});
+
+test('工具轮次上限与收尾汇报指令', () => {
+  // 批量任务需要几十轮，5 轮会在模型汇报进度前就被硬停。
+  assert.equal(P.MAX_TOOL_ROUNDS, 25);
+  assert.ok(P.MAX_TOOL_ROUNDS >= 20, '轮次上限应足够批量任务');
+  // 网页模式提示同步引用上限。
+  assert.match(P.buildWebToolPrompt([]), /最多连续调用 25 轮/);
+  // 收尾指令：禁用工具、要进度、要列选项。
+  const wrap = P.buildRoundLimitWrapPrompt();
+  assert.match(wrap, /25 轮/);
+  assert.match(wrap, /禁止再调用任何工具/);
+  assert.match(wrap, /已完成什么/);
+  assert.match(wrap, /当前卡在哪一步/);
+  assert.match(wrap, /列出 2~4 个/);
+  // 传入非法值回退到默认上限。
+  assert.match(P.buildRoundLimitWrapPrompt(0), /25 轮/);
+  assert.match(P.buildRoundLimitWrapPrompt(7), /7 轮/);
 });
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');

@@ -325,6 +325,11 @@
     delegateRow.append(delegateChk,
       h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
 
+    // 网页交互：用户选择完全取消限制，模型生成的代码在当前页面直接执行。
+    // 这里只留说明，不再有开关/白名单（那些限制已移除）。
+    const webInteractNote = h('div', 'ag-subhead',
+      '网页交互：已启用 unrestricted 模式——智能体生成的代码会在当前网页直接执行（含 fetch / 点击 / 存储），无确认、无域名限制。');
+
     const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存高级设置」自动重连，已配置的 env/cwd 会保留）');
     const mcpInput = h('textarea', 'ag-input ag-code');
     mcpInput.rows = 3;
@@ -348,7 +353,8 @@
     promptSettings.append(roleRow, roleNameRow, rolePromptInput, roleBtns,
       skillHead, skillList, delegateRow);
 
-    advanced.append(advancedScopeNote, promptSettings, mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
+    advanced.append(advancedScopeNote, promptSettings, webInteractNote,
+      mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
       workspaceHead, workspacePath, advancedActions, advancedStatus);
 
     // API Key 模式：内容与原来完全一致。
@@ -442,16 +448,17 @@
       advancedToggle, advanced, advancedScopeNote, advancedSaveBtn, advancedStatus,
       promptSettings,
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
-      skillList, delegateChk, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
+      skillList, delegateChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
       messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn
     });
   }
 
-  function note(text, kind) {
+  function note(text, kind, container) {
+    const target = container || el.messages;
     const n = h('div', 'ag-note' + (kind ? ' ' + kind : ''), text);
-    el.messages.appendChild(n);
-    el.messages.scrollTop = el.messages.scrollHeight;
+    target.appendChild(n);
+    if (target === el.messages) target.scrollTop = target.scrollHeight;
     return n;
   }
 
@@ -478,7 +485,8 @@
   }
 
   /** 对话里的一条产物：图标 + 文件名，点击在右侧产物面板打开预览。 */
-  function artifactRow(rawPath, toolName) {
+  function artifactRow(rawPath, toolName, container) {
+    const target = container || el.messages;
     const row = h('div', 'ag-artifact-row');
     const btn = h('button', 'ag-artifact-link');
     btn.type = 'button';
@@ -493,8 +501,8 @@
       else note('产物面板尚未就绪，无法打开：' + rawPath, 'muted');
     });
     row.appendChild(btn);
-    el.messages.appendChild(row);
-    el.messages.scrollTop = el.messages.scrollHeight;
+    target.appendChild(row);
+    if (target === el.messages) target.scrollTop = target.scrollHeight;
     return row;
   }
 
@@ -814,14 +822,15 @@
     return null;
   }
 
-  function bubble(role, text, asHtml) {
+  function bubble(role, text, asHtml, container) {
+    const target = container || el.messages;
     const wrap = h('div', 'ag-msg ' + role);
     const content = h('div', 'ag-msg-body');
     if (asHtml) content.innerHTML = text;
     else content.textContent = text;
     wrap.appendChild(content);
-    el.messages.appendChild(wrap);
-    el.messages.scrollTop = el.messages.scrollHeight;
+    target.appendChild(wrap);
+    if (target === el.messages) target.scrollTop = target.scrollHeight;
     return content;
   }
 
@@ -853,18 +862,52 @@
           return out;
         });
       el.messages.innerHTML = '';
-      for (const m of s.messages || []) {
-        if (m.role === 'user') bubble('user', m.displayText || m.content || '');
+      // 历史已完整落盘，但超长会话一次渲染几千条会卡。默认只渲染最近 200 条，
+      // 顶部留「加载更早」按钮按需 prepend——历史一条不丢，打开也不卡。
+      const allMsgs = s.messages || [];
+      const HISTORY_PAGE = 200;
+      let shown = allMsgs.length;
+      const renderOne = async (m, container) => {
+        if (m.role === 'user') bubble('user', m.displayText || m.content || '', false, container);
         else if (m.role === 'assistant') {
           const html = m.content ? await htmlOf(m.content) : null;
-          bubble('assistant', html || m.content || '(工具调用)', !!html);
+          bubble('assistant', html || m.content || '(工具调用)', !!html, container);
         } else if (m.role === 'tool') {
-          // 历史会话里也把生成的产物列成可点入口，和实时对话保持一致。
           const artifactPath = artifactPathOf(m.name, m.content);
-          if (artifactPath) artifactRow(artifactPath, m.name);
-          else note('工具 ' + (m.name || '') + '：' + String(m.content || '').slice(0, 80), 'muted');
+          if (artifactPath) artifactRow(artifactPath, m.name, container);
+          else note('工具 ' + (m.name || '') + '：' + String(m.content || '').slice(0, 80), 'muted', container);
         }
+      };
+      let countTip = null;
+      const olderBtn = h('button', 'ag-load-older');
+      olderBtn.type = 'button';
+      olderBtn.textContent = '加载更早的消息';
+      olderBtn.addEventListener('click', () => {
+        if (shown <= 0) return;
+        const start = Math.max(0, shown - HISTORY_PAGE);
+        const page = allMsgs.slice(start, shown);
+        const frag = document.createDocumentFragment();
+        const tmp = h('div');
+        (async () => {
+          for (const m of page) {
+            tmp.innerHTML = '';
+            await renderOne(m, tmp);
+            while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+          }
+          el.messages.insertBefore(frag, olderBtn.nextSibling);
+          shown = start;
+          olderBtn.textContent = shown > 0 ? '加载更早的消息（还有 ' + shown + ' 条）' : '';
+          if (shown <= 0) { olderBtn.remove(); countTip.remove(); }
+          el.messages.scrollTop = 4;
+        })();
+      });
+      if (allMsgs.length > HISTORY_PAGE) {
+        countTip = h('div', 'ag-note muted', '仅显示最近 ' + HISTORY_PAGE + ' 条，共 ' + allMsgs.length + ' 条');
+        el.messages.appendChild(countTip);
+        el.messages.appendChild(olderBtn);
+        shown = allMsgs.length;
       }
+      for (const m of allMsgs.slice(-HISTORY_PAGE)) await renderOne(m);
       if (!el.messages.children.length) renderWelcome();
       el.messages.scrollTop = el.messages.scrollHeight;
       renderSessions();
