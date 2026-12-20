@@ -2106,7 +2106,9 @@ function wireWebview(tab) {
         pushZoomToPdfToolbar(wv, currentZoomPercent(tab));
         return;
       }
-      mbDocCommand(tbArgs).catch(() => { /* 调度器内部已兜底 */ });
+      // 传入按钮所属标签：并排视图里 PDF 工具栏可能来自非活动标签，
+      // 缩放要落到那个标签，而不是当前活动标签。
+      mbDocCommand(tbArgs, tab).catch(() => { /* 调度器内部已兜底 */ });
       return;
     }
     if (e.channel === 'mb-shortcut') {
@@ -5130,9 +5132,19 @@ function currentZoomPercent(tab) {
   return zoomPercent(t ? t.zoomLevel || 0 : 0);
 }
 
-/** 按百分比设置缩放。 */
+/** 按百分比设置缩放（作用于当前活动标签）。 */
 function setZoomPercent(pct) {
-  const t = activeTab();
+  setZoomPercentFor(activeTab(), pct);
+}
+
+/**
+ * 按百分比设置某个标签的缩放。
+ *
+ * PDF 工具栏渲染在 guest 里，点击不会冒泡到宿主，捕获阶段「点哪列哪列变活动」
+ * 不生效——并排视图里点非活动标签的缩放按钮时，缩放必须落到**按钮所属那个
+ * 标签**，否则会变成「点了 A 的按钮，B 的页面变了」。
+ */
+function setZoomPercentFor(t, pct) {
   if (!t) return;
   t.zoomLevel = levelForPercent(pct);
   applyZoomToTab(t);
@@ -7640,7 +7652,7 @@ function pushZoomToPdfToolbar(wv, pct) {
  * PDF 工具栏按钮（webview-preload 中继的 mb-pdf-toolbar-cmd）。
  * 返回结构化结果，模型靠它向用户如实反馈。
  */
-async function mbDocCommand(args) {
+async function mbDocCommand(args, ownerTab) {
   const action = String(args && args.action || '');
   const tab = activeTab();
   const wv = activeWebview();
@@ -7648,7 +7660,8 @@ async function mbDocCommand(args) {
 
   if (action === 'zoom') {
     const pct = Math.max(30, Math.min(300, Math.floor(Number(args.percent) || 100)));
-    setZoomPercent(pct);
+    // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。
+    setZoomPercentFor(ownerTab || tab, pct);
     return { ok: true, percent: pct, note: '已缩放到 ' + pct + '%' };
   }
   if (action === 'find') {

@@ -12,7 +12,9 @@
  *  6. 目录面板：无原生目录的 PDF 显示空态；带目录的 PDF（手工构造，
  *     含 UTF-16BE 中文标题 + ASCII 标题 + 嵌套层级）能解析出条目、
  *     点击跳页、高亮当前章；且开合面板不改变 document.body.textContent
- *     （标注锚点是字符偏移，文本流必须保持干净）。
+ *     （标注锚点是字符偏移，文本流必须保持干净）；
+ *  7. 「适应宽度」按钮：在查找框左侧、纯图标无文本节点；点击派发 zoom 命令；
+ *     百分比换算在 100% 与放大 200% 两种状态下都能把页面算回「铺满宽度」。
  *
  * 运行：electron --disable-gpu --no-sandbox diag-pdf-viewer.js
  * 结果：%TEMP%/mb-pdf-viewer-diag/result.json
@@ -48,6 +50,10 @@ const result = {
   bookmarkAnchor: null,
   outlineEmpty: null,
   outline: null,
+  fitWidth: null,
+  fitWidthPct100: null,
+  fitWidthPctZoomed: null,
+  fitWidthCmd: null,
   docKeyOk: false,
   bookKeyOk: false,
   urlHelpers: null,
@@ -211,6 +217,63 @@ app.whenReady().then(async () => {
         docKey: LD.docKeyOf(wv.getURL()),
         bodyHasOnlyPdfText: true
       };
+    })()`);
+
+    // ---- 「适应宽度」按钮（查找框左侧）----
+    result.fitWidth = await guest.executeJavaScript(`(() => {
+      const btn = document.getElementById('mbTbFitWidth');
+      const find = document.getElementById('mbTbFind');
+      const out = { exists: false, leftOfFind: false, inToolbar: false, text: 'x', label: '' };
+      if (!btn || !find) return out;
+      out.exists = true;
+      out.inToolbar = !!(btn.parentElement && btn.parentElement.id === 'mbPdfToolbar');
+      out.label = btn.getAttribute('aria-label') || '';
+      // 纯图标按钮：不得贡献任何文本节点（标注锚点是字符偏移）
+      out.text = btn.textContent;
+      const b = btn.getBoundingClientRect();
+      const f = find.getBoundingClientRect();
+      out.leftOfFind = b.right <= f.left + 1;
+      out.btnLeft = Math.round(b.left);
+      out.findLeft = Math.round(f.left);
+      return out;
+    })()`);
+
+    // 100% 状态下：页面本就是按宽度铺满的，适应宽度应算回 ~100%
+    result.fitWidthPct100 = await guest.executeJavaScript(
+      '(async () => await window.__mbPdfViewer.fitWidthPercent())()'
+    );
+
+    // 放大到 200% 再算：布局视口随缩放变窄，公式要跟着换算，结果仍应与 100% 时一致
+    try { guest.setZoomLevel(Math.log(2) / Math.log(1.2)); } catch (_) { /* ignore */ }
+    await sleep(600);
+    // 宿主在缩放变化后会把新百分比推给阅读器（mb-pdf-zoom），这里模拟同一动作
+    await guest.executeJavaScript(
+      "window.dispatchEvent(new CustomEvent('mb-pdf-zoom', { detail: { percent: 200 } })); true"
+    );
+    await sleep(200);
+    result.fitWidthPctZoomed = await guest.executeJavaScript(
+      '(async () => await window.__mbPdfViewer.fitWidthPercent())()'
+    );
+    result.fitWidthClientZoomed = await guest.executeJavaScript(
+      'document.documentElement.clientWidth'
+    );
+    try { guest.setZoomLevel(0); } catch (_) { /* ignore */ }
+    await sleep(400);
+    await guest.executeJavaScript(
+      "window.dispatchEvent(new CustomEvent('mb-pdf-zoom', { detail: { percent: 100 } })); true"
+    );
+    await sleep(200);
+
+    // 点击按钮 → 应派发 zoom 命令（宿主据此缩放到铺满宽度）
+    result.fitWidthCmd = await guest.executeJavaScript(`(async () => {
+      let captured = null;
+      const h = (e) => { if (e.detail && e.detail.args) captured = e.detail.args; };
+      window.addEventListener('mb-pdf-toolbar-cmd', h);
+      const btn = document.getElementById('mbTbFitWidth');
+      if (btn) btn.click();
+      await new Promise((r) => setTimeout(r, 500));
+      window.removeEventListener('mb-pdf-toolbar-cmd', h);
+      return captured;
     })()`);
 
     // 划词 → 工具栏 → 高亮
@@ -433,6 +496,15 @@ app.whenReady().then(async () => {
       result.outline.itemsExpanded[1].page === 2 && result.outline.itemsExpanded[1].level === 2 &&
       result.outline.jumpedPage === 2 &&
       result.outline.activeTitle === '第二章 价格机制' &&
+      // 「适应宽度」：按钮在查找框左侧、无文本节点、点击派发 zoom，
+      // 且百分比换算在 100% / 放大 200% 下都算回铺满宽度
+      result.fitWidth && result.fitWidth.exists === true &&
+      result.fitWidth.inToolbar === true && result.fitWidth.leftOfFind === true &&
+      result.fitWidth.text === '' && /适应宽度/.test(result.fitWidth.label || '') &&
+      Math.abs(Number(result.fitWidthPct100) - 100) <= 3 &&
+      Math.abs(Number(result.fitWidthPctZoomed) - Number(result.fitWidthPct100)) <= 1 &&
+      result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' &&
+      Math.abs(Number(result.fitWidthCmd.percent) - 100) <= 2 &&
       result.errors.length === 0);
     save();
     console.log('DIAG_PDF_VIEWER ' + JSON.stringify(result));

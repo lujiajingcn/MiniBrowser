@@ -31,6 +31,7 @@
   const tbTotalEl = tbEl ? tbEl.querySelector('.tb-total') : null;
   const tbZoomLabel = document.getElementById('mbTbZoomLabel');
   const tbFindInput = document.getElementById('mbTbFind');
+  const tbFitWidthBtn = document.getElementById('mbTbFitWidth');
   const lib = window.pdfjsLib;
 
   let pdfDoc = null;
@@ -181,6 +182,35 @@
     return Math.max(30, tbZoomPct - 10);
   }
 
+  /**
+   * 「适应宽度」：让页面宽度撑满阅读区宽度。
+   *
+   * 实现走**宿主缩放**（webview.setZoomLevel），而不是改阅读器内部 scale
+   * 重建页面：文本层的 --scale-factor 必须与画布 scale 一致，重建文本层在
+   * 书级 PDF 上要几分钟，还会动到标注锚点依赖的字符偏移；浏览器级缩放把
+   * 画布与文本层一起等比放大，两者始终对齐，且是即时的。
+   *
+   * 推导（当前态记 Z = 当前缩放倍数 = 宿主百分比 / 100）：
+   *   Wd = 阅读区设备像素宽 = clientWidth * Z（Chromium 页面缩放会改布局视口），
+   *   P  = 页面 CSS 宽（= 首页宽 * 布局缩放 scale；窗口变化后不再改变）。
+   * 目标态要求「页面 CSS 宽 = 视口 CSS 宽 - 边距」（与打开时 fitScale 同一边距）：
+   *   P = Wd / Z' - 边距  →  Z' = Wd / (P + 边距)。
+   * 换算成百分比：pct' = pct * clientWidth / (P + 边距)。
+   */
+  const TB_FIT_MARGIN = 36;
+
+  async function fitWidthPercent() {
+    const entry = pages[0];
+    if (!pdfDoc || !entry || !entry.el) return null;
+    // 页面实际 CSS 宽度（.page 元素宽度 = 画布宽度，最贴近渲染值）
+    const pageCssWidth = entry.el.offsetWidth;
+    if (!pageCssWidth) return null;
+    const clientW = document.documentElement.clientWidth || 900;
+    const pct = tbZoomPct || 100;
+    const next = Math.round(pct * clientW / (pageCssWidth + TB_FIT_MARGIN));
+    return Math.max(30, Math.min(300, next));
+  }
+
   function jumpToInputPage() {
     if (!tbPageInput) return;
     const n = parseInt(tbPageInput.value, 10);
@@ -198,6 +228,14 @@
     onBtn('mbTbPrev', () => goToPage(currentPage - 1));
     onBtn('mbTbNext', () => goToPage(currentPage + 1));
     onBtn('mbTbZoomOut', () => sendToolbarCmd('zoom', { percent: nextZoomPct(-1) }));
+    // 「适应宽度」：算出撑满宽度所需的百分比，交给宿主按该比例缩放。
+    if (tbFitWidthBtn) {
+      tbFitWidthBtn.addEventListener('click', async () => {
+        const pct = await fitWidthPercent();
+        if (pct == null) return;
+        sendToolbarCmd('zoom', { percent: pct });
+      });
+    }
     onBtn('mbTbZoomIn', () => sendToolbarCmd('zoom', { percent: nextZoomPct(1) }));
     onBtn('mbTbOpen', () => sendToolbarCmd('open_file_dialog', {}));
     if (tbPageInput) {
@@ -666,6 +704,8 @@
     },
     goToPage,
     // 宿主推送缩放百分比（更新工具栏标签）；不存在时宿主的推送脚本会跳过。
-    setZoomPercent: setToolbarZoom
+    setZoomPercent: setToolbarZoom,
+    // 「适应宽度」所需的缩放百分比：只算不改，实际缩放仍由宿主执行。
+    fitWidthPercent
   };
 })();
