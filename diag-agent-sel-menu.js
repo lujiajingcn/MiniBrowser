@@ -1,0 +1,191 @@
+'use strict';
+/**
+ * 诊断：智能体对话消息内选中文本后的浮动菜单（复制 / 添加到对话）。
+ *
+ * 覆盖：
+ *  1. 在 .ag-msg-body 内选中文字 → 浮动菜单出现，含「复制」「添加到对话」两项；
+ *  2. 菜单定位在视口内、贴近选区；
+ *  3. 点「复制」→ 文本写入剪贴板（stub 记录）、菜单收起、toast 提示；
+ *  4. 点「添加到对话」→ 上下文提示条出现且含选中文字、菜单收起；
+ *  5. 在菜单外部点击 → 菜单收起；
+ *  6. 选区落在对话正文之外（如输入框）→ 菜单不弹出。
+ *
+ * 用法：env -u ELECTRON_RUN_AS_NODE electron.exe diag-agent-sel-menu.js
+ * 结果写入 %TEMP%\mb-diag-agent-sel-menu.json
+ */
+const { app, BrowserWindow } = require('electron');
+const { setupAgent } = require('./agent-core');
+setupAgent();
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+
+const UD = path.join(os.tmpdir(), 'mb-diag-selmenu-' + process.pid);
+const OUT = path.join(os.tmpdir(), 'mb-diag-agent-sel-menu.json');
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+function finish(o) {
+  try { fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) {}
+  console.log('DIAG_SEL_MENU ' + JSON.stringify(o.fails || []));
+  setTimeout(() => app.exit(0), 300);
+}
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 120000);
+
+async function main() {
+  app.setPath('userData', UD);
+  const win = new BrowserWindow({
+    width: 1200, height: 800, show: false,
+    webPreferences: {
+      webviewTag: true,
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  await win.webContents.loadFile(path.join(__dirname, 'index.html'));
+  await wait(1500);
+
+  const out = { cases: [], fails: [], __jsErrors: [] };
+  const rawJs = (code) => win.webContents.executeJavaScript(code);
+  // 包装：渲染层抛错时记录并继续，避免整个诊断中断、便于定位是哪一步失败。
+  const js = async (code) => {
+    try { return await rawJs(code); }
+    catch (e) { out.__jsErrors.push(String(e && e.message || e)); return { __err: String(e && e.message || e) }; }
+  };
+  const check = (name, cond, detail) => {
+    out.cases.push({ name, ok: !!cond, detail });
+    if (!cond) out.fails.push(name + (detail ? ' :: ' + detail : ''));
+  };
+
+  // 造一条助手消息，选中其中一段文字。同时 stub 剪贴板写入以便验证。
+  await js(`(function(){
+    var box = document.querySelector('#sidebar-body .ag-messages');
+    var wrap = document.createElement('div');
+    wrap.className = 'ag-msg assistant';
+    var body = document.createElement('div');
+    body.className = 'ag-msg-body';
+    body.id = 'diag-msg-body';
+    body.textContent = '这是一段用于诊断的回复文本，需要选中其中一部分。';
+    wrap.appendChild(body);
+    box.appendChild(wrap);
+    window.__copied = '';
+    try { Object.defineProperty(navigator, 'clipboard', { value: { writeText: function(t){ window.__copied = t; return Promise.resolve(); } }, configurable: true }); } catch(e) {}
+    return true;
+  })()`);
+
+  // 选中文本节点的一部分，并在消息容器上派发 mouseup。
+  const selectAndFire = await js(`(function(){
+    var body = document.getElementById('diag-msg-body');
+    if (!body) return false;
+    var node = body.firstChild;
+    var range = document.createRange();
+    range.setStart(node, 0);
+    range.setEnd(node, 6); // "这是一段用于"
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  check('选中并触发 mouseup', selectAndFire === true, String(selectAndFire));
+  await wait(80); // 等 setTimeout(showSelMenu,0)
+
+  const menuState = await js(`(function(){
+    var m = document.querySelector('.ag-sel-menu');
+    if (!m) return { exists:false };
+    var r = m.getBoundingClientRect();
+    return {
+      exists: true,
+      hidden: m.classList.contains('hidden'),
+      text: m.textContent.replace(/\\s+/g,' ').trim(),
+      left: Math.round(r.left), top: Math.round(r.top), right: Math.round(r.right), bottom: Math.round(r.bottom),
+      vw: window.innerWidth, vh: window.innerHeight
+    };
+  })()`);
+  check('菜单存在且已显示', menuState.exists && !menuState.hidden, JSON.stringify(menuState));
+  check('菜单含「复制」与「添加到对话」',
+    /复制/.test(menuState.text || '') && /添加到对话/.test(menuState.text || ''), menuState.text);
+  check('菜单定位在视口内',
+    menuState.left >= 0 && menuState.top >= 0 && menuState.right <= menuState.vw && menuState.bottom <= menuState.vh,
+    JSON.stringify(menuState));
+
+  // 点「复制」
+  await js(`(function(){ document.querySelectorAll('.ag-sel-item')[0].click(); return true; })()`);
+  await wait(80);
+  const afterCopy = await js(`(function(){
+    return {
+      copied: window.__copied || '',
+      menuHidden: document.querySelector('.ag-sel-menu').classList.contains('hidden'),
+      toast: document.querySelector('.ag-sel-toast') ? document.querySelector('.ag-sel-toast').textContent : '',
+      toastHidden: document.querySelector('.ag-sel-toast') ? document.querySelector('.ag-sel-toast').classList.contains('hidden') : true
+    };
+  })()`);
+  check('点复制写入剪贴板', afterCopy.copied === '这是一段用于', JSON.stringify(afterCopy));
+  check('复制后菜单收起', afterCopy.menuHidden === true, JSON.stringify(afterCopy));
+  check('复制后 toast 提示出现', afterCopy.toast === '已复制' && afterCopy.toastHidden === false, JSON.stringify(afterCopy));
+
+  // 再次选中，点「添加到对话」
+  await js(`(function(){
+    var body = document.getElementById('diag-msg-body');
+    var node = body.firstChild;
+    var range = document.createRange();
+    range.setStart(node, 0); range.setEnd(node, 6);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(80);
+  await js(`(function(){ document.querySelectorAll('.ag-sel-item')[1].click(); return true; })()`);
+  await wait(80);
+  const afterAdd = await js(`(function(){
+    var c = document.querySelector('#sidebar-body .ag-context');
+    return {
+      ctxHidden: c ? c.classList.contains('hidden') : true,
+      ctxText: c ? c.textContent : '',
+      menuHidden: document.querySelector('.ag-sel-menu').classList.contains('hidden')
+    };
+  })()`);
+  check('添加到对话后上下文条显示且含选中文字',
+    afterAdd.ctxHidden === false && /这是一段用于/.test(afterAdd.ctxText || ''), JSON.stringify(afterAdd));
+  check('添加后菜单收起', afterAdd.menuHidden === true, JSON.stringify(afterAdd));
+
+  // 菜单外点击收起
+  await js(`(function(){
+    var body = document.getElementById('diag-msg-body');
+    var node = body.firstChild;
+    var range = document.createRange(); range.setStart(node,0); range.setEnd(node,6);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(80);
+  await js(`(function(){ document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); return true; })()`);
+  await wait(60);
+  const afterOutside = await js(`document.querySelector('.ag-sel-menu').classList.contains('hidden')`);
+  check('菜单外点击收起', afterOutside === true, String(afterOutside));
+
+  // 选区落在输入框（非 .ag-msg-body）→ 不弹菜单
+  const outsideSel = await js(`(function(){
+    // 输入框不在 .ag-msg-body 内：用它的文本节点造一个选区，验证菜单不弹。
+    var input = document.querySelector('#sidebar-body .ag-input') || document.querySelector('.ag-input');
+    if (!input) return 'no-input';
+    var node = input.firstChild;
+    if (!node || node.nodeType !== 3) {
+      // textarea 等无子文本节点的输入框：清空选区后直接触发，菜单应保持隐藏。
+      window.getSelection().removeAllRanges();
+      document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      return 'no-text-node';
+    }
+    var range = document.createRange();
+    range.setStart(node, 0); range.setEnd(node, Math.min(1, node.textContent.length));
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(80);
+  const afterOutsideSel = await js(`document.querySelector('.ag-sel-menu').classList.contains('hidden')`);
+  check('非消息正文选区不弹菜单', afterOutsideSel === true, String(outsideSel) + '/' + String(afterOutsideSel));
+
+  finish(out);
+}
+app.whenReady().then(() => main()).catch((e) => finish({ error: String(e && e.stack || e), fails: ['exception'] }));

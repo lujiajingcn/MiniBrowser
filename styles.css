@@ -1352,6 +1352,27 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-load-older { align-self: center; margin: 4px 0; padding: 4px 10px; font-size: 11px; cursor: pointer; color: var(--accent); background: var(--surface-bg); border: 1px solid var(--surface-border); border-radius: 5px; }
 .ag-load-older:hover { border-color: var(--accent); }
 
+/* 对话消息内选中文本后的浮动菜单（挂 body，fixed 定位）。
+   注意：本工程 .hidden 只在 .ag-root 作用域内生效，菜单/提示在 body 下，需单独定义 .hidden。 */
+.ag-sel-menu {
+  position: fixed; z-index: 10000; display: flex; align-items: center; gap: 2px;
+  padding: 3px; background: var(--surface-bg); border: 1px solid var(--surface-border);
+  border-radius: 6px; box-shadow: 0 4px 14px var(--surface-shadow, rgba(0,0,0,.35));
+}
+.ag-sel-menu.hidden { display: none !important; }
+.ag-sel-item {
+  padding: 5px 10px; font-size: 12px; line-height: 1; white-space: nowrap; cursor: pointer;
+  color: var(--fg-app); background: transparent; border: 0; border-radius: 4px;
+}
+.ag-sel-item:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+.ag-sel-toast {
+  position: fixed; z-index: 10001; left: 50%; bottom: 24px; transform: translateX(-50%);
+  padding: 7px 14px; font-size: 12px; color: var(--fg-app); background: var(--surface-bg);
+  border: 1px solid var(--surface-border); border-radius: 6px;
+  box-shadow: 0 4px 14px var(--surface-shadow, rgba(0,0,0,.35)); pointer-events: none;
+}
+.ag-sel-toast.hidden { display: none !important; }
+
 /* 对话里列出的执行产物：文件名按钮，点击在右侧产物面板打开预览 */
 .ag-artifact-row { display: flex; }
 .ag-artifact-link {

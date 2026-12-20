@@ -19,6 +19,7 @@
   let currentId = '';
   let streamingId = '';
   let pendingSelection = '';
+  let selMenuText = ''; // 对话消息里当前选中的文本（浮动菜单的动作对象）
   let preparing = false; // 正在预读选中链接正文，尚未发出 agentChat 请求
   // 输入法组合状态：部分中文输入法在「候选词确认」那次 Enter 上并不设置
   // isComposing / keyCode 229，若当成发送会把正在输入的文字清空，
@@ -402,6 +403,18 @@
     const messages = h('div', 'ag-messages');
     root.appendChild(messages);
 
+    // 对话消息内选中文本后的浮动菜单（复制 / 添加到对话）。
+    // 挂到 body 并用 fixed 定位：不依赖 root 的 position，避免影响其它子元素。
+    const selMenu = h('div', 'ag-sel-menu hidden');
+    const selCopy = h('button', 'ag-sel-item', '复制');
+    selCopy.type = 'button';
+    const selAdd = h('button', 'ag-sel-item', '添加到对话');
+    selAdd.type = 'button';
+    selMenu.append(selCopy, selAdd);
+    body.appendChild(selMenu);
+    const selToast = h('div', 'ag-sel-toast hidden', '');
+    body.appendChild(selToast);
+
     const composer = h('div', 'ag-composer');
     const input = h('textarea', 'ag-input');
     input.rows = 3;
@@ -450,7 +463,8 @@
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       context, contextText, contextClear,
-      messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn
+      messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn,
+      selMenu, selCopy, selAdd, selToast
     });
   }
 
@@ -937,6 +951,71 @@
     el.stopBtn.classList.remove('hidden');
     el.input.disabled = false;
     syncSendState();
+  }
+
+  /** 对话消息内选中文本后，在选区上方弹出浮动菜单（复制 / 添加到对话）。 */
+  function showSelMenu() {
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) { hideSelMenu(); return; }
+    const text = String(sel.toString() || '').trim();
+    if (!text) { hideSelMenu(); return; }
+    // 只处理对话消息正文里的选区：两端都必须落在 .ag-msg-body 内。
+    const inBody = (node) => {
+      const n = node && node.nodeType === 3 ? node.parentElement : node;
+      return !!(n && n.closest && n.closest('.ag-msg-body'));
+    };
+    if (!inBody(sel.anchorNode) || !inBody(sel.focusNode)) { hideSelMenu(); return; }
+
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    selMenuText = text;
+    el.selMenu.classList.remove('hidden');
+    // 先显示再量尺寸（hidden 时宽度为 0）；定位在选区上方居中，夹在视口内。
+    const menuW = el.selMenu.offsetWidth || 180;
+    const menuH = el.selMenu.offsetHeight || 34;
+    const vw = window.innerWidth || document.documentElement.clientWidth;
+    const vh = window.innerHeight || document.documentElement.clientHeight;
+    let left = rect.left + rect.width / 2 - menuW / 2;
+    let top = rect.top - menuH - 6;
+    if (top < 4) top = rect.bottom + 6; // 上方放不下就移到选区下方
+    left = Math.max(4, Math.min(left, vw - menuW - 4));
+    top = Math.max(4, Math.min(top, vh - menuH - 4));
+    el.selMenu.style.left = left + 'px';
+    el.selMenu.style.top = top + 'px';
+  }
+
+  function hideSelMenu() {
+    selMenuText = '';
+    if (el.selMenu) el.selMenu.classList.add('hidden');
+  }
+
+  let selToastTimer = null;
+  function showSelToast(text) {
+    if (!el.selToast) return;
+    el.selToast.textContent = text;
+    el.selToast.classList.remove('hidden');
+    clearTimeout(selToastTimer);
+    selToastTimer = setTimeout(() => el.selToast.classList.add('hidden'), 1800);
+  }
+
+  /** 复制文本到剪贴板；navigator.clipboard 不可用时降级到隐藏 textarea + execCommand。 */
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (_) { /* 降级 */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch (_) { return false; }
   }
 
   function updateContextChip(text, meta) {
@@ -1584,6 +1663,34 @@
   }
 
   function wire() {
+    // ---- 对话消息内选区浮动菜单 ----
+    // mouseup 后延迟一帧，等浏览器完成选区快照；用 mousedown 判定避免与拖选冲突。
+    el.messages.addEventListener('mouseup', () => setTimeout(showSelMenu, 0));
+    el.messages.addEventListener('scroll', hideSelMenu);
+    // 点浮动菜单本身不要清空选区（否则按钮 click 时拿不到文本），用已缓存的 selMenuText。
+    el.selMenu.addEventListener('mousedown', (e) => e.preventDefault());
+    el.selCopy.addEventListener('click', async () => {
+      if (!selMenuText) return;
+      const ok = await copyText(selMenuText);
+      showSelToast(ok ? '已复制' : '复制失败');
+      hideSelMenu();
+    });
+    el.selAdd.addEventListener('click', () => {
+      if (!selMenuText) return;
+      // 复用现有「选中内容」提示条：文本作为上下文随下一次提问一起发给模型。
+      // 不清空输入框、不自动发送——用户可先改问题再发。
+      updateContextChip(selMenuText);
+      el.input.focus();
+      hideSelMenu();
+      showSelToast('已添加到对话上下文');
+    });
+    // 点击菜单外部时收起（排除菜单自身与消息区里的拖选）。
+    document.addEventListener('mousedown', (e) => {
+      if (el.selMenu.classList.contains('hidden')) return;
+      if (el.selMenu.contains(e.target)) return;
+      hideSelMenu();
+    });
+
     el.newBtn.addEventListener('click', () => {
       currentId = '';
       webMessages = [];
