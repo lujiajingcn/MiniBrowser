@@ -924,6 +924,12 @@ window.addEventListener('mousemove', (e) => {
 });
 window.addEventListener('mouseup', endTileDrag);
 window.addEventListener('blur', endTileDrag);
+// 指针移出窗口松开时 mouseup 可能丢失：拖拽遮罩（.tile-drag-shield）会残留盖住整窗，
+// 连智能体输入框都点不进。与侧边栏调宽一致，mouseleave/页面隐藏也收尾。
+window.addEventListener('mouseleave', endTileDrag);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) endTileDrag();
+});
 if (tileDragShield) tileDragShield.addEventListener('mouseup', endTileDrag);
 
 // 窗口缩放（或侧边栏宽度变化改变内容区）时重新钳制最小列宽，防止之前拖窄的列被压扁。

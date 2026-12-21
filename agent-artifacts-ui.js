@@ -242,6 +242,19 @@
     window.addEventListener('mousemove', onVSplitterMove);
     window.addEventListener('mouseup', onSplitterUp);
     window.addEventListener('mouseup', onVSplitterUp);
+    // 拖拽收尾兜底：分割线拖动期间用全窗透明遮罩 #sidebar-drag-shield 接住鼠标事件
+    // （body.mb-artifact-resizing / -v）。若松开鼠标时指针已移出窗口或窗口失焦，
+    // mouseup 会丢失，body 上的类名永久残留 → 遮罩盖住整个窗口（含智能体对话输入框），
+    // 表现为「点不进、输不了」。与侧边栏调宽手柄一致，补 blur / mouseleave / 遮罩自身
+    // mouseup / 页面隐藏 兜底。
+    const endSplitDrags = () => { onSplitterUp(); onVSplitterUp(); };
+    window.addEventListener('blur', endSplitDrags);
+    window.addEventListener('mouseleave', endSplitDrags);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) endSplitDrags();
+    });
+    const shield = document.getElementById('sidebar-drag-shield');
+    if (shield) shield.addEventListener('mouseup', endSplitDrags);
     window.addEventListener('resize', () => {
       const d = el(DRAWER_ID);
       if (!d || d.classList.contains('hidden')) return;
