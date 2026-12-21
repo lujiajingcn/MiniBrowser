@@ -3601,16 +3601,18 @@ let pdfFindSeq = 0;
  * 页面里没有文字），findInPage 搜不到——书级 PDF 上就表现为「搜索无结果、
  * 也不会跳到结果位置」。改成让阅读器自己扫文档定位命中页并跳转+高亮。
  */
-function runPdfViewerFind(wv, text, forward) {
+function runPdfViewerFind(wv, text, forward, opts) {
   const tab = activeTab();
   const seq = ++pdfFindSeq;
+  const restart = !!(opts && opts.restart);
   clearTimeout(pdfFindTimer);
   updatePdfFindCount(null, '查找中…');
   pdfFindTimer = setTimeout(async () => {
     try {
       const r = await wv.executeJavaScript(
         'window.__mbPdfViewer && window.__mbPdfViewer.find(' + JSON.stringify(text) +
-        ', {forward:' + (forward ? 'true' : 'false') + '})'
+        ', {forward:' + (forward ? 'true' : 'false') +
+        ', restart:' + (restart ? 'true' : 'false') + '})'
       );
       if (seq !== pdfFindSeq) return;         // 已有更新的搜索
       if (activeTab() !== tab) return;        // 已切走标签，别覆盖当前计数
@@ -3645,7 +3647,7 @@ function closeFindBar() {
  * 执行一次查找。
  * @param {boolean} forward true=查找下一处，false=上一处
  */
-function runFind(forward) {
+function runFind(forward, opts) {
   const wv = activeWebview();
   if (!wv) return;
   const text = findInput.value;
@@ -3661,7 +3663,7 @@ function runFind(forward) {
   // 自带 PDF 阅读器：文本层懒加载，Chromium 的 findInPage 搜不到未建页面，
   // 交给阅读器自己扫文档定位并跳转（否则表现为搜不到、也不跳转）。
   if (isAppPdfViewerTab(activeTab())) {
-    runPdfViewerFind(wv, text, forward);
+    runPdfViewerFind(wv, text, forward, opts);
     return;
   }
   try {
@@ -3675,7 +3677,9 @@ function runFind(forward) {
   }
 }
 
-findInput.addEventListener('input', () => runFind(true));
+// 输入关键词 = 一次新搜索：从文档第一处结果开始（restart）。
+// 回车 / 下一处 / 上一处走的是「同一个词继续找」，不 restart。
+findInput.addEventListener('input', () => runFind(true, { restart: true }));
 findInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
@@ -8135,7 +8139,8 @@ async function mbDocCommand(args, ownerTab) {
       openFindBar({ skipRun: true });
       try {
         const r = await wv.executeJavaScript(
-          'window.__mbPdfViewer && window.__mbPdfViewer.find(' + JSON.stringify(text) + ', {forward:true})'
+          'window.__mbPdfViewer && window.__mbPdfViewer.find(' + JSON.stringify(text) +
+          ', {forward:true, restart:true})'
         );
         updatePdfFindCount(r);
         if (r && r.found) {

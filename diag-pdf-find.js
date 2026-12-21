@@ -12,7 +12,7 @@
  *     查找仍能命中未建文本层的页面，并跳到该页、高亮命中文字；
  *  2. 宿主查找栏计数显示命中页码；
  *  3. 不存在的关键词 → 显示「无匹配」；
- *  4. 多个命中时「下一处 / 上一处」能换页；
+ *  4. 新关键词自动跳到**全文第一个**结果；「下一处 / 上一处」能换页；
  *  5. 普通网页的查找仍走 Chromium 的 findInPage（计数为 n / n）；
  *  6. 查找不改变 PDF 正文文本流（标注锚点是字符偏移，不能被污染）。
  *
@@ -189,7 +189,8 @@ app.whenReady().then(async () => {
     })()`).catch(() => null);
     check('不存在的关键词显示无匹配', !!(noHit && /无匹配/.test(noHit.count || '')), JSON.stringify(noHit));
 
-    // ---- 3) 多个命中：下一处 / 上一处能换页 ----
+    // ---- 3) 新关键词自动跳到**全文第一个**结果（不管当前停在第几页）----
+    // 此时阅读器停在第 15 页，'正文内容' 每页都有 → 新搜索必须回到第 1 页。
     await js(`(() => {
       const inp = document.getElementById('find-input');
       inp.value = '正文内容';
@@ -197,24 +198,20 @@ app.whenReady().then(async () => {
       return true;
     })()`);
     await sleep(2500);
-    const first = await js(`(async () => {
+    const pageOf = async () => js(`(async () => {
       const wvs = document.querySelectorAll('webview');
       return wvs[wvs.length - 1].executeJavaScript('window.__mbPdfViewer.getState().page');
     })()`).catch(() => -1);
+    const first = await pageOf();
+    check('新关键词自动跳到全文第一个结果（第 1 页）', first === 1, 'page=' + first);
     await js("document.getElementById('find-next').click(); true");
     await sleep(2500);
-    const second = await js(`(async () => {
-      const wvs = document.querySelectorAll('webview');
-      return wvs[wvs.length - 1].executeJavaScript('window.__mbPdfViewer.getState().page');
-    })()`).catch(() => -1);
-    check('下一处能换到另一页', second > first, 'first=' + first + ' second=' + second);
+    const second = await pageOf();
+    check('下一处到第二个结果（第 2 页）', second === 2, 'page=' + second);
     await js("document.getElementById('find-prev').click(); true");
     await sleep(2500);
-    const back = await js(`(async () => {
-      const wvs = document.querySelectorAll('webview');
-      return wvs[wvs.length - 1].executeJavaScript('window.__mbPdfViewer.getState().page');
-    })()`).catch(() => -1);
-    check('上一处能退回原页', back === first, 'back=' + back + ' first=' + first);
+    const back = await pageOf();
+    check('上一处回到第一个结果（第 1 页）', back === 1, 'page=' + back);
 
     // ---- 4) 查找提前建好文本层后，后台构建不得重复渲染（正文不能出现两遍）----
     const pdf60Path = path.join(OUT_DIR, 'find60.pdf');

@@ -388,6 +388,7 @@
   /** 升序扫描页面，把命中页记进 hits；stop 返回真或扫完全文即停。 */
   async function scanPages(token, stop) {
     const st = findState;
+    const term = st.term; // 扫描开始时的关键词：换了词就别再往 hits 里塞旧结果
     let batch = 0;
     while (!st.done && st.scanned < pages.length) {
       if (token !== findToken) return; // 被新的搜索取代
@@ -396,8 +397,8 @@
       let rec = null;
       try { rec = await getPageText(entry); } catch (_) { rec = null; }
       st.scanned = idx + 1;
-      if (rec) {
-        const hit = pageHitInfo(rec, st.term);
+      if (rec && st.term === term) {
+        const hit = pageHitInfo(rec, term);
         if (hit) st.hits.push({ p: entry.number, n: hit.n });
       }
       if (stop(st)) return;
@@ -465,21 +466,27 @@
   async function findInDocument(text, opts) {
     const o = opts || {};
     const forward = o.forward !== false;
+    // restart：不管是不是同一个词，都从头找第一处（新搜索语义）。
+    const restart = !!o.restart;
     const raw = String(text || '').trim();
     const needle = raw.toLowerCase();
     if (!needle) return { found: false, reason: 'empty' };
     const token = ++findToken;
     const st = findState;
-    if (st.term !== needle) {
+    const changed = st.term !== needle;
+    if (changed || restart) {
       st.term = needle;
       st.raw = raw;
       st.hits = [];
       st.scanned = 0;
       st.done = false;
       st.cursor = -1;
-      clearFindHighlight();
+      if (changed) clearFindHighlight();
     }
-    const cur = st.cursor >= 0 && st.hits[st.cursor] ? st.hits[st.cursor].p : currentPage;
+    // 新关键词（或要求重来）→ 从文档开头找第一处；同一个词 → 按方向接着走。
+    const cur = (changed || restart)
+      ? 0
+      : (st.cursor >= 0 && st.hits[st.cursor] ? st.hits[st.cursor].p : currentPage);
     let target = 0;
     if (forward) {
       for (let i = 0; i < st.hits.length; i++) {
