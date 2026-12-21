@@ -7886,6 +7886,11 @@ async function mbDocCommand(args, ownerTab) {
         'if(!el.__mbWatched){ el.__mbWatched = true;' +
         '  el.addEventListener("change", function(){ var f=this.files&&this.files[0];' +
         '    var w=window.__mbUploadWatch; w.events++; w.name=f?f.name:""; w.size=f?f.size:0; w.at=new Date().toISOString(); }); }' +
+        // 预览区基线：从 input 往上找第一个包含图片的祖先（最多 8 层），上传后新增的 img 就是预览图。
+        'window.__mbUploadFindScope = function(el){ var n=el; for(var k=0;k<8&&n;k++){ n=n.parentElement; if(n && n.querySelector && n.querySelector("img")) return n; } return (el.parentElement&&el.parentElement.parentElement)||document.body; };' +
+        'window.__mbUploadScope = window.__mbUploadFindScope(el);' +
+        'window.__mbUploadBefore = (function(){ var out=[]; var list=window.__mbUploadScope.querySelectorAll("img");' +
+        '  for(var i=0;i<list.length;i++){ var s=String(list[i].currentSrc||list[i].src||""); if(s) out.push(s); } return out; })();' +
         'return true;})()'
       );
     } catch (_) { /* 监听挂不上不影响上传本身 */ }
@@ -7900,20 +7905,36 @@ async function mbDocCommand(args, ownerTab) {
       return { ok: false, error: (r && r.error) || '上传失败', inputs: inputs };
     }
 
-    // 给页面一点时间把 change 处理掉（上传组件可能接着就发请求）。
-    await new Promise((res) => setTimeout(res, 800));
+    // 轮询预览区：change 之后上传组件会请求服务端，成功后把缩略图挂进预览区。
+    // 站点把图转存成 CDN 链接（如 wx1.sinaimg.cn/bmiddle/...），不带原文件名、也不是 blob:，
+    // 所以「预览区新增的 img」才是可判定的成功证据（模型曾把 CDN 预览误判成信息流图片）。
     let watch = null;
     let still = -1;
-    try {
-      const raw = await wv.executeJavaScript(
-        '(function(){var w=window.__mbUploadWatch||{events:0,name:"",size:0};' +
-        'var el=document.querySelector(' + JSON.stringify(selector) + ');' +
-        'return { events:w.events||0, name:w.name||"", size:w.size||0,' +
-        '  still: el&&el.files?el.files.length:-1 };})()'
-      );
-      watch = raw && typeof raw === 'object' ? raw : null;
-      if (watch && typeof watch.still === 'number') still = watch.still;
-    } catch (_) { watch = null; }
+    let previews = [];
+    const probeJs =
+      '(function(){var w=window.__mbUploadWatch||{events:0,name:"",size:0};' +
+      'var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+      'var scope=null;' +
+      'if(el && typeof window.__mbUploadFindScope==="function"){ try{ scope=window.__mbUploadFindScope(el); }catch(e){} }' +
+      'if(!scope || !document.body.contains(scope)) scope=document.body;' +
+      'var before=window.__mbUploadBefore||[]; var fresh=[]; var list=scope.querySelectorAll("img");' +
+      'for(var i=0;i<list.length;i++){ var im=list[i]; var s=String(im.currentSrc||im.src||"");' +
+      '  if(!s || before.indexOf(s)>=0) continue; var dup=false;' +
+      '  for(var j=0;j<fresh.length;j++){ if(fresh[j].src===s){ dup=true; break; } }' +
+      '  if(!dup) fresh.push({ src:s.slice(0,200), w:im.naturalWidth||0, h:im.naturalHeight||0 }); }' +
+      'return { events:w.events||0, name:w.name||"", size:w.size||0,' +
+      '  still: el&&el.files?el.files.length:-1, previews:fresh.slice(0,4) };})()';
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await new Promise((res) => setTimeout(res, 600));
+      try {
+        const raw = await wv.executeJavaScript(probeJs);
+        if (raw && typeof raw === 'object') {
+          watch = raw;
+          if (typeof raw.still === 'number') still = raw.still;
+          if (Array.isArray(raw.previews) && raw.previews.length) { previews = raw.previews; break; }
+        }
+      } catch (_) { /* 继续等下一轮 */ }
+    }
 
     const changeEvents = watch ? Number(watch.events) || 0 : 0;
     const pageSaw = watch ? String(watch.name || '') : '';
@@ -7927,14 +7948,20 @@ async function mbDocCommand(args, ownerTab) {
       changeEvents: changeEvents,
       stillInInput: still,
       inputs: inputs,
-      note: consumed
+      previews: previews,
+      previewReady: previews.length > 0,
+      note: previews.length
+        ? '已把「' + r.name + '」上传进页面：预览区出现 ' + previews.length + ' 张新图（' + previews[0].src + '）。'
+          + '站点会把上传的图转存成 CDN 缩略图链接（不是 blob:、也不带原文件名，预览块上可能还带站点角标文字），'
+          + '这就是刚上传的文件，上传已成功；直接进入下一步（如填文字后点发送），不要重复上传'
+        : (consumed
         ? '已把「' + r.name + '」交给页面文件输入框：change 事件触发了 ' + changeEvents + ' 次'
           + (pageSaw ? '，页面读到「' + pageSaw + '」' : '')
-          + (still === 0 ? '；输入框已被清空 —— 这是上传组件读完文件的正常现象，上传可能正在进行，'
-                          + '请等 3~5 秒再看页面预览图，不要立刻判定失败' : '')
+          + (still === 0 ? '；输入框已被清空 —— 这是上传组件读完文件的正常现象，上传可能正在进行；'
+                          + '本次轮询暂未在预览区看到新图，用 web_interact 等 2~3 秒再查一次预览，别急着重复上传' : '')
         : '已给页面文件输入框赋值，但没有等到 change 事件：'
           + '多半是选错了输入框（页面上共有 ' + (inputs.length || 0) + ' 个 file input），'
-          + '请用更精确的 selector 重试，或改用 paste_image 走剪贴板粘贴'
+          + '请用更精确的 selector 重试，或改用 paste_image 走剪贴板粘贴')
     };
   }
 
@@ -7964,6 +7991,19 @@ async function mbDocCommand(args, ownerTab) {
         ) || '');
       } catch (_) { focused = ''; }
     }
+    // 粘贴前记下预览区已有的图片，粘贴后新增的 img 就是刚贴进去的图。
+    try {
+      await wv.executeJavaScript(
+        '(function(){var el=' + (selector ? 'document.querySelector(' + JSON.stringify(selector) + ')' : 'null') + ';' +
+        'var scope=null; if(el){ var n=el; for(var k=0;k<8&&n;k++){ n=n.parentElement;' +
+        '  if(n && n.querySelector && n.querySelector("img")){ scope=n; break; } } }' +
+        'if(!scope) scope=document.body;' +
+        'window.__mbPasteScope = scope;' +
+        'var out=[]; var list=scope.querySelectorAll("img");' +
+        'for(var i=0;i<list.length;i++){ var s=String(list[i].currentSrc||list[i].src||""); if(s) out.push(s); }' +
+        'window.__mbPasteBefore = out; return out.length;})()'
+      );
+    } catch (_) { /* 基线拿不到时退回整页比对 */ }
     let r = null;
     try {
       r = await window.electronAPI.agentPasteImage({ webContentsId: wcId, path: filePath });
@@ -7971,14 +8011,36 @@ async function mbDocCommand(args, ownerTab) {
       return { ok: false, error: '粘贴调用失败：' + String(e && e.message || e).slice(0, 120) };
     }
     if (!r || !r.ok) return { ok: false, error: (r && r.error) || '粘贴失败' };
+    let pastePreviews = [];
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await new Promise((res) => setTimeout(res, 600));
+      try {
+        const raw = await wv.executeJavaScript(
+          '(function(){var before=window.__mbPasteBefore||[]; var scope=window.__mbPasteScope;' +
+          'if(!scope || !document.body.contains(scope)) scope=document.body;' +
+          'var fresh=[]; var list=scope.querySelectorAll("img");' +
+          'for(var i=0;i<list.length;i++){ var im=list[i]; var s=String(im.currentSrc||im.src||"");' +
+          '  if(!s || before.indexOf(s)>=0) continue; var dup=false;' +
+          '  for(var j=0;j<fresh.length;j++){ if(fresh[j].src===s){ dup=true; break; } }' +
+          '  if(!dup) fresh.push({ src:s.slice(0,200), w:im.naturalWidth||0, h:im.naturalHeight||0 }); }' +
+          'return { previews: fresh.slice(0,4) };})()'
+        );
+        if (raw && Array.isArray(raw.previews) && raw.previews.length) { pastePreviews = raw.previews; break; }
+      } catch (_) { /* 继续等下一轮 */ }
+    }
     return {
       ok: true,
       path: r.path,
       name: r.name,
       focused: focused,
-      note: '已把「' + r.name + '」复制到剪贴板并在页面里粘贴了一次'
-        + (focused ? '（焦点已放到 ' + focused + '）' : '')
-        + '；等 3~5 秒看页面是否出现预览图'
+      previews: pastePreviews,
+      previewReady: pastePreviews.length > 0,
+      note: pastePreviews.length
+        ? '已把「' + r.name + '」复制到剪贴板并在页面里粘贴：预览区出现 ' + pastePreviews.length + ' 张新图（' + pastePreviews[0].src + '）。'
+          + '站点预览图通常是它转存后的 CDN 缩略图（不是 blob:、也不带原文件名），这就是刚贴进去的图，可直接进入下一步，不要重复粘贴'
+        : '已把「' + r.name + '」复制到剪贴板并在页面里粘贴了一次'
+          + (focused ? '（焦点已放到 ' + focused + '）' : '')
+          + '；暂未在预览区看到新图，可用 web_interact 等 2~3 秒再确认一次，别急着重复粘贴'
     };
   }
 

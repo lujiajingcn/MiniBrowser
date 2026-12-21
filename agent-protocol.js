@@ -117,9 +117,10 @@ const SYSTEM_PROMPT = [
   '让微博这类网页的上传组件真正收到文件（guest 里用 DataTransfer 造 File 不可靠，网页会立刻清空 input.files；这个动作由主进程用 CDP 完成）。',
   '典型流程：capture_window 截屏 → upload_file 挂到上传框 → web_interact 点发送；最后那一步会真正发布出去，用户未明确授权时动手前必须先向用户确认。',
   '若用户已明确授权直接执行（如「直接发送，不用等我确认」「不用问，直接发」），这句话本身就是确认：截屏、上传、点发送要连续做完，不要截完图就停下来再问一遍，也不要再列选项让用户选。',
-  '上传到微博这类站点时：upload_file 返回 changeEvents 为 0 说明选错了输入框（先看返回的 inputs 清单，页面上常有好几个 file input），',
-  '输入框被清空（stillInInput=0）而 changeEvents 大于 0 说明上传组件已经读走文件并开始上传，要等 3~5 秒再看页面预览图，别反复重试；',
-  '仍传不进去就改用 paste_image（图片进剪贴板后在发帖框模拟 Ctrl+V），这是这类站点最稳的路径。',
+  '上传到微博这类站点时，判断成功的依据是 upload_file / paste_image 返回的 previewReady 与 previews：previews 非空（previewReady=true）＝ 页面预览区已经出现刚上传的图，上传成功。',
+  '站点会把预览图转存成 CDN 缩略图链接（如 wx1.sinaimg.cn/bmiddle/…），不带原文件名、也不是 blob:，预览块上还可能带站点自己的角标文字（例如「焦点」）；不要凭链接长相把它误判成信息流图片，以 previews 为准。',
+  'previews 非空后不要再重复上传，直接进入下一步（填文字、点发送）。previews 为空时：changeEvents>0 且 stillInInput=0 表示上传组件已读走文件并正在上传，用 web_interact 等 2~3 秒再查一次预览区，仍为空才重试或改用 paste_image（图片进剪贴板后在发帖框模拟 Ctrl+V）；',
+  'upload_file 返回 changeEvents 为 0 说明选错了输入框（先看返回的 inputs 清单，页面上常有好几个 file input）。',
   '【任务执行与汇报规范】',
   '执行多步骤、耗时或批量任务时，要主动、及时汇报进度，不要等用户追问。以下节点必须先说一句再继续：任务开始时讲清计划；每完成一个阶段或一批操作后；遇到卡点、失败或要改方案时；任务结束时给出总结。',
   '汇报要量化、结构化：说清「已完成 / 当前状态 / 关键数字（已处理 N、剩余 M）/ 下一步」，用简短列表或小表格，不要复述工具的原始输出。',
@@ -327,7 +328,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'paste_image',
-      description: '把本地图片放进系统剪贴板，并在当前网页里模拟一次真实的 Ctrl+V 粘贴（可先用 selector 指定要聚焦的输入框，如微博的发帖框）。用于「上传组件不认程序化赋值」的站点：微博这类站点只认用户手动选文件或粘贴，剪贴板路径最稳。注意会覆盖系统剪贴板内容。',
+      description: '把本地图片放进系统剪贴板，并在当前网页里模拟一次真实的 Ctrl+V 粘贴（可先用 selector 指定要聚焦的输入框，如微博的发帖框）。用于「上传组件不认程序化赋值」的站点：微博这类站点只认用户手动选文件或粘贴，剪贴板路径最稳。返回结果里 previews / previewReady 同 upload_file：预览区出现新图（哪怕是 wx*.sinaimg.cn 的 CDN 链接）就说明粘贴成功，进入下一步，别重复粘贴。注意会覆盖系统剪贴板内容。',
       parameters: {
         type: 'object',
         properties: {
@@ -343,7 +344,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'upload_file',
-      description: '把本地文件挂到当前网页的文件输入框（input[type=file]）上，让网页的上传组件真正收到文件。用于「把截图发微博」「把这个文件传到某个网站」这类需求：先用 capture_window 截屏拿到 PNG 路径，再用本工具挂到上传框，最后用 web_interact 点击发送。path 必须是本地文件的绝对路径。返回结果里 changeEvents 是页面有没有真的收到文件、stillInInput 是输入框是否已被清空、inputs 是页面上所有 file input 的清单；输入框被清空通常说明上传组件已读走文件并开始上传，要等几秒再看页面预览图，别急着判定失败。',
+      description: '把本地文件挂到当前网页的文件输入框（input[type=file]）上，让网页的上传组件真正收到文件。用于「把截图发微博」「把这个文件传到某个网站」这类需求：先用 capture_window 截屏拿到 PNG 路径，再用本工具挂到上传框，最后用 web_interact 点击发送。path 必须是本地文件的绝对路径。返回结果里 previews 是上传后页面预览区新增的图片链接列表、previewReady 表示 previews 非空——previewReady 为 true 就说明文件已经成功进入页面可直接进入下一步，不要再重复上传；站点预览图会转存成 CDN 缩略图（如 wx*.sinaimg.cn/bmiddle/...），不是 blob: 也不带原文件名，不要误当成信息流图片。changeEvents 是页面有没有真的收到文件、stillInInput 是输入框是否已被清空、inputs 是页面上所有 file input 的清单。',
       parameters: {
         type: 'object',
         properties: {

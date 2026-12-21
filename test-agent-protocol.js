@@ -479,6 +479,17 @@ test('剪贴板粘贴图片：paste_image 参数校验与风险分级', () => {
   assert.equal(P.parseToolArguments('paste_image', '{}').ok, false);
   assert.ok(P.describeToolAction('paste_image', { path: 'C:/tmp/a.png' }).title.includes('粘贴'));
 });
+test('上传成功判读：工具描述与提示词都带上 previewReady / previews 规则', () => {
+  const upDef = P.TOOL_DEFINITIONS.find((d) => d.function.name === 'upload_file');
+  assert.ok(upDef && upDef.function.description.includes('previews'));
+  assert.ok(upDef && upDef.function.description.includes('previewReady'));
+  const pasteDef = P.TOOL_DEFINITIONS.find((d) => d.function.name === 'paste_image');
+  assert.ok(pasteDef && pasteDef.function.description.includes('previewReady'));
+  const p = P.buildSystemPrompt(null);
+  assert.ok(p.includes('previewReady'));
+  // 明确告诉模型别把 CDN 缩略图误判成信息流图片。
+  assert.ok(p.includes('信息流图片'));
+});
 test('用户明确授权直接执行时视为已确认，不再重复询问', () => {
   const p = P.buildSystemPrompt(null);
   assert.ok(p.includes('直接发送，不用等我确认'));

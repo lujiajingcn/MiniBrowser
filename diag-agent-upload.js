@@ -126,15 +126,20 @@ app.whenReady().then(async () => {
     await sleep(700);
     await guest.executeJavaScript([
       'document.body.innerHTML = ',
-      JSON.stringify('<input type="file" id="pick"><textarea id="say"></textarea><div id="state">未选择</div>'),
+      JSON.stringify('<input type="file" id="pick"><textarea id="say"></textarea><div id="preview"></div><div id="state">未选择</div>'),
       '; window.__picked = ""; window.__pasted = "";',
+      // 模拟站点上传组件：change 后把缩略图挂进预览区（用 CDN 风格的假链接，不依赖网络加载）。
       'document.getElementById("pick").addEventListener("change", function(){',
       '  window.__picked = this.files && this.files[0] ? this.files[0].name : "";',
       '  document.getElementById("state").textContent = window.__picked;',
+      '  var im = document.createElement("img"); im.src = "https://wx1.sinaimg.cn/bmiddle/fake-preview.jpg";',
+      '  document.getElementById("preview").appendChild(im);',
       '});',
       'document.getElementById("say").addEventListener("paste", function(e){',
       '  var f = e.clipboardData && e.clipboardData.files && e.clipboardData.files[0];',
       '  window.__pasted = f ? (f.name + "|" + f.size) : "none";',
+      '  var im2 = document.createElement("img"); im2.src = "https://wx1.sinaimg.cn/bmiddle/fake-paste.jpg";',
+      '  document.getElementById("preview").appendChild(im2);',
       '});',
       'true'
     ].join(''));
@@ -165,6 +170,10 @@ app.whenReady().then(async () => {
       JSON.stringify(up && up.inputs));
     check('诊断字段如实：stillInInput 反映输入框当前文件数',
       up && (up.stillInInput === 0 || up.stillInInput === 1), String(up && up.stillInInput));
+    // 预览区出现新图（站点转成的 CDN 缩略图）是模型判断上传成功的依据。
+    check('预览区新增图片被识别：previewReady 为 true 且 previews 列出新图',
+      !!(up && up.previewReady === true && Array.isArray(up.previews) && up.previews.length === 1 &&
+        /fake-preview/.test(String(up.previews[0].src))), JSON.stringify(up && up.previews));
 
     // 失败路径：文件不存在
     const miss = await roundTrip({
@@ -184,6 +193,9 @@ app.whenReady().then(async () => {
     });
     check('paste_image 执行成功', !!(paste && paste.ok), JSON.stringify(paste));
     check('焦点已放到指定输入框', !!(paste && paste.focused === 'textarea'), String(paste && paste.focused));
+    check('粘贴后预览区新增图片被识别',
+      !!(paste && paste.previewReady === true && Array.isArray(paste.previews) && paste.previews.length === 1 &&
+        /fake-paste/.test(String(paste.previews[0].src))), JSON.stringify(paste && paste.previews));
 
     await sleep(500);
     const pasted = await guest.executeJavaScript('window.__pasted');
