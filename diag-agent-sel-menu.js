@@ -6,7 +6,9 @@
  *  1. 在 .ag-msg-body 内选中文字 → 浮动菜单出现，含「复制」「添加到对话」两项；
  *  2. 菜单定位在视口内、贴近选区；
  *  3. 点「复制」→ 文本写入剪贴板（stub 记录）、菜单收起、toast 提示；
- *  4. 点「添加到对话」→ 上下文提示条出现且含选中文字、菜单收起；
+ *  4. 点「添加到对话」→ 选中文本复制粘贴进输入框（光标停在内容末尾）、上下文提示条仍出现、
+ *     剪贴板同步写入、菜单收起；
+ *  4b. 输入框已有内容时，粘贴插到光标处，不覆盖用户已写的字；
  *  5. 在菜单外部点击 → 菜单收起；
  *  6. 选区落在对话正文之外（如输入框）→ 菜单不弹出。
  *
@@ -139,15 +141,62 @@ async function main() {
   await wait(80);
   const afterAdd = await js(`(function(){
     var c = document.querySelector('#sidebar-body .ag-context');
+    var ta = document.querySelector('#sidebar-body .ag-composer textarea.ag-input');
+    var toast = document.querySelector('.ag-sel-toast');
     return {
       ctxHidden: c ? c.classList.contains('hidden') : true,
       ctxText: c ? c.textContent : '',
-      menuHidden: document.querySelector('.ag-sel-menu').classList.contains('hidden')
+      menuHidden: document.querySelector('.ag-sel-menu').classList.contains('hidden'),
+      inputValue: ta ? ta.value : '',
+      caret: ta ? ta.selectionStart : -1,
+      copied: window.__copied || '',
+      toast: toast ? toast.textContent : '',
+      toastHidden: toast ? toast.classList.contains('hidden') : true
     };
   })()`);
   check('添加到对话后上下文条显示且含选中文字',
     afterAdd.ctxHidden === false && /这是一段用于/.test(afterAdd.ctxText || ''), JSON.stringify(afterAdd));
   check('添加后菜单收起', afterAdd.menuHidden === true, JSON.stringify(afterAdd));
+  check('添加到对话后选中文本粘贴进输入框',
+    afterAdd.inputValue === '这是一段用于', JSON.stringify(afterAdd));
+  check('粘贴后光标停在插入内容末尾',
+    afterAdd.caret === '这是一段用于'.length, JSON.stringify(afterAdd));
+  check('添加到对话同时写入剪贴板',
+    afterAdd.copied === '这是一段用于', JSON.stringify(afterAdd));
+  check('粘贴后 toast 提示已粘贴到输入框',
+    afterAdd.toast === '已粘贴到输入框' && afterAdd.toastHidden === false, JSON.stringify(afterAdd));
+
+  // 输入框已有内容时：粘贴应插到光标处，不能把用户已写的字覆盖掉。
+  // 注意顺序：先用合成事件选中消息文字并弹出菜单（菜单此时已缓存选中文本），
+  // 再设置输入框内容和光标——反过来做，合成选区会把输入框光标重置成 0。
+  await js(`(function(){
+    var body = document.getElementById('diag-msg-body');
+    var node = body.firstChild;
+    var range = document.createRange();
+    range.setStart(node, 0); range.setEnd(node, 6);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(80);
+  await js(`(function(){
+    var ta = document.querySelector('#sidebar-body .ag-composer textarea.ag-input');
+    if (!ta) return false;
+    ta.value = '前缀';
+    ta.focus();
+    ta.setSelectionRange(2, 2);
+    return ta.selectionStart === 2;
+  })()`);
+  await js(`(function(){ document.querySelectorAll('.ag-sel-item')[1].click(); return true; })()`);
+  await wait(80);
+  const afterMerge = await js(`(function(){
+    var ta = document.querySelector('#sidebar-body .ag-composer textarea.ag-input');
+    return { inputValue: ta ? ta.value : '', caret: ta ? ta.selectionStart : -1 };
+  })()`);
+  check('输入框已有内容时粘贴不覆盖原内容',
+    afterMerge.inputValue === '前缀这是一段用于', JSON.stringify(afterMerge));
+  check('合并粘贴后光标停在插入内容末尾',
+    afterMerge.caret === '前缀这是一段用于'.length, JSON.stringify(afterMerge));
 
   // 菜单外点击收起
   await js(`(function(){

@@ -1018,6 +1018,29 @@
     } catch (_) { return false; }
   }
 
+  /**
+   * 把文本粘贴进输入框：插到当前光标处（输入框为空则直接填入），
+   * 光标停在插入内容之后，用户可接着改写再发送。
+   */
+  function pasteIntoInput(text) {
+    const ta = el.input;
+    if (!ta) return;
+    const val = String(ta.value || '');
+    const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : val.length;
+    const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : val.length;
+    const before = val.slice(0, start);
+    const after = val.slice(end);
+    // 前后都有内容时补一个换行，避免和已有文字粘成一坨；空框或紧挨空白则不补。
+    const sep = (before && after && !/\s$/.test(before) && !/^\s/.test(after)) ? '\n' : '';
+    ta.value = before + sep + text + after;
+    const caret = before.length + sep.length + text.length;
+    ta.focus();
+    if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(caret, caret);
+    // 派发 input 事件，让发送按钮等依赖输入内容的 UI 同步更新。
+    try { ta.dispatchEvent(new Event('input', { bubbles: true })); } catch (_) {}
+    syncSendState();
+  }
+
   function updateContextChip(text, meta) {
     pendingSelection = String(text || '');
     if (pendingSelection) {
@@ -1675,14 +1698,18 @@
       showSelToast(ok ? '已复制' : '复制失败');
       hideSelMenu();
     });
-    el.selAdd.addEventListener('click', () => {
+    el.selAdd.addEventListener('click', async () => {
       if (!selMenuText) return;
-      // 复用现有「选中内容」提示条：文本作为上下文随下一次提问一起发给模型。
-      // 不清空输入框、不自动发送——用户可先改问题再发。
-      updateContextChip(selMenuText);
-      el.input.focus();
+      const text = selMenuText;
+      // 1) 复制粘贴到输入框：选中的文字进输入框，用户可接着改写再发送。
+      //    顺带写入剪贴板，等同于一次「复制粘贴」，方便粘到别处。
+      await copyText(text);
+      pasteIntoInput(text);
+      // 2) 上下文提示条保留：文本仍作为 ctx.selection 随下一条消息发给模型。
+      //    不自动发送——用户可先改问题再发。
+      updateContextChip(text);
       hideSelMenu();
-      showSelToast('已添加到对话上下文');
+      showSelToast('已粘贴到输入框');
     });
     // 点击菜单外部时收起（排除菜单自身与消息区里的拖选）。
     document.addEventListener('mousedown', (e) => {
