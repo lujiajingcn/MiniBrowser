@@ -61,6 +61,13 @@ body {
   background: rgba(47, 128, 237, 0.32);
 }
 
+/* 文档内查找命中高亮：文本层文字是透明的（靠画布显示正文），
+   所以用背景色在画布上标出命中处；只加 class，不产生任何文本节点。 */
+.textLayer span.mb-find-hit {
+  background: rgba(255, 206, 0, 0.45);
+  border-radius: 2px;
+}
+
 .textLayer .endOfContent {
   display: block;
   position: absolute;

@@ -299,19 +299,245 @@
 
   async function buildTextLayer(entry) {
     if (!entry) return;
+    // 已经建好就别再渲染一次：文档查找可能提前建了某一页的文本层，
+    // 重复渲染会让该页正文在 DOM 里出现两遍 → 标注字符偏移全错。
+    if (entry.textBuilt) return;
     try {
       const page = await pdfDoc.getPage(entry.number);
       const viewport = page.getViewport({ scale });
-      const textContent = await page.getTextContent();
+      // 文本层与文档查找共用同一份页面文本缓存：同一页只解析一次内容流。
+      const rec = await getPageText(entry);
       // pdf.js 3.11：textContentSource 是当前参数；--scale-factor 必须与 viewport.scale 一致。
       entry.textLayer.style.setProperty('--scale-factor', String(scale));
-      const params = { container: entry.textLayer, viewport, textDivs: [], textContentSource: textContent };
+      const params = { container: entry.textLayer, viewport, textDivs: [], textContentSource: rec.content };
       const task = lib.renderTextLayer(params);
       await (task && task.promise ? task.promise : task);
       entry.textBuilt = true;
     } catch (_) {
       entry.textBuilt = false;
     }
+  }
+
+  // ---------------- 文档内查找 ----------------
+  /**
+   * 为什么不用 Chromium 的 findInPage：
+   * 文本层是**懒加载**的（见 boot 里的 idle 调度）——还没建文本层的页面里
+   * 根本没有文字，findInPage 搜不到，于是「书级 PDF 搜索无结果、也不跳转」。
+   * 这里自己按页取文本（带缓存，与文本层构建共用同一份），定位命中页 →
+   * 建好该页文本层 → 高亮命中并滚动到命中位置。
+   */
+  const pageTextCache = new Map();   // 页码 → { text, lower, content }
+  const pageTextPending = new Map(); // 页码 → Promise（并发去重）
+  // hits：命中页列表（升序），{ p: 页码, n: 该页出现次数 }
+  const findState = { term: '', raw: '', hits: [], scanned: 0, done: false, cursor: -1 };
+  let findToken = 0;
+
+  /** 取某页纯文本（带缓存）。查找与文本层构建共用，避免同一页解析两次。 */
+  function getPageText(entry) {
+    const num = entry.number;
+    const cached = pageTextCache.get(num);
+    if (cached) return Promise.resolve(cached);
+    const inflight = pageTextPending.get(num);
+    if (inflight) return inflight;
+    const p = (async () => {
+      const page = await pdfDoc.getPage(num);
+      const content = await page.getTextContent();
+      let text = '';
+      const items = content.items || [];
+      for (let i = 0; i < items.length; i++) {
+        text += (items[i].str || '');
+        if (items[i].hasEOL) text += '\n';
+      }
+      const rec = { text, lower: text.toLowerCase(), content };
+      pageTextCache.set(num, rec);
+      pageTextPending.delete(num);
+      return rec;
+    })();
+    pageTextPending.set(num, p);
+    p.catch(() => { pageTextPending.delete(num); });
+    return p;
+  }
+
+  /** 该页是否命中关键词，并给出出现次数；原文匹配不上时退化到忽略空白。 */
+  function pageHitInfo(rec, needle) {
+    if (!rec) return null;
+    let n = 0;
+    let from = 0;
+    for (;;) {
+      const at = rec.lower.indexOf(needle, from);
+      if (at < 0) break;
+      n++;
+      from = at + needle.length;
+    }
+    if (n > 0) return { n };
+    // 忽略空白再试一次：PDF 文本层里空格/换行位置与原文常不一致。
+    const flat = rec.lower.replace(/\s+/g, '');
+    const nf = needle.replace(/\s+/g, '');
+    if (!nf) return null;
+    let m = 0;
+    let f2 = 0;
+    for (;;) {
+      const at = flat.indexOf(nf, f2);
+      if (at < 0) break;
+      m++;
+      f2 = at + nf.length;
+    }
+    return m > 0 ? { n: m, loose: true } : null;
+  }
+
+  /** 升序扫描页面，把命中页记进 hits；stop 返回真或扫完全文即停。 */
+  async function scanPages(token, stop) {
+    const st = findState;
+    let batch = 0;
+    while (!st.done && st.scanned < pages.length) {
+      if (token !== findToken) return; // 被新的搜索取代
+      const idx = st.scanned;
+      const entry = pages[idx];
+      let rec = null;
+      try { rec = await getPageText(entry); } catch (_) { rec = null; }
+      st.scanned = idx + 1;
+      if (rec) {
+        const hit = pageHitInfo(rec, st.term);
+        if (hit) st.hits.push({ p: entry.number, n: hit.n });
+      }
+      if (stop(st)) return;
+      // 大文档扫描时让出主线程，滚动/输入不被卡住
+      if (++batch >= 6) { batch = 0; await new Promise((r) => setTimeout(r, 0)); }
+    }
+    st.done = true;
+  }
+
+  /** 清除上一次查找的高亮。 */
+  function clearFindHighlight() {
+    const marks = document.querySelectorAll('.textLayer span.mb-find-hit');
+    for (let i = 0; i < marks.length; i++) marks[i].classList.remove('mb-find-hit');
+  }
+
+  /** 把文本层里的字符区间映射到覆盖它的 span 列表。 */
+  function spansForRange(spans, from, to) {
+    const out = [];
+    let pos = 0;
+    for (let i = 0; i < spans.length; i++) {
+      const sp = spans[i];
+      const t = sp.textContent || '';
+      const s = pos;
+      const e = pos + t.length;
+      pos = e;
+      if (e <= from) continue;
+      if (s >= to) break;
+      out.push(sp);
+    }
+    return out;
+  }
+
+  /** 在命中页里高亮命中处并滚动过去。 */
+  function highlightMatch(entry, raw) {
+    clearFindHighlight();
+    const layer = entry && entry.textLayer;
+    if (!layer) return false;
+    const spans = layer.querySelectorAll('span');
+    if (!spans.length) return false;
+    const text = layer.textContent || '';
+    const at = text.toLowerCase().indexOf(raw.toLowerCase());
+    if (at < 0) return false;
+    const hitSpans = spansForRange(spans, at, at + raw.length);
+    if (!hitSpans.length) return false;
+    for (let i = 0; i < hitSpans.length; i++) hitSpans[i].classList.add('mb-find-hit');
+    // 滚动到命中处：目标落在视口 40% 高度，避开顶部固定工具栏
+    let rect = null;
+    try { rect = hitSpans[0].getBoundingClientRect(); } catch (_) { /* ignore */ }
+    if (rect) {
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      const pageTop = entry.el ? entry.el.offsetTop : 0;
+      let top = Math.round(window.scrollY + rect.top - Math.round(vh * 0.4));
+      const minTop = Math.max(0, pageTop - tbPad());
+      if (top < minTop) top = minTop;
+      window.scrollTo(0, Math.max(0, top));
+    }
+    return true;
+  }
+
+  /**
+   * 文档内查找：定位命中页 → 建文本层 → 高亮并跳转。
+   * @param {string} text 关键词
+   * @param {{forward?:boolean}} opts forward=false 表示找上一处
+   */
+  async function findInDocument(text, opts) {
+    const o = opts || {};
+    const forward = o.forward !== false;
+    const raw = String(text || '').trim();
+    const needle = raw.toLowerCase();
+    if (!needle) return { found: false, reason: 'empty' };
+    const token = ++findToken;
+    const st = findState;
+    if (st.term !== needle) {
+      st.term = needle;
+      st.raw = raw;
+      st.hits = [];
+      st.scanned = 0;
+      st.done = false;
+      st.cursor = -1;
+      clearFindHighlight();
+    }
+    const cur = st.cursor >= 0 && st.hits[st.cursor] ? st.hits[st.cursor].p : currentPage;
+    let target = 0;
+    if (forward) {
+      for (let i = 0; i < st.hits.length; i++) {
+        if (st.hits[i].p > cur) { target = st.hits[i].p; break; }
+      }
+      if (!target) {
+        await scanPages(token, (s) => s.hits.some((h) => h.p > cur));
+        if (token !== findToken) return { found: false, cancelled: true }; // 已被新搜索取代
+        for (let i = 0; i < st.hits.length; i++) {
+          if (st.hits[i].p > cur) { target = st.hits[i].p; break; }
+        }
+        if (!target && st.done && st.hits.length) target = st.hits[0].p; // 绕回第一处
+      }
+    } else {
+      // 反向查找要知道当前页之前有哪些命中 → 升序扫描必须先扫过当前页
+      if (!st.done && st.scanned <= cur) {
+        await scanPages(token, (s) => s.scanned > cur);
+        if (token !== findToken) return { found: false, cancelled: true }; // 已被新搜索取代
+      }
+      for (let i = st.hits.length - 1; i >= 0; i--) {
+        if (st.hits[i].p < cur) { target = st.hits[i].p; break; }
+      }
+      if (!target && st.done && st.hits.length) target = st.hits[st.hits.length - 1].p;
+    }
+    if (!target) {
+      clearFindHighlight();
+      return { found: false, page: cur, hits: st.hits.length, scanned: st.scanned, total: pages.length, done: st.done };
+    }
+    const entry = pages[target - 1];
+    if (entry && !entry.textBuilt) {
+      try { await buildTextLayer(entry); } catch (_) { /* 建不了就只跳页 */ }
+    }
+    const exact = highlightMatch(entry, raw);
+    st.cursor = -1;
+    for (let i = 0; i < st.hits.length; i++) {
+      if (st.hits[i].p === target) { st.cursor = i; break; }
+    }
+    currentPage = target;
+    showHud();
+    syncOutlineActive();
+    let total = 0;
+    for (let i = 0; i < st.hits.length; i++) total += st.hits[i].n || 1;
+    return {
+      found: true, page: target, index: st.cursor, hits: st.hits.length, total: total,
+      scanned: st.scanned, pages: pages.length, done: st.done, exact
+    };
+  }
+
+  /** 清空查找状态与高亮（宿主关闭查找栏时调用）。 */
+  function clearFind() {
+    findToken++;
+    findState.term = '';
+    findState.raw = '';
+    findState.hits = [];
+    findState.scanned = 0;
+    findState.done = false;
+    findState.cursor = -1;
+    clearFindHighlight();
   }
 
   async function fitScale() {
@@ -706,6 +932,10 @@
     // 宿主推送缩放百分比（更新工具栏标签）；不存在时宿主的推送脚本会跳过。
     setZoomPercent: setToolbarZoom,
     // 「适应宽度」所需的缩放百分比：只算不改，实际缩放仍由宿主执行。
-    fitWidthPercent
+    fitWidthPercent,
+    // 文档内查找：文本层懒加载，未建页面 Chromium 的 findInPage 搜不到，
+    // 由阅读器自己扫文档定位命中页并跳转高亮（宿主通过 executeJavaScript 调用）。
+    find: findInDocument,
+    clearFind
   };
 })();

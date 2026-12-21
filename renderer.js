@@ -3555,17 +3555,85 @@ function updateFindCount(matches, ordinal) {
   }
 }
 
-function openFindBar() {
+/** 自带 pdf.js 阅读器的标签页（mb-view://pdf/…）。 */
+function isAppPdfViewerTab(tab) {
+  if (!tab) return false;
+  if (tab.pdfViewer === true) return true;
+  return /^mb-view:\/\/pdf\//i.test(String(tab.url || ''));
+}
+
+/** 清掉 PDF 阅读器里的查找高亮。 */
+function clearPdfViewerFind(wv) {
+  if (!wv) return;
+  try {
+    wv.executeJavaScript(
+      'window.__mbPdfViewer && window.__mbPdfViewer.clearFind ? window.__mbPdfViewer.clearFind() : false'
+    );
+  } catch (_) { /* 页面未就绪 */ }
+}
+
+/** PDF 查找的计数显示：命中所在页 + 已知命中处数。 */
+function updatePdfFindCount(info, pendingText) {
+  if (!findCountEl) return;
+  if (pendingText) {
+    findCountEl.textContent = pendingText;
+    findCountEl.classList.remove('empty');
+    return;
+  }
+  if (!info || !info.found) {
+    findCountEl.textContent = '无匹配';
+    findCountEl.classList.add('empty');
+    return;
+  }
+  const n = Number(info.total) || 0;
+  findCountEl.textContent = '第 ' + info.page + ' 页' + (n > 1 ? ' · 共 ' + n + ' 处' : '');
+  findCountEl.classList.remove('empty');
+}
+
+// PDF 查找要扫文档（可能耗时），按输入节流，避免每敲一个字就全量扫一遍。
+let pdfFindTimer = 0;
+let pdfFindSeq = 0;
+
+/**
+ * PDF 阅读器里的查找。
+ *
+ * 不用 Chromium 的 findInPage：阅读器的文本层是**懒加载**的（未建文本层的
+ * 页面里没有文字），findInPage 搜不到——书级 PDF 上就表现为「搜索无结果、
+ * 也不会跳到结果位置」。改成让阅读器自己扫文档定位命中页并跳转+高亮。
+ */
+function runPdfViewerFind(wv, text, forward) {
+  const tab = activeTab();
+  const seq = ++pdfFindSeq;
+  clearTimeout(pdfFindTimer);
+  updatePdfFindCount(null, '查找中…');
+  pdfFindTimer = setTimeout(async () => {
+    try {
+      const r = await wv.executeJavaScript(
+        'window.__mbPdfViewer && window.__mbPdfViewer.find(' + JSON.stringify(text) +
+        ', {forward:' + (forward ? 'true' : 'false') + '})'
+      );
+      if (seq !== pdfFindSeq) return;         // 已有更新的搜索
+      if (activeTab() !== tab) return;        // 已切走标签，别覆盖当前计数
+      updatePdfFindCount(r);
+    } catch (_) {
+      if (seq === pdfFindSeq) updatePdfFindCount(null);
+    }
+  }, 220);
+}
+
+function openFindBar(opts) {
   findBar.classList.remove('hidden');
   findInput.focus();
   findInput.select();
-  // 输入框里已有内容时，打开即重新高亮
-  if (findInput.value) runFind(true);
+  // 输入框里已有内容时，打开即重新高亮；skipRun 用于「已自己查过」的场景。
+  if (findInput.value && !(opts && opts.skipRun)) runFind(true);
 }
 
 function closeFindBar() {
   findBar.classList.add('hidden');
-  stopFindOn(activeWebview());
+  const wv = activeWebview();
+  stopFindOn(wv);
+  if (isAppPdfViewerTab(activeTab())) clearPdfViewerFind(wv);
   findText = '';
   if (findCountEl) {
     findCountEl.textContent = '';
@@ -3583,12 +3651,19 @@ function runFind(forward) {
   const text = findInput.value;
   if (!text) {
     stopFindOn(wv);
+    if (isAppPdfViewerTab(activeTab())) clearPdfViewerFind(wv);
     findText = '';
     findCountEl.textContent = '';
     findCountEl.classList.remove('empty');
     return;
   }
   findText = text;
+  // 自带 PDF 阅读器：文本层懒加载，Chromium 的 findInPage 搜不到未建页面，
+  // 交给阅读器自己扫文档定位并跳转（否则表现为搜不到、也不跳转）。
+  if (isAppPdfViewerTab(activeTab())) {
+    runPdfViewerFind(wv, text, forward);
+    return;
+  }
   try {
     // 注意（Electron 31.7.7 实测）：传 findNext:false 时**不会**触发 found-in-page 事件，
     // 会导致「首次搜索」和「无匹配」两种情况拿不到计数（计数停留在空值或上一次结果）。
@@ -8054,6 +8129,21 @@ async function mbDocCommand(args, ownerTab) {
     const text = String(args.text || '').trim();
     if (!text) return { ok: false, error: '查找关键词为空' };
     findInput.value = text;
+    // 自带 PDF 阅读器：等阅读器自己扫文档给出结果，把命中页如实回给模型；
+    // skipRun 避免再连发一次查找（否则视口会停在第 2 处命中而非第 1 处）。
+    if (isAppPdfViewerTab(tab)) {
+      openFindBar({ skipRun: true });
+      try {
+        const r = await wv.executeJavaScript(
+          'window.__mbPdfViewer && window.__mbPdfViewer.find(' + JSON.stringify(text) + ', {forward:true})'
+        );
+        updatePdfFindCount(r);
+        if (r && r.found) {
+          return { ok: true, page: r.page, note: '已在当前文档查找「' + text + '」，命中在第 ' + r.page + ' 页（已高亮并跳转）' };
+        }
+        return { ok: false, note: '当前文档里没有找到「' + text + '」' };
+      } catch (_) { /* 阅读器还没就绪，落到通用提示 */ }
+    }
     // openFindBar() 在输入框已有内容时会自动 runFind(true) 一次；这里再调一次
     // 会连发两次 findInPage(findNext:true)，视口停在第 2 处命中而非第 1 处。
     openFindBar();
