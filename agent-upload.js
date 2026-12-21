@@ -19,7 +19,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { ipcMain, webContents } = require('electron');
+const { ipcMain, webContents, clipboard, nativeImage } = require('electron');
 
 const DEBUGGER_PROTOCOL = '1.3';
 const MAX_SELECTOR_LEN = 300;
@@ -81,9 +81,85 @@ async function uploadFileToInput(payload) {
   }
 }
 
-/** 主进程注册 IPC（智能体的 upload_file 工具用）。 */
+/**
+ * 把图片放进系统剪贴板，再在 guest 里模拟一次**真实的** Ctrl+V 粘贴。
+ *
+ * 【为什么要有这条路】
+ * 有些站点的上传组件（微博就是典型）不接受程序化给 file input 赋值：
+ * 组件读走文件后立刻把 input 清空并自行上传，或者干脆只认「用户手动选择」这一条路径。
+ * 剪贴板粘贴走的是浏览器编辑命令的原生通道，等价于用户自己按了 Ctrl+V，
+ * 页面的 paste 处理器能拿到真正的图片数据。
+ *
+ * 注意：会覆盖系统剪贴板内容（先 clear 再写图片，避免把旧文字一起粘进输入框）。
+ * @param {{webContentsId?:number, path?:string}} payload
+ */
+async function pasteImageIntoPage(payload) {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const file = checkFile(p.path);
+  if (!file.ok) return file;
+  let img = null;
+  try {
+    img = nativeImage.createFromPath(file.path);
+  } catch (_) {
+    img = null;
+  }
+  if (!img || img.isEmpty()) return { ok: false, error: '图片无法读取：' + file.path };
+
+  const id = parseInt(p.webContentsId, 10);
+  if (!Number.isFinite(id) || id <= 0) return { ok: false, error: '无法定位目标标签页' };
+  const wc = webContents.fromId(id);
+  if (!wc || wc.isDestroyed()) return { ok: false, error: '目标标签页已关闭' };
+
+  try {
+    clipboard.clear();
+    clipboard.writeImage(img);
+  } catch (e) {
+    return { ok: false, error: '写入剪贴板失败：' + String((e && e.message) || e).slice(0, 120) };
+  }
+
+  const dbg = wc.debugger;
+  const attached = !dbg.isAttached();
+  try {
+    if (attached) dbg.attach(DEBUGGER_PROTOCOL);
+    // 真实按键事件（Ctrl+V）：页面收到的是浏览器原生 paste 事件，
+    // 事件里带得到剪贴板里的图片数据（合成事件带不到）。
+    await dbg.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown', modifiers: 2, key: 'Control', code: 'ControlLeft',
+      windowsVirtualKeyCode: 17, nativeVirtualKeyCode: 17
+    });
+    await dbg.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyDown', modifiers: 2, key: 'v', code: 'KeyV',
+      windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, text: 'v', unmodifiedText: 'v'
+    });
+    await dbg.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp', modifiers: 2, key: 'v', code: 'KeyV',
+      windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86
+    });
+    await dbg.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp', modifiers: 0, key: 'Control', code: 'ControlLeft',
+      windowsVirtualKeyCode: 17, nativeVirtualKeyCode: 17
+    });
+    return {
+      ok: true,
+      path: file.path,
+      name: file.name,
+      size: file.size,
+      note: '已把「' + file.name + '」复制到剪贴板并在页面里粘贴了一次；'
+        + '页面若支持粘贴上传，会自行开始上传（等几秒再看预览图）'
+    };
+  } catch (e) {
+    return { ok: false, error: '粘贴失败：' + String((e && e.message) || e).slice(0, 200) };
+  } finally {
+    if (attached) {
+      try { dbg.detach(); } catch (_) { /* ignore */ }
+    }
+  }
+}
+
+/** 主进程注册 IPC（智能体的 upload_file / paste_image 工具用）。 */
 function setupAgentUpload() {
   ipcMain.handle('mb-agent-upload-file', (_e, payload) => uploadFileToInput(payload));
+  ipcMain.handle('mb-agent-paste-image', (_e, payload) => pasteImageIntoPage(payload));
 }
 
 module.exports = {
@@ -91,5 +167,6 @@ module.exports = {
   MAX_SELECTOR_LEN,
   checkFile,
   uploadFileToInput,
+  pasteImageIntoPage,
   setupAgentUpload
 };

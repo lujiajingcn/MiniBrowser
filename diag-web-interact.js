@@ -113,6 +113,32 @@ app.whenReady().then(async () => {
     });
     check('js 读取 DOM 文本', jsRes && jsRes.ok && jsRes.value === '原微博正文', JSON.stringify(jsRes));
 
+    // 多语句代码：模型平时就是这么写的（var 声明 + 赋值 + return）。
+    // 旧实现把代码包成 `return (代码)`，多语句直接解析不了，还报成「页面可能已跳转」，
+    // 模型会误以为页面上下文被限制、放弃用 DOM 检查页面状态（微博那次就是这么卡住的）。
+    const multiRes = await roundTrip({
+      action: 'web_interact', interact: { action: 'js', code: 'var t = document.getElementById("title"); var n = t.textContent; return n;' }
+    });
+    check('js 支持多语句（var + return）', multiRes && multiRes.ok && multiRes.value === '原微博正文', JSON.stringify(multiRes));
+
+    const stmtRes = await roundTrip({
+      action: 'web_interact', interact: { action: 'js', code: 'var a = 1; var b = 2; return a + b;' }
+    });
+    check('js 多语句可返回计算结果', stmtRes && stmtRes.ok && stmtRes.value === 3, JSON.stringify(stmtRes));
+
+    // 表达式结尾多一个分号：仍应取到值
+    const semiRes = await roundTrip({
+      action: 'web_interact', interact: { action: 'js', code: 'document.getElementById("title").textContent;' }
+    });
+    check('js 表达式结尾带分号仍能取到值', semiRes && semiRes.ok && semiRes.value === '原微博正文', JSON.stringify(semiRes));
+
+    // 真正的语法错误：要如实说是「代码没解析成脚本」，而不是「页面可能已跳转」
+    const badRes = await roundTrip({
+      action: 'web_interact', interact: { action: 'js', code: 'var = ;' }
+    });
+    check('语法错误如实报为「代码没解析成可执行脚本」',
+      badRes && badRes.ok === false && /没能解析成可执行脚本/.test(badRes.error || ''), JSON.stringify(badRes));
+
     const fetchRes = await roundTrip({
       action: 'web_interact', interact: { action: 'js', code: 'typeof fetch' }
     });

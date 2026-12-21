@@ -1,20 +1,22 @@
 'use strict';
 
 /**
- * upload_file 端到端诊断（Electron）。
+ * upload_file / paste_image 端到端诊断（Electron）。
  *
- * 覆盖「把本地文件挂到网页的文件输入框」这条链路：
+ * 覆盖「把本地文件挂到网页的文件输入框」「把图片粘进网页」两条链路：
  *  1. 主进程 mb-agent-doc-command → preload → agent-panel → renderer.js mbDocCommand
- *     → window.electronAPI.agentUploadFile → 主进程 CDP DOM.setFileInputFiles；
- *  2. 页面真的收到了文件：input.files[0].name / .size 正确，且 change 事件被触发
- *     （这正是 guest 里用 DataTransfer 注入做不到的那一步）；
- *  3. 失败路径如实回传：文件不存在、selector 匹配不到，都必须 ok:false 而不是假装成功。
+ *     → window.electronAPI.agentUploadFile / agentPasteImage → 主进程 CDP；
+ *  2. upload_file：页面真的收到了文件（change 事件、input.files 内容），
+ *     并且返回的诊断字段（changeEvents / stillInInput / inputs）如实；
+ *  3. paste_image：剪贴板里的图片能被页面以真实的 paste 事件收到
+ *     （这正是「程序化赋值的 File 被上传组件清空」时的替代路径）；
+ *  4. 失败路径如实回传：文件不存在、selector 匹配不到，都必须 ok:false 而不是假装成功。
  *
  * 运行：electron --disable-gpu --no-sandbox diag-agent-upload.js
  * 结果：%TEMP%/mb-agent-upload-diag/result.json
  */
 
-const { app, BrowserWindow, protocol, ipcMain } = require('electron');
+const { app, BrowserWindow, protocol, ipcMain, clipboard, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -31,9 +33,20 @@ app.setPath('userData', path.join(OUT_DIR, 'userdata'));
 const cp = require('./content-protocol.js');
 cp.registerPrivileges(protocol);
 
-// 1×1 透明 PNG：用来验证「网页拿到的就是这个文件」
-const PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==';
+// 4×4 红色 PNG（用 nativeImage 生成，保证是真 PNG 而不是手写的字节流）：
+// 用来验证「网页拿到的就是这个文件」，以及「图片能被写进剪贴板」。
+function makePng() {
+  const w = 4;
+  const h = 4;
+  const buf = Buffer.alloc(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    buf[i * 4] = 220;
+    buf[i * 4 + 1] = 40;
+    buf[i * 4 + 2] = 40;
+    buf[i * 4 + 3] = 255;
+  }
+  return nativeImage.createFromBitmap(buf, { width: w, height: h }).toPNG();
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const result = { at: new Date().toISOString(), checks: [], errors: [], pass: false };
@@ -50,14 +63,27 @@ function save() {
 setTimeout(() => { result.errors.push('watchdog'); save(); app.exit(1); }, 90000);
 
 app.whenReady().then(async () => {
+  // 诊断会写系统剪贴板：先存后还，别把用户剪贴板里的东西弄丢。
+  let restoreClip = () => {};
   try {
     try { fs.rmSync(OUT_DIR, { recursive: true, force: true }); } catch (_) { /* ignore */ }
     fs.mkdirSync(OUT_DIR, { recursive: true });
-    fs.writeFileSync(UPLOAD_FILE, Buffer.from(PNG_BASE64, 'base64'));
+    fs.writeFileSync(UPLOAD_FILE, makePng());
     cp.registerHandler(protocol);
     require('./agent-core.js').setupAgent();
     // 渲染层启动时问的「新窗口启动参数」：真实 app 由 main.js 注册，诊断里给个空实现免得刷错误。
     ipcMain.handle('mb-take-window-launch', () => null);
+
+    const savedClip = { text: '', image: null };
+    try { savedClip.text = clipboard.readText(); } catch (_) { /* ignore */ }
+    try { const im = clipboard.readImage(); savedClip.image = im && !im.isEmpty() ? im : null; } catch (_) { /* ignore */ }
+    restoreClip = () => {
+      try {
+        clipboard.clear();
+        if (savedClip.text) clipboard.writeText(savedClip.text);
+        if (savedClip.image) clipboard.writeImage(savedClip.image);
+      } catch (_) { /* ignore */ }
+    };
 
     let guest = null;
     app.on('web-contents-created', (_e, wc) => { if (wc.getType() === 'webview') guest = wc; });
@@ -94,24 +120,28 @@ app.whenReady().then(async () => {
     await win.loadFile(path.join(ROOT, 'index.html'));
     await sleep(1500);
 
-    // 建一个带文件输入框的页面（模拟微博的图片上传框）
+    // 建一个带文件输入框 + 发帖输入框的页面（模拟微博的发帖器）
     await js("createTab('data:text/html;charset=utf-8,' + " + JSON.stringify(encodeURIComponent('<!doctype html><html><body></body></html>')) + "); true");
     for (let i = 0; i < 50 && !guest; i++) await sleep(200);
     await sleep(700);
     await guest.executeJavaScript([
       'document.body.innerHTML = ',
-      JSON.stringify('<input type="file" id="pick"><div id="state">未选择</div>'),
-      '; window.__picked = "";',
+      JSON.stringify('<input type="file" id="pick"><textarea id="say"></textarea><div id="state">未选择</div>'),
+      '; window.__picked = ""; window.__pasted = "";',
       'document.getElementById("pick").addEventListener("change", function(){',
       '  window.__picked = this.files && this.files[0] ? this.files[0].name : "";',
       '  document.getElementById("state").textContent = window.__picked;',
       '});',
+      'document.getElementById("say").addEventListener("paste", function(e){',
+      '  var f = e.clipboardData && e.clipboardData.files && e.clipboardData.files[0];',
+      '  window.__pasted = f ? (f.name + "|" + f.size) : "none";',
+      '});',
       'true'
     ].join(''));
     const hasInput = await js('(function(){var wv=activeWebview();return wv?wv.executeJavaScript(\'!!document.getElementById("pick")\'):Promise.resolve(false);})()');
-    check('测试页面已就绪（存在 file input）', hasInput === true, String(hasInput));
+    check('测试页面已就绪（存在 file input 与发帖框）', hasInput === true, String(hasInput));
 
-    // 正常路径：把 PNG 挂到输入框
+    // ---- upload_file ----
     const up = await roundTrip({
       action: 'upload_file', selector: '#pick', path: UPLOAD_FILE
     });
@@ -130,6 +160,12 @@ app.whenReady().then(async () => {
     const size = fs.statSync(UPLOAD_FILE).size;
     check('文件大小一致', String(files) === '1|' + size, String(files) + ' 期望 1|' + size);
 
+    check('诊断字段如实：changeEvents 大于 0', !!(up && up.changeEvents > 0), String(up && up.changeEvents));
+    check('诊断字段如实：inputs 列出页面上的 file input', !!(up && Array.isArray(up.inputs) && up.inputs.length === 1),
+      JSON.stringify(up && up.inputs));
+    check('诊断字段如实：stillInInput 反映输入框当前文件数',
+      up && (up.stillInInput === 0 || up.stillInInput === 1), String(up && up.stillInInput));
+
     // 失败路径：文件不存在
     const miss = await roundTrip({
       action: 'upload_file', selector: '#pick', path: path.join(OUT_DIR, 'no-such-file.png')
@@ -142,10 +178,23 @@ app.whenReady().then(async () => {
     });
     check('找不到输入框时如实报错', !!(noInput && noInput.ok === false && /找不到/.test(noInput.error || '')), JSON.stringify(noInput));
 
+    // ---- paste_image：图片进剪贴板 → 页面收到真实 paste 事件 ----
+    const paste = await roundTrip({
+      action: 'paste_image', path: UPLOAD_FILE, selector: '#say'
+    });
+    check('paste_image 执行成功', !!(paste && paste.ok), JSON.stringify(paste));
+    check('焦点已放到指定输入框', !!(paste && paste.focused === 'textarea'), String(paste && paste.focused));
+
+    await sleep(500);
+    const pasted = await guest.executeJavaScript('window.__pasted');
+    // 剪贴板里的图片被粘贴时，浏览器会重新编码成 image.png，文件名不必与源文件一致。
+    check('页面通过 paste 事件收到了剪贴板里的图片', /\.png\|\d+/.test(String(pasted)), String(pasted));
+
     result.pass = result.errors.length === 0;
   } catch (e) {
     result.errors.push('exception: ' + (e && e.stack || String(e)));
   } finally {
+    restoreClip();
     save();
     console.log('DIAG_AGENT_UPLOAD ' + JSON.stringify(result));
     app.exit(result.pass ? 0 : 1);

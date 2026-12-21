@@ -7791,16 +7791,22 @@ async function mbDocCommand(args, ownerTab) {
         if (!r.ok) return { ok: false, error: r.error || '点击失败' };
         return { ok: true, action: 'click', tag: r.tag, text: r.text, note: '已点击元素：' + (r.tag || '?') + '「' + (r.text || '') + '」' };
       } catch (e) {
-        return { ok: false, error: '点击执行失败（页面可能已跳转）：' + String(e && e.message || e).slice(0, 120) };
+        return { ok: false, error: '点击执行失败：' + String((e && e.message) || e).slice(0, 160) };
       }
     }
     if (ia === 'js') {
       const code = String(interact.code || '');
       if (!code || code.length > 10000) return { ok: false, error: '脚本为空或过长' };
-      // 原样执行模型代码：await 结果，支持 async/Promise；全局不遮蔽。
-      const script = `(async function(){
+      // 模型给的多半是**语句**（var x = ...; return x; console.log(...)），不是单个表达式。
+      // 原来只把代码包成 `return (代码)`，语句一多整个脚本就解析不了，
+      // Electron 抛的是「Script failed to execute」，而回给模型的却是「页面可能已跳转」，
+      // 模型会误以为页面上下文被限制、直接放弃检查 DOM（微博那次就是这么卡住的）。
+      //
+      // 所以这里跑两遍：先按表达式执行；整个脚本抛异常（说明压根没解析过）时，
+      // 再按「函数体」执行一遍 —— 后者支持多语句，也支持用 return 交回结果。
+      const wrap = (body) => `(async function(){
         try {
-          var v = await (async function(){ return (${code}); })();
+          var v = await (async function(){ ${body} })();
           if (v === undefined) v = null;
           var out;
           try { out = JSON.stringify(v); } catch (e) { out = JSON.stringify(String(v)); }
@@ -7808,16 +7814,33 @@ async function mbDocCommand(args, ownerTab) {
           return {ok:true, value:out};
         } catch (e) { return {ok:false, error:String(e && e.message || e).slice(0,200)}; }
       })()`;
+      // 表达式形式：结尾多一个分号也算表达式，剥掉再包。
+      const exprBody = 'return (' + code.replace(/;\s*$/, '') + ');';
+      const bodyBody = code;
+      let raw = null;
+      let parseFailed = false;
       try {
-        const raw = await wv.executeJavaScript(script);
-        const r = raw && typeof raw === 'object' ? raw : {};
-        if (!r.ok) return { ok: false, error: r.error || '脚本执行失败' };
-        let value = r.value;
-        try { value = JSON.parse(r.value); } catch (_) { /* 保留字符串 */ }
-        return { ok: true, action: 'js', value, note: '脚本已执行' };
+        raw = await wv.executeJavaScript(wrap(exprBody));
       } catch (e) {
-        return { ok: false, error: '脚本执行失败（页面可能已跳转）：' + String(e && e.message || e).slice(0, 120) };
+        parseFailed = true;
       }
+      if (parseFailed) {
+        try {
+          raw = await wv.executeJavaScript(wrap(bodyBody));
+        } catch (e2) {
+          const msg = String((e2 && e2.message) || e2);
+          // 「Script failed to execute」= 代码没解析成脚本（语法错 / 页面上下文没了，两种都如实说）。
+          const detail = /Script failed to execute/i.test(msg)
+            ? '代码没能解析成可执行脚本（可能是语法错误；多语句写法请用 return 交回结果）'
+            : msg.slice(0, 200);
+          return { ok: false, error: '脚本执行失败：' + detail };
+        }
+      }
+      const r = raw && typeof raw === 'object' ? raw : {};
+      if (!r.ok) return { ok: false, error: r.error || '脚本执行失败' };
+      let value = r.value;
+      try { value = JSON.parse(r.value); } catch (_) { /* 保留字符串 */ }
+      return { ok: true, action: 'js', value, note: '脚本已执行' };
     }
     return { ok: false, error: '未知的交互动作：' + (ia || '(空)') };
   }
@@ -7838,33 +7861,124 @@ async function mbDocCommand(args, ownerTab) {
       wcId = typeof wv.getWebContentsId === 'function' ? wv.getWebContentsId() : 0;
     } catch (_) { wcId = 0; }
     if (!wcId) return { ok: false, error: '无法定位当前标签页的渲染进程' };
+    // 先在目标 input 上挂监听，并统计页面上的所有 file input：
+    // 很多上传组件读完文件就把 input 清空（这是正常现象，不是失败），
+    // 只有「change 有没有来 / 页面读到了什么 / 页面上有几个 input」能说明真实情况。
+    let inputs = [];
+    try {
+      inputs = await wv.executeJavaScript(
+        '(function(){' +
+        'var out=[];' +
+        'var list=document.querySelectorAll("input[type=file]");' +
+        'for (var i=0;i<list.length;i++){' +
+        '  var el=list[i];' +
+        '  out.push({ index:i, id:el.id||"", cls:String(el.className||"").slice(0,60),' +
+        '    accept:el.getAttribute("accept")||"", visible:!!el.offsetParent, files:el.files?el.files.length:0 });' +
+        '}' +
+        'return out;})()'
+      ) || [];
+    } catch (_) { inputs = []; }
+    try {
+      await wv.executeJavaScript(
+        '(function(){var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+        'if(!el) return false;' +
+        'window.__mbUploadWatch = { events:0, name:"", size:0, at:"" };' +
+        'if(!el.__mbWatched){ el.__mbWatched = true;' +
+        '  el.addEventListener("change", function(){ var f=this.files&&this.files[0];' +
+        '    var w=window.__mbUploadWatch; w.events++; w.name=f?f.name:""; w.size=f?f.size:0; w.at=new Date().toISOString(); }); }' +
+        'return true;})()'
+      );
+    } catch (_) { /* 监听挂不上不影响上传本身 */ }
+
     let r = null;
     try {
       r = await window.electronAPI.agentUploadFile({ webContentsId: wcId, selector: selector, path: filePath });
     } catch (e) {
       return { ok: false, error: '上传调用失败：' + String(e && e.message || e).slice(0, 120) };
     }
-    if (!r || !r.ok) return { ok: false, error: (r && r.error) || '上传失败' };
-    // 回读页面确认：上传组件有时会在 change 之后立刻清空 input，
-    // 所以这里只如实报告当前读到的文件名，不据此断言「上传成功」。
-    let picked = '';
+    if (!r || !r.ok) {
+      return { ok: false, error: (r && r.error) || '上传失败', inputs: inputs };
+    }
+
+    // 给页面一点时间把 change 处理掉（上传组件可能接着就发请求）。
+    await new Promise((res) => setTimeout(res, 800));
+    let watch = null;
+    let still = -1;
     try {
       const raw = await wv.executeJavaScript(
-        '(function(){var el=document.querySelector(' + JSON.stringify(selector) + ');' +
-        'if(!el||!el.files||!el.files.length)return "";' +
-        'return el.files[0].name;})()'
+        '(function(){var w=window.__mbUploadWatch||{events:0,name:"",size:0};' +
+        'var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+        'return { events:w.events||0, name:w.name||"", size:w.size||0,' +
+        '  still: el&&el.files?el.files.length:-1 };})()'
       );
-      picked = String(raw || '');
-    } catch (_) { picked = ''; }
+      watch = raw && typeof raw === 'object' ? raw : null;
+      if (watch && typeof watch.still === 'number') still = watch.still;
+    } catch (_) { watch = null; }
+
+    const changeEvents = watch ? Number(watch.events) || 0 : 0;
+    const pageSaw = watch ? String(watch.name || '') : '';
+    const consumed = changeEvents > 0;
     return {
       ok: true,
       path: r.path,
       name: r.name,
       size: r.size,
-      picked: picked,
-      note: picked
-        ? '已把「' + r.name + '」挂到页面文件输入框（页面读到 ' + picked + '）'
-        : '已把「' + r.name + '」挂到页面文件输入框'
+      picked: pageSaw,
+      changeEvents: changeEvents,
+      stillInInput: still,
+      inputs: inputs,
+      note: consumed
+        ? '已把「' + r.name + '」交给页面文件输入框：change 事件触发了 ' + changeEvents + ' 次'
+          + (pageSaw ? '，页面读到「' + pageSaw + '」' : '')
+          + (still === 0 ? '；输入框已被清空 —— 这是上传组件读完文件的正常现象，上传可能正在进行，'
+                          + '请等 3~5 秒再看页面预览图，不要立刻判定失败' : '')
+        : '已给页面文件输入框赋值，但没有等到 change 事件：'
+          + '多半是选错了输入框（页面上共有 ' + (inputs.length || 0) + ' 个 file input），'
+          + '请用更精确的 selector 重试，或改用 paste_image 走剪贴板粘贴'
+    };
+  }
+
+  // ---- 图片走剪贴板粘贴（paste_image 工具） ----
+  // 有些站点的上传组件不认「程序化给 file input 赋值」，只认用户手动选文件 / 粘贴。
+  // 剪贴板粘贴走浏览器原生粘贴命令，等价于用户自己按了 Ctrl+V。
+  if (action === 'paste_image') {
+    const filePath = String(args.path || '').trim();
+    const selector = String(args.selector || '').trim();
+    if (!filePath) return { ok: false, error: '缺少要粘贴的图片路径' };
+    if (!window.electronAPI || !window.electronAPI.agentPasteImage) {
+      return { ok: false, error: '当前环境不支持剪贴板粘贴' };
+    }
+    let wcId = 0;
+    try {
+      wcId = typeof wv.getWebContentsId === 'function' ? wv.getWebContentsId() : 0;
+    } catch (_) { wcId = 0; }
+    if (!wcId) return { ok: false, error: '无法定位当前标签页的渲染进程' };
+    // 先把焦点放到目标输入框（微博的发帖框），否则 Ctrl+V 不知道往哪粘
+    let focused = '';
+    if (selector) {
+      try {
+        focused = String(await wv.executeJavaScript(
+          '(function(){var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+          'if(!el)return ""; try{el.focus();}catch(e){}' +
+          'return (el.tagName||"").toLowerCase();})()'
+        ) || '');
+      } catch (_) { focused = ''; }
+    }
+    let r = null;
+    try {
+      r = await window.electronAPI.agentPasteImage({ webContentsId: wcId, path: filePath });
+    } catch (e) {
+      return { ok: false, error: '粘贴调用失败：' + String(e && e.message || e).slice(0, 120) };
+    }
+    if (!r || !r.ok) return { ok: false, error: (r && r.error) || '粘贴失败' };
+    return {
+      ok: true,
+      path: r.path,
+      name: r.name,
+      focused: focused,
+      note: '已把「' + r.name + '」复制到剪贴板并在页面里粘贴了一次'
+        + (focused ? '（焦点已放到 ' + focused + '）' : '')
+        + '；等 3~5 秒看页面是否出现预览图'
     };
   }
 

@@ -1523,6 +1523,15 @@ async function executeTool(name, args, ctrl) {
       interact: args
     }, 60000);
   }
+  if (name === 'paste_image') {
+    // 图片进剪贴板 + 在 guest 里模拟一次真实 Ctrl+V：
+    // 微博这类只认「用户手动选文件 / 粘贴」的上传组件，走这条路才收得到图。
+    return requestRendererDocCommand(ctrl, {
+      action: 'paste_image',
+      path: args.path,
+      selector: args.selector
+    });
+  }
   if (name === 'upload_file') {
     // 把本地文件挂到网页的文件输入框：真正的赋值由主进程用 CDP 完成（DOM.setFileInputFiles），
     // 渲染层负责定位当前标签页的 guest —— guest 里用 DataTransfer 注入不可靠。

@@ -464,6 +464,28 @@ test('本地文件上传：upload_file 参数校验与风险分级', () => {
   assert.equal(P.parseToolArguments('upload_file', JSON.stringify({ selector: 'x'.repeat(400), path: 'C:/tmp/a.png' })).ok, false);
   assert.ok(P.describeToolAction('upload_file', { selector: '#pick', path: 'C:/tmp/a.png' }).title.includes('上传'));
 });
+test('剪贴板粘贴图片：paste_image 参数校验与风险分级', () => {
+  assert.ok(P.TOOL_DEFINITIONS.some((d) => d.function.name === 'paste_image'));
+  assert.ok(P.buildSystemPrompt(null).includes('paste_image'));
+  // 会把本地图片交给网页（微博等站点会随即上传）→ 需确认
+  assert.equal(P.toolNeedsApproval('paste_image'), true);
+  const r = P.parseToolArguments('paste_image', '{"path":"C:/tmp/a.png","selector":"textarea"}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.path, 'C:/tmp/a.png');
+  assert.equal(r.args.selector, 'textarea');
+  // selector 可选；相对路径与空路径要拒绝
+  assert.deepEqual(P.parseToolArguments('paste_image', '{"path":"C:/tmp/a.png"}').args, { path: 'C:/tmp/a.png' });
+  assert.equal(P.parseToolArguments('paste_image', '{"path":"a.png"}').ok, false);
+  assert.equal(P.parseToolArguments('paste_image', '{}').ok, false);
+  assert.ok(P.describeToolAction('paste_image', { path: 'C:/tmp/a.png' }).title.includes('粘贴'));
+});
+test('用户明确授权直接执行时视为已确认，不再重复询问', () => {
+  const p = P.buildSystemPrompt(null);
+  assert.ok(p.includes('直接发送，不用等我确认'));
+  assert.ok(p.includes('视为已确认'));
+  // 网页端提示词也要带这条规则。
+  assert.ok(P.buildWebToolPrompt(P.TOOL_DEFINITIONS).includes('不再重复询问'));
+});
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }

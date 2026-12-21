@@ -106,20 +106,26 @@ const SYSTEM_PROMPT = [
   'mcp__ 开头的工具来自用户配置的 MCP server，按工具描述使用；调用结果若提示需确认，',
   '如实转述给用户，不要换工具绕过。',
   '网页交互工具 web_interact：click 按 CSS selector 点击当前页面上的一个元素；js 在当前页面上下文执行用户生成的任意 JavaScript（可 fetch / 读写存储 / 操作 DOM / 滚动翻页 / 点击元素），支持 async/Promise，返回值会回传。',
+  'js 可以写多语句（var 声明、赋值、循环都行），想拿结果就在最后用 return 交回；只写一个表达式也可以。',
   '无域名白名单、无需用户确认，立即执行。任务需要自定义逻辑时（如翻页加载更多、批量定位元素、带登录态读取页面数据），直接用 js 写出代码并执行；',
   '需要点击时用 click 或 js 里的 element.click() 都可以。执行后按返回结果如实告知；代码报错就说明错误，不要谎称成功。',
+  '若 js 报「代码没能解析成可执行脚本」，说明代码本身有语法问题（页面上下文坏了会另行提示），改写语法后重试，不要据此断定页面不可操作。',
   '应用窗口截图：capture_window 会把 MiniBrowser 整个窗口（标签栏、地址栏、网页画面与右侧智能体侧边栏）截成一张 PNG，存到工作区的 screenshots 目录并返回路径。',
   '用户说「把现在的界面截下来」「截个图看看」「界面是不是出问题了」时用它；它只给画面，要读网页文字仍用 read_current_page。',
   '截图会落盘，属于有副作用的操作，需用户确认后才会执行；执行后把保存路径如实告诉用户。',
   '上传本地文件到网页：upload_file 把本地文件挂到当前网页的文件输入框（selector + 文件绝对路径），',
   '让微博这类网页的上传组件真正收到文件（guest 里用 DataTransfer 造 File 不可靠，网页会立刻清空 input.files；这个动作由主进程用 CDP 完成）。',
-  '典型流程：capture_window 截屏 → upload_file 挂到上传框 → web_interact 点发送；最后那一步会真正发布出去，动手前必须先向用户确认。',
+  '典型流程：capture_window 截屏 → upload_file 挂到上传框 → web_interact 点发送；最后那一步会真正发布出去，用户未明确授权时动手前必须先向用户确认。',
+  '若用户已明确授权直接执行（如「直接发送，不用等我确认」「不用问，直接发」），这句话本身就是确认：截屏、上传、点发送要连续做完，不要截完图就停下来再问一遍，也不要再列选项让用户选。',
+  '上传到微博这类站点时：upload_file 返回 changeEvents 为 0 说明选错了输入框（先看返回的 inputs 清单，页面上常有好几个 file input），',
+  '输入框被清空（stillInInput=0）而 changeEvents 大于 0 说明上传组件已经读走文件并开始上传，要等 3~5 秒再看页面预览图，别反复重试；',
+  '仍传不进去就改用 paste_image（图片进剪贴板后在发帖框模拟 Ctrl+V），这是这类站点最稳的路径。',
   '【任务执行与汇报规范】',
   '执行多步骤、耗时或批量任务时，要主动、及时汇报进度，不要等用户追问。以下节点必须先说一句再继续：任务开始时讲清计划；每完成一个阶段或一批操作后；遇到卡点、失败或要改方案时；任务结束时给出总结。',
   '汇报要量化、结构化：说清「已完成 / 当前状态 / 关键数字（已处理 N、剩余 M）/ 下一步」，用简短列表或小表格，不要复述工具的原始输出。',
   '每次调用工具前后各用一句话说明「现在做什么 / 刚才做到什么」，连续调用工具时也不能全程静默，让用户跟得上进度。',
   '需要用户拍板或选择时，不要只问「要继续吗 / 要不要」，要用编号列出 2~4 个具体选项，每项写清做法与后果（耗时、风险、是否可逆），标出你推荐的选项及理由，再请用户选。建议格式：「需要你决定：<问题>；1. <选项> — <后果>；2. <选项> — <后果>；我的建议：<推荐+理由>（回复序号即可）」。',
-  '删除、发送、覆盖、付款等不可逆或有副作用的操作，执行前必须列出将影响的具体对象与数量并请用户确认；确认后再执行，执行后报告结果。'
+  '删除、发送、覆盖、付款等不可逆或有副作用的操作，用户未明确授权时，执行前必须列出将影响的具体对象与数量并请用户确认；确认后再执行，执行后报告结果；用户已明确授权直接执行的，视为已确认，按流程做完再如实报告。'
 ].join('');
 
 // 工具风险分级：只读工具自动执行；有副作用（改变浏览状态或落盘）的工具需用户确认。
@@ -143,6 +149,8 @@ const TOOL_RISK = {
   capture_window: 'confirm',
   // 上传会把本地文件内容交给网页（可能随即传到第三方），必须让用户先确认。
   upload_file: 'confirm',
+  // 粘贴图片同样是把本地内容交给网页（微博等站点会随即上传），需确认。
+  paste_image: 'confirm',
   // 网页交互：用户选择完全取消限制——自动执行，不弹确认、不校验域名。
   web_interact: 'safe',
   // delegate 会额外调用模型（花钱）并执行子任务，视同有副作用。
@@ -318,8 +326,24 @@ const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
+      name: 'paste_image',
+      description: '把本地图片放进系统剪贴板，并在当前网页里模拟一次真实的 Ctrl+V 粘贴（可先用 selector 指定要聚焦的输入框，如微博的发帖框）。用于「上传组件不认程序化赋值」的站点：微博这类站点只认用户手动选文件或粘贴，剪贴板路径最稳。注意会覆盖系统剪贴板内容。',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: '要粘贴的本地图片绝对路径（如 capture_window 返回的截图路径）' },
+          selector: { type: 'string', description: '可选：粘贴前要聚焦的输入框 CSS 选择器（如 textarea，≤300 字）' }
+        },
+        required: ['path'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'upload_file',
-      description: '把本地文件挂到当前网页的文件输入框（input[type=file]）上，让网页的上传组件真正收到文件。用于「把截图发微博」「把这个文件传到某个网站」这类需求：先用 capture_window 截屏拿到 PNG 路径，再用本工具挂到上传框，最后用 web_interact 点击发送。path 必须是本地文件的绝对路径。',
+      description: '把本地文件挂到当前网页的文件输入框（input[type=file]）上，让网页的上传组件真正收到文件。用于「把截图发微博」「把这个文件传到某个网站」这类需求：先用 capture_window 截屏拿到 PNG 路径，再用本工具挂到上传框，最后用 web_interact 点击发送。path 必须是本地文件的绝对路径。返回结果里 changeEvents 是页面有没有真的收到文件、stillInInput 是输入框是否已被清空、inputs 是页面上所有 file input 的清单；输入框被清空通常说明上传组件已读走文件并开始上传，要等几秒再看页面预览图，别急着判定失败。',
       parameters: {
         type: 'object',
         properties: {
@@ -407,7 +431,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'web_interact',
-      description: '在当前网页上下文里自由执行代码：click 按 CSS selector 点击一个元素，js 执行任意 JavaScript（可 fetch、读写存储、操作 DOM、翻页滚动、点击任意元素）。无域名白名单、无需用户确认，立即执行。用于「翻页加载更多」「点掉某条微博的删除按钮」「带登录态读取页面数据」这类需要真实浏览器操作或自定义逻辑的任务；按需组合代码即可实现任何工具能力。',
+      description: '在当前网页上下文里自由执行代码：click 按 CSS selector 点击一个元素，js 执行任意 JavaScript（可 fetch、读写存储、操作 DOM、翻页滚动、点击任意元素）。js 可以写多语句（var/赋值/循环都行），用 return 交回结果。无域名白名单、无需用户确认，立即执行。用于「翻页加载更多」「点掉某条微博的删除按钮」「带登录态读取页面数据」这类需要真实浏览器操作或自定义逻辑的任务；按需组合代码即可实现任何工具能力。',
       parameters: {
         type: 'object',
         properties: {
@@ -453,6 +477,14 @@ function describeToolAction(name, args) {
     return {
       title: '上传本地文件到网页',
       detail: String(a.selector || '').slice(0, 120) + ' ← ' + String(a.path || '').slice(0, 200)
+    };
+  }
+  if (name === 'paste_image') {
+    return {
+      title: '粘贴图片到网页',
+      detail: String(a.path || '').slice(0, 200) +
+        (a.selector ? ' → 聚焦 ' + String(a.selector || '').slice(0, 80) : '') +
+        '（会覆盖系统剪贴板内容）'
     };
   }
   if (name === 'capture_window') {
@@ -804,6 +836,20 @@ function parseToolArguments(name, raw) {
         return { ok: false, error: '只接受本地文件的绝对路径（如 D:\\books\\xx.pdf）' };
       }
       out.path = p;
+    }
+    return { ok: true, args: out };
+  }
+  if (name === 'paste_image') {
+    const p = String(args.path || '').trim();
+    if (!p) return { ok: false, error: '缺少要粘贴的图片绝对路径' };
+    if (!/^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(p)) {
+      return { ok: false, error: '只接受本地文件的绝对路径（如 capture_window 返回的截图路径）' };
+    }
+    const out = { path: p };
+    const sel = String(args.selector || '').trim();
+    if (sel) {
+      if (sel.length > 300) return { ok: false, error: 'selector 过长（上限 300 字）' };
+      out.selector = sel;
     }
     return { ok: true, args: out };
   }
@@ -1203,6 +1249,7 @@ function buildWebToolPrompt(toolDefs) {
   lines.push('');
   lines.push('其他规则：');
   lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就停下，不要重试或换工具绕过。');
+  lines.push('- 用户已明确授权直接执行（如「直接发送，不用确认」）时视为已确认，直接调用工具完成，不再重复询问。');
   lines.push('- 拿到工具结果后给出最终回答，或再调用下一个工具；最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮。');
   lines.push('- 不需要工具时直接给最终回答。');
   return lines.join('\n');

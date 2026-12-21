@@ -235,6 +235,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentChat: (payload) => ipcRenderer.invoke('mb-agent-chat', payload),
   // 本地文件挂到网页的文件输入框（真正的赋值在主进程用 CDP 完成，见 agent-upload.js）
   agentUploadFile: (payload) => ipcRenderer.invoke('mb-agent-upload-file', payload),
+  // 图片进剪贴板并在页面里粘贴一次（绕过不认程序化赋值的上传组件）
+  agentPasteImage: (payload) => ipcRenderer.invoke('mb-agent-paste-image', payload),
   agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
   agentSessionForDoc: (payload) => ipcRenderer.invoke('mb-agent-session-for-doc', payload),
