@@ -221,14 +221,10 @@ body {
    抽屉为 fixed 覆盖层，不参与布局：offsetTop / fitScale 均不受影响。
    目录按钮在文档工具栏最左侧（用户指定），复用 .tb-btn 样式。 */
 
-/* 目录按钮：30px 按钮 + 27×19.6 横版图标（只保留用户圈选的三行列表，
-   viewBox 重新取景放大笔画），纯图形无文字节点。
-   双 class 提权确保尺寸稳定覆盖 .tb-btn。 */
-.tb-btn.tb-outline {
-  width: 30px;
-  height: 30px;
-}
-
+/* 目录按钮：图标与其它工具栏图标同尺寸（高度 12px），按钮沿用 .tb-btn 的 26×26。
+   目录图标是横版列表（viewBox 27.5×20，比例 1.375），按高度对齐 12px、
+   宽度取 12×1.375=16.5，这样不拉伸变形、笔画粗细（≈1.5px）与相邻图标一致。
+   纯图形无文字节点。 */
 .tb-outline.active {
   background: #2f80ed;
   color: #fff;
