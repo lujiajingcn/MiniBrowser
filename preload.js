@@ -430,6 +430,26 @@ contextBridge.exposeInMainWorld('electronAPI', {
   } catch (_) { /* 注入失败不影响浏览器主流程 */ }
 })();
 
+// 点读 UI 独立注入：工具栏「点读」开关 + 单击单词查词并朗读，不改任何他人 WIP 文件。
+// 注入顺序在词典 UI 之后 —— 点读复用同一张词典卡片。
+(function injectPointReadUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-point-read-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-point-read-ui-script';
+      s.src = 'point-read-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
 // 会话-文档归属 UI 独立注入：给历史会话补「某书笔记」徽标，不改 agent-panel.js。
 (function injectSessionDocUI() {
   try {

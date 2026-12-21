@@ -149,6 +149,189 @@ function shouldAttachPageM3u8(currentSrc, src) {
 
 const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint };
 // <<< END INLINED video-detect.js <<<
+// >>> BEGIN INLINED point-read-core.js (由 tools/inline-point-read.js 生成，请勿手改) >>>
+// 本段由 tools/inline-point-read.js 从 point-read-core.js 自动生成。
+// 理由见该脚本注释：<webview> 的 preload 沙箱无法 require 外部模块，
+// 不内联会导致整个 preload 加载失败、页内能力全部失效。
+// 请修改 point-read-core.js 后重新运行 node tools/inline-point-read.js
+//
+// 注意：这里刻意**不套 IIFE** —— 内联的函数与 const pr 需要对外可见，
+// 供下方 webview-preload 的其余代码使用。
+/**
+ * 点读取词规则（纯逻辑，不依赖 Electron / DOM，可在 Node 里直接单测）。
+ *
+ * 【移植来源】AudioBook 客户端
+ *   AudioBookPlayer/app/src/main/java/com/audiobook/audiobookplayer/DictionaryManager.kt
+ *   的 pointReadWordRangeAt / pointReadWordAt / isEnglishWord / stripWord，
+ *   规则逐条对齐（各函数注释里标注了对照关系）。
+ *
+ * 【为什么点读要有一套自己的取词规则】
+ * 「划词查词」（MiniBrowser 已有，见 dictionary-ui.js）拿到的选区**已经是一个词**，
+ * 只需剥掉首尾标点；而「点读」拿到的是**单击落点** —— 落点可能落在词中间
+ * （点 hello 的 e），也可能落在空白 / 标点 / 汉字上，必须自己确定词的边界。
+ * 输入形态不同，判定口径也不同，分开写才不会互相污染。
+ *
+ * 【与 AudioBook 的一处刻意偏差】
+ * AudioBook 不限词长；这里超过 MAX_WORD_LEN（64，与 dictionary.js 查词上限一致）
+ * 直接判定为不命中 —— 超长「词」在 ECDICT 里必然查不到，放行只会让用户
+ * 白等一次查词。
+ *
+ * 【本文件会被内联进 webview-preload.js】
+ * <webview> 的 preload 跑在完全沙箱化的 guest 进程里，require 不了任何外部模块，
+ * 不内联会导致**整个 preload 加载失败**、页内能力全部失效。
+ * 真源仍是本文件（Node 单测直接 require 它），由 tools/inline-point-read.js
+ * 同步进 webview-preload.js 的内联块。
+ */
+
+/** 查词词长上限：与 dictionary.js 的 MAX_WORD_LEN 一致。 */
+const MAX_WORD_LEN = 64;
+
+/**
+ * CJK / 假名 / 韩文的码位区间。
+ * 与 AudioBook DictionaryManager.isCjkOrKana **完全同口径** ——
+ * 「能否点读」与「能否查词」两处判定一旦分叉，就会出现
+ * 「点读认得但查不到」或「查得到但点不中」的错位。
+ */
+function isCjkCode(code) {
+  return (code >= 0x2e80 && code <= 0x9fff) ||
+         (code >= 0xac00 && code <= 0xd7af) ||
+         (code >= 0xf900 && code <= 0xfaff);
+}
+
+/** 是不是 CJK / 假名 / 韩文。 */
+function isCjk(ch) {
+  if (!ch) return false;
+  return isCjkCode(ch.codePointAt(0));
+}
+
+/**
+ * 是不是「英文字母」：Unicode 字母 **且** 不是 CJK。
+ * 对应 AudioBook 的「落点本身必须是 Char.isLetter 且不是 CJK」。
+ */
+function isEnglishLetter(ch) {
+  if (!ch) return false;
+  if (isCjk(ch)) return false;
+  return /\p{L}/u.test(ch);
+}
+
+/**
+ * 字母或数字。
+ *
+ * 【数字要不要并入词内】要 —— COVID19 / COVID-19 要能整体取到，
+ * 查询侧再由 stripWord 归一（连字符、撇号都被剔掉）命中词条。
+ * 注意这里包含 CJK 字母：与 AudioBook 的 Char.isLetterOrDigit 同口径，
+ * 「你好hello」会被扩成「你好hello」，随后被 isEnglishWord 判掉。
+ */
+function isAlnum(ch) {
+  if (!ch) return false;
+  return /[\p{L}\p{N}]/u.test(ch);
+}
+
+/**
+ * 词内允许出现的「连接符」—— 只在**词的内部**才继续扩展。
+ *
+ * 只有当连字符 / 撇号两侧都是字母数字时才算一个词的一部分：
+ *  - take-off / don't / it's  ⇒ 整个是一个词（ECDICT 里是真词条）
+ *  - word — word（破折号两侧有空格）、引号"、句尾 .  ⇒ 不是
+ *
+ * 判定「两侧有字母」是关键：不带这个条件，hello-world 连字符两侧都有字母会被
+ * 当成一整个词，而 he--ll 这种畸形串会被切碎。
+ */
+function isInnerJoiner(text, i) {
+  if (i <= 0 || i >= text.length - 1) return false;
+  const c = text[i];
+  if (c !== '-' && c !== '\u2019' && c !== '\u2018' && c !== "'") return false;
+  return isAlnum(text[i - 1]) && isAlnum(text[i + 1]);
+}
+
+/**
+ * strip-word：只保留字母数字并转小写。
+ * 与 MiniBrowser dictionary.js 的 stripWord、AudioBook DictionaryManager.stripWord
+ * 三方同口径（查词侧靠它把 take-off / Take Off / TAKEOFF 归一到同一个键）。
+ */
+function stripWord(text) {
+  return String(text || '').replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+}
+
+/**
+ * 是不是「可查的英文词」：
+ *  - 含 CJK 字符 → 不是英文词（点读不命中）
+ *  - stripWord 后为空（纯符号 / 标点）→ 不是
+ */
+function isEnglishWord(text) {
+  const s = String(text == null ? '' : text);
+  if (!s.trim()) return false;
+  for (const ch of s) {
+    if (isCjk(ch)) return false;
+  }
+  return stripWord(s).length > 0;
+}
+
+/**
+ * 点读取词（区间版）：返回命中词在 text 里的 **[start, end) 半开区间**；不命中返回 null。
+ *
+ * 与 AudioBook pointReadWordRangeAt 同规则（它返回闭区间，这里用半开区间，
+ * 方便直接喂给 DOM Range 的 setStart/setEnd）：
+ *  1. 落点必须是**字母且非 CJK** —— 点中文、点标点、点空白一律不命中；
+ *  2. 向两侧扩展：字母数字继续扩，词内连接符（take-off / don't）整体并入；
+ *  3. 扩出来的词必须通过 isEnglishWord（纯符号 / 含 CJK 一律不命中）。
+ *
+ * 【为什么落点不在词上就返回 null，而不是「找右边最近的词」】
+ * 那会让用户点句号弹出上一个词、或点中文字却查到英文 —— 定位错觉比「没反应」
+ * 更糟。调用方拿到 null 应当什么都不做，不要自己找替补词。
+ *
+ * @param {string} text 词所在的文本（一般是某个文本节点的内容）
+ * @param {number} offset 落点在该文本中的字符下标
+ * @returns {{start:number,end:number}|null}
+ */
+function pointReadWordRangeAt(text, offset) {
+  const s = String(text == null ? '' : text);
+  if (!s.length) return null;
+  const off = Number(offset);
+  if (!Number.isFinite(off) || off < 0 || off >= s.length) return null;
+  const idx = Math.floor(off);
+  // 落点本身必须是字母且非 CJK
+  if (!isEnglishLetter(s[idx])) return null;
+
+  let start = idx;
+  while (start > 0) {
+    if (isInnerJoiner(s, start - 1)) {
+      start -= 2;
+      continue;
+    }
+    if (!isAlnum(s[start - 1])) break;
+    start--;
+  }
+
+  let end = idx + 1;
+  while (end < s.length) {
+    if (isInnerJoiner(s, end)) {
+      end += 2;
+      continue;
+    }
+    if (!isAlnum(s[end])) break;
+    end++;
+  }
+
+  const word = s.slice(start, end);
+  if (!word || word.length > MAX_WORD_LEN) return null;
+  if (!isEnglishWord(word)) return null;
+  return { start, end };
+}
+
+/**
+ * 点读取词（只要词，不要位置）。区间版见 pointReadWordRangeAt。
+ * @returns {string|null}
+ */
+function pointReadWordAt(text, offset) {
+  const r = pointReadWordRangeAt(text, offset);
+  if (!r) return null;
+  return String(text).slice(r.start, r.end);
+}
+
+
+const pr = { MAX_WORD_LEN, isCjkCode, isCjk, isEnglishLetter, isAlnum, isInnerJoiner, stripWord, isEnglishWord, pointReadWordRangeAt };
+// <<< END INLINED point-read-core.js <<<
 
 // >>> BEGIN INLINED annotation-dom.js (由 tools/inline-annotation-dom.js 生成，请勿手改) >>>
 // 本段由 tools/inline-annotation-dom.js 从 annotation-dom.js 自动生成。
@@ -1998,5 +2181,353 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     };
     attempt(3);
   });
+})();
+
+
+// -------------------------------------------------------------------
+// 点读（Point Read）
+//
+// 宿主工具栏的「点读」开关打开后，单击本地文档正文里的**英文单词** →
+// 取词 → 高亮 → 上报宿主（宿主弹词典卡并朗读该词）。
+//
+// 【与 AudioBook Android「点读」的行为对齐】
+//  · 落点不在英文词上（中文 / 标点 / 空白）→ **什么都不做**。
+//    「找右边最近的词」会制造定位错觉，比「点了没反应」更糟。
+//  · 先点亮选中的词，再交给宿主查词 —— 即使词典没收录，用户也看到
+//    「我点的是这几个字母」，否则弹窗之外没有任何痕迹，像点了没反应。
+//  · 取词规则在 point-read-core.js（已内联在本文件上方，const pr），
+//    与宿主侧查词口径同源，不会出现「点读认得但查不到」的错位。
+//
+// 【为什么取词必须发生在 guest 里】
+// <webview> 是独立渲染进程，宿主拿不到页面的 DOM —— 落点落在哪个
+// 文本节点、词的边界在哪，只有 guest 自己知道。
+// -------------------------------------------------------------------
+(function setupPointReadGuest() {
+  const HL_NAME = 'mb-point-read';
+  const STYLE_ID = 'mb-point-read-style';
+  // 点读不介入的元素：PDF 阅读器工具栏 / 目录面板 / 表单控件
+  const SKIP_SEL = '#mbPdfToolbar, #mbPdfOutline, #mbPdfHud, [role="toolbar"],' +
+    ' input, textarea, select, button, option, [data-no-point-read]';
+
+  let enabled = false;
+  let hlRange = null;        // CSS Custom Highlight API 用的 Range
+  let fallbackSpan = null;   // 内核不支持 Custom Highlight 时的兜底 <span>
+
+  function injectStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const st = document.createElement('style');
+    st.id = STYLE_ID;
+    st.textContent = [
+      '::highlight(' + HL_NAME + '){background:rgba(255,196,0,.45);color:inherit}',
+      '.mb-point-read-hit{background:rgba(255,196,0,.45);border-radius:2px}'
+    ].join('');
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  // ---------------- 取词 ----------------
+
+  /** 落点处的文本节点与字符下标；取不到返回 null。 */
+  function textNodeAt(x, y) {
+    let node = null;
+    let offset = 0;
+    try {
+      if (document.caretRangeFromPoint) {
+        const r = document.caretRangeFromPoint(x, y);
+        if (r) { node = r.startContainer; offset = r.startOffset; }
+      } else if (document.caretPositionFromPoint) {
+        const p = document.caretPositionFromPoint(x, y);
+        if (p) { node = p.offsetNode; offset = p.offset; }
+      }
+    } catch (_) { /* 命中测试失败：按「没点到词」处理 */ }
+    if (!node) return null;
+    if (node.nodeType !== 3) {
+      // 落在元素节点上（offset 是子节点下标）：取该位置的文本子节点
+      const child = node.childNodes && node.childNodes[offset];
+      if (!child || child.nodeType !== 3) return null;
+      node = child;
+      offset = 0;
+    }
+    if (!node.nodeValue) return null;
+    return { node: node, offset: offset };
+  }
+
+  /** 元素里最后一个非空文本节点。 */
+  function lastTextIn(el) {
+    if (!el || el.nodeType !== 1) return null;
+    for (let i = el.childNodes.length - 1; i >= 0; i--) {
+      const c = el.childNodes[i];
+      if (c.nodeType === 3 && c.nodeValue) return c;
+      if (c.nodeType === 1) {
+        const t = lastTextIn(c);
+        if (t) return t;
+      }
+    }
+    return null;
+  }
+
+  /** 元素里第一个非空文本节点。 */
+  function firstTextIn(el) {
+    if (!el || el.nodeType !== 1) return null;
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const c = el.childNodes[i];
+      if (c.nodeType === 3 && c.nodeValue) return c;
+      if (c.nodeType === 1) {
+        const t = firstTextIn(c);
+        if (t) return t;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 前 / 后一个文本节点（先看同层兄弟，再往上找一层）。
+   * 往上只找一层：再往上就是跨段落/跨页面了，词不可能跨过去。
+   */
+  function prevTextNode(node) {
+    let cur = node;
+    for (let hop = 0; cur && hop < 2; hop++) {
+      let sib = cur.previousSibling;
+      while (sib) {
+        if (sib.nodeType === 3 && sib.nodeValue) return sib;
+        const t = lastTextIn(sib);
+        if (t) return t;
+        sib = sib.previousSibling;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function nextTextNode(node) {
+    let cur = node;
+    for (let hop = 0; cur && hop < 2; hop++) {
+      let sib = cur.nextSibling;
+      while (sib) {
+        if (sib.nodeType === 3 && sib.nodeValue) return sib;
+        const t = firstTextIn(sib);
+        if (t) return t;
+        sib = sib.nextSibling;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  /**
+   * 两个字符在版面上是否紧邻（中间没有空格间隙）。
+   *
+   * 【为什么用版面而不是纯文本判断】一个词可能被切成两半放在两个节点里
+   * （PDF 文本层按 span 切、HTML 里 <b>hel</b>lo）。这时必须接起来，
+   * 否则点了半截词永远没反应。但两个**本来分开**的词（hello | world）
+   * 版面上中间有空隙，靠文本无法区分，靠字符间距可以。
+   */
+  function charsAdjacent(nodeA, offA, nodeB, offB) {
+    try {
+      const r1 = document.createRange();
+      r1.setStart(nodeA, offA);
+      r1.setEnd(nodeA, offA + 1);
+      const c1 = r1.getBoundingClientRect();
+      const r2 = document.createRange();
+      r2.setStart(nodeB, offB);
+      r2.setEnd(nodeB, offB + 1);
+      const c2 = r2.getBoundingClientRect();
+      if (!c1 || !c2) return false;
+      if (!c1.width && !c2.width) return false;
+      // 不同行 → 绝不是同一个词
+      const h = Math.min(c1.height || 0, c2.height || 0);
+      if (Math.abs(c1.top - c2.top) > Math.max(4, h * 0.6)) return false;
+      // 留 1.5px 容差：字距与浮点舍入误差
+      return c2.left <= c1.right + 1.5;
+    } catch (_) { return false; }
+  }
+
+  /** 单个字符的版面矩形。 */
+  function charRect(node, i) {
+    try {
+      const r = document.createRange();
+      r.setStart(node, i);
+      r.setEnd(node, i + 1);
+      const b = r.getBoundingClientRect();
+      if (!b || (!b.width && !b.height)) return null;
+      return b;
+    } catch (_) { return null; }
+  }
+
+  /**
+   * 把「插入符位置」换算成「被点到的那个字符」。
+   *
+   * 【为什么不能直接用插入符位置】caretRangeFromPoint 给的是**字符边界**，
+   * 落在边界上时到底是左边的字母还是右边的标点，它给不出答案：
+   *  · 点在单词最后一个字母的右半边 → 边界落在字母与标点之间，
+   *    按边界算会以为点在标点上 → 明明点了词却没反应（漏）；
+   *  · 点在标点的左半边 → 同一条边界，按「前一个字符」算会以为点了单词（误）。
+   * 两种错误方向相反、都很烦人，所以这里用字符的版面矩形按 x 坐标裁决：
+   * 落在前一个字符上就用前一个，否则用当前字符。
+   */
+  function resolveCharOffset(node, offset, x) {
+    const text = node.nodeValue || '';
+    if (offset <= 0) return offset;
+    if (offset >= text.length) {
+      // 落在文本末尾（最后一个字符的右侧）
+      if (!pr.isEnglishLetter(text[offset - 1])) return offset;
+      const prev = charRect(node, offset - 1);
+      if (!prev) return offset;
+      // 紧贴最后一个字母的右边缘 → 算点在这个字母上；再往右（页边空白）不算
+      return x <= prev.right + 2 ? offset - 1 : offset;
+    }
+    if (pr.isEnglishLetter(text[offset])) return offset;
+    if (!pr.isEnglishLetter(text[offset - 1])) return offset;
+    const prev = charRect(node, offset - 1);
+    const next = charRect(node, offset);
+    if (!prev || !next) return offset;
+    const mid = (prev.right + next.left) / 2;
+    return x <= mid ? offset - 1 : offset;
+  }
+
+  /**
+   * 取落点所在的英文单词，返回 { word, range }；取不到返回 null。
+   *
+   * 词边界规则全部委托给 point-read-core（pr.pointReadWordRangeAt），
+   * 这里只负责「落点 → 文本节点 → 跨节点补齐 → DOM Range」。
+   */
+  function pickWordAt(x, y) {
+    const hit = textNodeAt(x, y);
+    if (!hit) return null;
+    const node = hit.node;
+    const text = node.nodeValue || '';
+    const offset = resolveCharOffset(node, hit.offset, x);
+    const local = pr.pointReadWordRangeAt(text, offset);
+    if (!local) return null;
+
+    let startNode = node;
+    let startOff = local.start;
+    let endNode = node;
+    let endOff = local.end;
+    let word = text.slice(local.start, local.end);
+
+    // 向左补齐：词首被切在节点边界（<b>hel</b>lo / PDF 文本层切分）
+    let guard = 0;
+    while (startOff === 0 && guard++ < 4) {
+      const prev = prevTextNode(startNode);
+      if (!prev) break;
+      const pt = prev.nodeValue || '';
+      let run = pt.length;
+      while (run > 0 && pr.isAlnum(pt[run - 1])) run--;
+      if (run >= pt.length) break;                 // 末尾没有词字符
+      if (!charsAdjacent(prev, pt.length - 1, startNode, 0)) break;
+      startNode = prev;
+      startOff = run;
+      word = pt.slice(run) + word;
+    }
+
+    // 向右补齐
+    guard = 0;
+    while (endOff === (endNode.nodeValue || '').length && guard++ < 4) {
+      const next = nextTextNode(endNode);
+      if (!next) break;
+      const nt = next.nodeValue || '';
+      let run = 0;
+      while (run < nt.length && pr.isAlnum(nt[run])) run++;
+      if (run === 0) break;                        // 开头没有词字符
+      if (!charsAdjacent(endNode, endOff - 1, next, 0)) break;
+      endNode = next;
+      endOff = run;
+      word = word + nt.slice(0, run);
+    }
+
+    if (!pr.isEnglishWord(word) || word.length > pr.MAX_WORD_LEN) return null;
+
+    let range = null;
+    try {
+      range = document.createRange();
+      range.setStart(startNode, startOff);
+      range.setEnd(endNode, endOff);
+    } catch (_) { return null; }
+    return { word: word, range: range };
+  }
+
+  // ---------------- 高亮 ----------------
+
+  function clearHighlight() {
+    if (hlRange) {
+      try {
+        if (window.CSS && CSS.highlights && typeof CSS.highlights.delete === 'function') {
+          CSS.highlights.delete(HL_NAME);
+        }
+      } catch (_) { /* ignore */ }
+      hlRange = null;
+    }
+    if (fallbackSpan && fallbackSpan.parentNode) {
+      try {
+        const parent = fallbackSpan.parentNode;
+        parent.replaceChild(document.createTextNode(fallbackSpan.textContent || ''), fallbackSpan);
+        parent.normalize();
+      } catch (_) { /* ignore */ }
+    }
+    fallbackSpan = null;
+  }
+
+  function highlightRange(range) {
+    clearHighlight();
+    if (!range) return false;
+    // 首选 CSS Custom Highlight API：不改 DOM，不会打乱 PDF 文本层与选区
+    try {
+      if (window.Highlight && window.CSS && CSS.highlights && typeof CSS.highlights.set === 'function') {
+        CSS.highlights.set(HL_NAME, new Highlight(range));
+        hlRange = range;
+        return true;
+      }
+    } catch (_) { /* 落到兜底 */ }
+    // 兜底：用 span 包住（老内核没有 Custom Highlight API）
+    try {
+      const span = document.createElement('span');
+      span.className = 'mb-point-read-hit';
+      range.surroundContents(span);
+      fallbackSpan = span;
+      return true;
+    } catch (_) { return false; }
+  }
+
+  // ---------------- 事件 ----------------
+
+  function onPointReadClick(e) {
+    if (!enabled) return;
+    if (!e || e.button !== 0) return;
+    const t = e.target;
+    if (t && t.closest && t.closest(SKIP_SEL)) return;
+    // 用户正在划词（选区非空）→ 不抢：让划词 / 标注流程照常走
+    try {
+      const sel = document.getSelection();
+      if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
+    } catch (_) { /* ignore */ }
+    const hit = pickWordAt(e.clientX, e.clientY);
+    if (!hit) return;                    // 落点不是英文词 → 什么都不做
+    try { e.preventDefault(); } catch (_) { /* ignore */ }
+    highlightRange(hit.range);
+    try {
+      ipcRenderer.sendToHost('mb-point-read-click', {
+        word: hit.word,
+        x: e.clientX || 0,
+        y: e.clientY || 0
+      });
+    } catch (_) { /* ignore */ }
+  }
+
+  // 宿主下发开关状态（切文档后 guest 的 preload 是新的，状态要重新下发）
+  ipcRenderer.on('mb-point-read-mode', (_e, payload) => {
+    const on = !!(payload && payload.enabled);
+    enabled = on;
+    if (on) injectStyle();
+    else clearHighlight();
+  });
+
+  try {
+    document.addEventListener('click', onPointReadClick, true);
+  } catch (_) { /* ignore */ }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', injectStyle, { once: true });
+  } else {
+    injectStyle();
+  }
 })();
 

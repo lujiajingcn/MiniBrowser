@@ -253,19 +253,41 @@
     placeAt(card._x || 0, card._anchorY || 0);
   }
 
-  async function doLookup(word) {
+  async function doLookup(word, opts) {
     currentText = word;
     const seq = ++reqSeq;
     body.innerHTML = '<div class="mb-dict-loading">查词中…</div>';
     card.classList.add('mb-dict-show');
     placeAt(card._x || 0, card._anchorY || 0);
+    let r = null;
     try {
-      const r = await API.dictLookup(word);
+      r = await API.dictLookup(word);
       renderLookup(r, seq);
     } catch (e) {
       if (seq !== reqSeq) return;
       body.innerHTML = '<div class="mb-dict-sug">查词失败：' + escapeHtml((e && e.message) || String(e)) + '</div>';
     }
+    // 回传查询结果：点读据此决定「查到才朗读」（查不到就别出声，
+    // 否则用户点了词只听到读音却等不到释义，会以为功能坏了）。
+    // 只回传**当前这次**的结果：用户连点两个词时，先发的那次已经过期，
+    // 拿它去朗读会出现「卡片显示 B、嘴里念 A」。
+    if (seq === reqSeq && opts && typeof opts.onResult === 'function') {
+      try { opts.onResult(r); } catch (_) { /* 调用方异常不影响卡片 */ }
+    }
+  }
+
+  /**
+   * 在指定的屏幕坐标处查词（点读用）。
+   *
+   * 与划词查词共用同一张卡片，区别只在坐标来源：划词是「选区矩形上方」，
+   * 点读是「单词被点中的那个点」。
+   */
+  function lookupAt(word, x, y, opts) {
+    const w = String(word || '').trim();
+    if (!w) return;
+    card._x = Number(x) || 0;
+    card._anchorY = Number(y) || 0;
+    doLookup(w, opts);
   }
 
   // ---------------- 选区处理 ----------------
@@ -364,6 +386,10 @@
 
   window.mbDictionaryUI = {
     lookup: (w) => doLookup(w),
+    // 点读用：在指定坐标查词，并可回传结果（onResult）
+    lookupAt,
+    // 朗读：点读查到释义后自动念词，与卡片上的 🔊 按钮同一套发音参数
+    speak: (text, lang) => speak(text, lang),
     hide,
     getText: () => currentText
   };
