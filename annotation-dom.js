@@ -254,35 +254,34 @@ function anEnsureStyle(doc) {
   doc.head.appendChild(style);
 }
 
-/** 包裹一条标注；成功返回 span 数组（可能跨多个文本节点）。 */
-function anWrapAnnotation(root, anno) {
-  if (!anno || !anno.id) return [];
+/**
+ * 解析一条标注实际标记的文字范围 [start,end)。
+ *
+ * 【真源】页面渲染（anWrapAnnotation）与 PDF 写回坐标采集（anCollectRectHints）
+ * 必须共用这套逻辑。此前两条路径各写一份：页面把视点书签标成 1 个字，写回
+ * 却用 anResolveOffsets(anchor, heading) 把整段标题当选区，浏览器里看到的
+ * 范围自然与 MiniBrowser 不一致。
+ */
+function anResolveAnnoOffsets(root, anno) {
+  if (!anno) return null;
+  const full = anTextOf(root);
   let offsets;
   if (anno.type === 'bookmark') {
     // 书签零宽锚点的解析优先级：
     // 1) 选区书签（新格式）：item.text 就是选中原文——先按保存偏移做文本
     //    校验，不一致（文档重排/文本层差异导致偏移漂移）时用前后文重定位。
-    //    旧逻辑只认裸偏移：一旦漂移就会跳错位置，或包裹失败后静默不跳。
-    // 2) 视点书签（text 是 heading 或「书签」占位）：先用 anchorText（捕获时
-    //    的句子正文，新格式）做偏移校验 + 前后文重定位；旧格式没有该字段时
-    //    检查 prefix/suffix 是否仍紧贴保存偏移。都不行才落到 heading 首次
-    //    出现——带目录的文档里 indexOf(heading) 命中的是目录条目而非正文，
-    //    不再是首选。
-    // 3) 兜底：保存时的裸偏移。
-    const full = anTextOf(root);
+    // 2) 视点书签（text 是 heading 或「书签」占位）：anchorText 校验 +
+    //    前后文重定位；旧格式用 prefix/suffix 是否仍紧贴保存偏移判断。
+    // 3) 兜底：heading 首次出现，再退到保存时的裸偏移。
     const heading = String((anno.anchor && anno.anchor.heading) || '');
     const text = String(anno.text || '');
     let p = -1;
-    // 选区书签：text 是用户划中的原文，且锚点 [start,end) 覆盖整段。
-    // 必须保留解析出的完整范围，包住整段；否则会退化成视点书签的 [p,p]
-    // 只包首字——用户看到的就是「选中整段，点书签后只有第一个字被标记」。
     if (text && text !== '书签' && text !== heading &&
         anno.anchor && Number.isFinite(anno.anchor.start) &&
         Number.isFinite(anno.anchor.end) && anno.anchor.end > anno.anchor.start) {
       const r = anResolveOffsets(root, anno.anchor, text);
       if (r && r[1] > r[0]) offsets = [r[0], r[1]];
     }
-    // 视点书签 / 选区书签校验失败：只定位一个锚点。
     if (!offsets) {
       if (text && text !== '书签' && text !== heading &&
           anno.anchor && Number.isFinite(anno.anchor.start)) {
@@ -295,7 +294,6 @@ function anWrapAnnotation(root, anno) {
           const r = anResolveOffsets(root, anno.anchor, at);
           if (r) p = r[0];
         }
-        // 旧视点书签（anchorText 字段之前保存的）：前后文仍紧贴保存偏移即可信。
         if (p < 0 && anHasIntactContext(root, anno.anchor)) {
           p = Number(anno.anchor.start) || 0;
         }
@@ -310,12 +308,20 @@ function anWrapAnnotation(root, anno) {
   } else {
     offsets = anResolveOffsets(root, anno.anchor, anno.text);
   }
-  if (!offsets) return [];
-  // 视点书签是零宽锚点：取锚点处一个字符包成标记 span（紫色左边框），
-  // 让它可见、可点击跳转。选区书签已有完整范围，不走这里。
+  if (!offsets) return null;
+  // 视点书签是零宽锚点：取锚点处一个字符作标记（紫色左边框），
+  // 让它可见、可点击跳转。页面渲染与 PDF 写回共用这一范围。
   if (anno.type === 'bookmark' && offsets[0] === offsets[1]) {
-    offsets[1] = Math.min(offsets[0] + 1, anTextOf(root).length);
+    offsets = [offsets[0], Math.min(offsets[0] + 1, full.length)];
   }
+  return offsets;
+}
+
+/** 包裹一条标注；成功返回 span 数组（可能跨多个文本节点）。 */
+function anWrapAnnotation(root, anno) {
+  if (!anno || !anno.id) return [];
+  const offsets = anResolveAnnoOffsets(root, anno);
+  if (!offsets || offsets[1] <= offsets[0]) return [];
   const range = anRangeFromOffsets(root, offsets[0], offsets[1]);
   if (!range) return [];
 
@@ -561,10 +567,85 @@ function anValidAnchor(anchor) {
   return anchor.end >= anchor.start && typeof anchor.text === 'string';
 }
 
+/** 把 root.textContent 的字符偏移转成 DOM 边界点（TreeWalker 顺序与 anOffsetOf 一致）。 */
+function anPointAt(root, offset) {
+  const doc = root && (root.ownerDocument || (typeof document !== 'undefined' ? document : null));
+  if (!doc || !doc.createTreeWalker || typeof NodeFilter === 'undefined') return null;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+  let n;
+  let acc = 0;
+  const at = Math.max(0, Number(offset) || 0);
+  while ((n = walker.nextNode()) !== null) {
+    const len = (n.nodeValue || '').length;
+    if (acc + len >= at) return { node: n, offset: Math.max(0, Math.min(len, at - acc)) };
+    acc += len;
+  }
+  return null;
+}
+
+/**
+ * 为「写回原 PDF」采集每条标注在 PDF 页面上的四边形坐标。
+ *
+ * 只依赖 DOM：文本层 span 的 clientRect 相对所属 .page 的偏移，除以
+ * --scale-factor 即 PDF 用户空间坐标；y 轴翻转（PDF 原点在左下）。
+ * 返回 [{ id, page, quads: [[x1,y2,x2,y2,x1,y1,x2,y1], ...] }]，
+ * 不在 PDF 自建阅读器里时返回 []。
+ */
+function anCollectRectHints(root, items) {
+  const doc = root && (root.ownerDocument || (typeof document !== 'undefined' ? document : null));
+  if (!doc || !doc.createRange || !root.querySelectorAll) return [];
+  const pages = Array.from(root.querySelectorAll('.page[data-page-number]'));
+  if (!pages.length) return [];
+  const out = [];
+  for (const item of (Array.isArray(items) ? items : [])) {
+    if (!item || !item.id) continue;
+    if (!String(item.text || '')) continue;
+    // 必须与 anWrapAnnotation 共用解析逻辑，否则「看到的范围」≠「写入的范围」
+    const pos = anResolveAnnoOffsets(root, item);
+    if (!pos || pos[1] <= pos[0]) continue;
+    const a = anPointAt(root, pos[0]);
+    const b = anPointAt(root, pos[1]);
+    if (!a || !b) continue;
+    let range;
+    try {
+      range = doc.createRange();
+      range.setStart(a.node, a.offset);
+      range.setEnd(b.node, b.offset);
+    } catch (_) {
+      continue;
+    }
+    let host = a.node.nodeType === 3 ? a.node.parentElement : a.node;
+    const pageEl = host && host.closest ? host.closest('.page[data-page-number]') : null;
+    if (!pageEl) continue;
+    const pageNo = Number(pageEl.getAttribute('data-page-number')) || 1;
+    const pageRect = pageEl.getBoundingClientRect();
+    if (!pageRect.width || !pageRect.height) continue;
+    const textLayer = pageEl.querySelector('.textLayer');
+    let scale = 1;
+    try { scale = Number(textLayer && textLayer.style.getPropertyValue('--scale-factor')) || 1; } catch (_) { /* ignore */ }
+    if (!(scale > 0)) scale = 1;
+    const pageH = pageRect.height / scale;
+    const quads = [];
+    const rects = range.getClientRects ? Array.from(range.getClientRects()) : [];
+    for (const r of rects) {
+      if (!r || r.width < 0.5 || r.height < 0.5) continue;
+      const x1 = (r.left - pageRect.left) / scale;
+      const x2 = (r.right - pageRect.left) / scale;
+      const yTop = pageH - (r.top - pageRect.top) / scale;
+      const yBot = pageH - (r.bottom - pageRect.top) / scale;
+      // QuadPoints 顺序：左上、右上、左下、右下
+      quads.push([x1, yTop, x2, yTop, x1, yBot, x2, yBot]);
+    }
+    if (quads.length) out.push({ id: item.id, page: pageNo, quads });
+  }
+  return out;
+}
+
 module.exports = {
   AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS,
   anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear,
   anLocateByContext, anResolveOffsets, anHasIntactContext, anRangeFromOffsets,
   anEnsureStyle, anWrapAnnotation, anUnwrapAnnotation, anClearAll,
-  anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor
+  anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor,
+  anPointAt, anCollectRectHints, anResolveAnnoOffsets
 };

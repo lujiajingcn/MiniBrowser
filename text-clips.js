@@ -261,6 +261,7 @@ function setupTextClips() {
   // 文档标注（高亮/下划线/批注/书签）跟随文字收藏一起注册。
   // 聚在这里是为了不改动 main.js —— 工作树里该文件有他人进行中的改动。
   require('./annotations').setupAnnotations();
+  require('./annotations-writeback').setupWriteback();
   // 阅读进度与续读同理，聚在这里注册，避免碰 main.js。
   require('./reading-progress').setupReadingProgress();
   // 全文视野索引同理，聚在这里注册。

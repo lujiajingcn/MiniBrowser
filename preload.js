@@ -172,6 +172,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   annoListAll: () => ipcRenderer.invoke('mb-anno-list-all'),
   annoExport: (docKey) => ipcRenderer.invoke('mb-anno-export', docKey),
   annoReveal: () => ipcRenderer.invoke('mb-anno-reveal'),
+  // 标注写回副本：把高亮/下划线/批注/书签写进原文档的副本，不覆盖原文件
+  annoWriteback: (payload) => ipcRenderer.invoke('mb-anno-writeback', payload),
+  annoRevealFile: (filePath) => ipcRenderer.invoke('mb-anno-reveal-file', filePath),
   // 阅读进度与续读：按 docKey 存于程序同级 ReadingProgress/
   progressGet: (docKey) => ipcRenderer.invoke('mb-progress-get', docKey),
   progressSave: (payload) => ipcRenderer.invoke('mb-progress-save', payload),

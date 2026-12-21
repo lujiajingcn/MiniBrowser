@@ -130,6 +130,23 @@ assert.deepEqual(DOM.anLocateByContext(mockRoot, {
   text: '市场这只看不见的手', prefix: '', suffix: ' 价格机制'
 }), [4, 13]);
 
+// ---------- 渲染 / PDF 写回共用的范围解析 ----------
+// 选区书签：整段范围
+assert.deepEqual(DOM.anResolveAnnoOffsets(mockRoot, {
+  id: 'bm1', type: 'bookmark', text: '市场这只看不见的手',
+  anchor: { start: 4, end: 13, prefix: '第一章 ', suffix: ' 价格机制', heading: '' }
+}), [4, 13]);
+// 视点书签：零宽锚点只标 1 字（此前写回路径会误把整段标题当成选区）
+assert.deepEqual(DOM.anResolveAnnoOffsets(mockRoot, {
+  id: 'bm2', type: 'bookmark', text: '第一章',
+  anchor: { start: 0, end: 0, prefix: '', suffix: ' 市场', heading: '第一章' }
+}), [0, 1]);
+// 批注：整段范围
+assert.deepEqual(DOM.anResolveAnnoOffsets(mockRoot, {
+  id: 'cm1', type: 'comment', text: '市场这只看不见的手',
+  anchor: { start: 4, end: 13 }
+}), [4, 13]);
+
 // ---------- 内联块同步 ----------
 const preloadSrc = fs.readFileSync(path.join(__dirname, 'webview-preload.js'), 'utf8');
 const domSrc = fs.readFileSync(path.join(__dirname, 'annotation-dom.js'), 'utf8');

@@ -57,6 +57,8 @@
                                 // 可能还挂着旧选区，书签只认同文档的选区
   let pendingType = '';        // 批注输入时记住要保存的类型
   let bookmarkTimer = 0;
+  let rectReqSeq = 0;          // PDF 写回坐标采集的请求序号
+  const rectWaiters = new Map(); // reqId -> { resolve, timer }
 
   const boundWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
   const seenWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
@@ -147,6 +149,7 @@
       '<button id="mb-anno-fab" title="文档标注">⚑ 标注 <span class="badge" id="mb-anno-count">0</span></button>',
       '<div id="mb-anno-panel" class="hidden">',
       '<header><span class="title" id="mb-anno-panel-title">本文档标注</span>',
+      '<button data-act="writeback" title="将标注写入原文档的副本（原文件不变）">写入副本</button>',
       '<button data-act="export" title="导出为 Markdown/JSON">导出</button>',
       '<button data-act="panel-close">×</button></header>',
       '<div id="mb-anno-list"></div>',
@@ -558,6 +561,57 @@
     }
   }
 
+  /** 让 guest 按标注锚点采集 PDF 文本层坐标；非 PDF 直接返回空数组。 */
+  function collectPdfRects(wv, items) {
+    return new Promise((resolve) => {
+      const reqId = 'rect-' + (++rectReqSeq) + '-' + Date.now().toString(36);
+      const timer = setTimeout(() => {
+        rectWaiters.delete(reqId);
+        resolve({ hints: [], error: '坐标采集超时' });
+      }, 8000);
+      rectWaiters.set(reqId, { resolve, timer });
+      try {
+        wv.send('mb-anno-collect-rects', { reqId, items });
+      } catch (err) {
+        clearTimeout(timer);
+        rectWaiters.delete(reqId);
+        resolve({ hints: [], error: '坐标采集失败' });
+      }
+    });
+  }
+
+  async function doWriteback() {
+    if (!currentDocKey || !currentItems.length) { toast('当前没有可写入的标注'); return; }
+    const wv = activeWebview();
+    const isPdf = /\.pdf(?:[?#]|$)/i.test(currentDocKey);
+    let rectHints = [];
+    if (wv && isPdf) {
+      toast('正在定位 PDF 文本坐标…');
+      try {
+        const r = await collectPdfRects(wv, currentItems);
+        rectHints = (r && r.hints) || [];
+        if (r && r.error) toast('坐标采集：' + r.error);
+      } catch (_) { /* 主流程继续，主进程会逐条报告定位失败 */ }
+    }
+    try {
+      const r = await API.annoWriteback({
+        docKey: currentDocKey,
+        title: currentTitle,
+        items: currentItems,
+        rectHints
+      });
+      if (r && r.canceled) return;
+      if (r && r.ok) {
+        toast('已写入副本：' + r.written + '/' + r.total + ' 条 · ' + r.file);
+        try { API.annoRevealFile(r.file); } catch (_) { /* ignore */ }
+      } else {
+        toast('写入失败：' + ((r && r.error) || '未知错误'));
+      }
+    } catch (e) {
+      toast('写入失败：' + ((e && e.message) || String(e)));
+    }
+  }
+
   function onPanelClick(e) {
     const t = e.target;
     if (!t) return;
@@ -565,6 +619,7 @@
     if (actEl) {
       const act = actEl.getAttribute('data-act');
       if (act === 'panel-close') { panel.classList.add('hidden'); return; }
+      if (act === 'writeback') { doWriteback(); return; }
       if (act === 'export') {
         if (!currentDocKey) return;
         API.annoExport(currentDocKey).then((r) => {
@@ -697,6 +752,16 @@
   function onGuestMessage(wv, e) {
     const payload = (e.args && e.args[0]) || {};
     const ch = e.channel;
+    // PDF 写回的坐标采集回包（guest 侧异步，按 reqId 配对）
+    if (ch === 'mb-anno-rects') {
+      const waiter = rectWaiters.get(String(payload.reqId || ''));
+      if (waiter) {
+        rectWaiters.delete(String(payload.reqId || ''));
+        clearTimeout(waiter.timer);
+        waiter.resolve(payload);
+      }
+      return;
+    }
     // PDF 文本层就绪信号要先处理、再做「是否激活标签」的过滤：
     // 后台标签就绪时同样要记下，否则切过去时标注入口永远不出现。
     if (ch === 'mb-anno-text-ready') {
