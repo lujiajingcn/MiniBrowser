@@ -128,6 +128,23 @@
     return wv;
   }
 
+  /**
+   * guest（webview）坐标 → 宿主坐标。
+   *
+   * guest 上报的是**页面 CSS 像素**；页面被宿主放大后（setZoomLevel），
+   * guest 的 1 CSS px 在宿主上占 zoom 倍的像素 —— 直接相加会让点读卡偏到
+   * 左上角。换算细节见 guest-coords.js。
+   */
+  function guestPoint(wv, x, y, guestDpr) {
+    const gc = window.MbGuestCoords;
+    if (gc && typeof gc.toHost === 'function') return gc.toHost(wv, x, y, guestDpr);
+    let rect = { left: 0, top: 0 };
+    try {
+      if (wv && typeof wv.getBoundingClientRect === 'function') rect = wv.getBoundingClientRect() || rect;
+    } catch (_) { /* ignore */ }
+    return { x: (rect.left || 0) + (Number(x) || 0), y: (rect.top || 0) + (Number(y) || 0) };
+  }
+
   function stopSpeech() {
     try {
       if (window.speechSynthesis && typeof window.speechSynthesis.cancel === 'function') {
@@ -182,12 +199,12 @@
     const dictUI = window.mbDictionaryUI;
     if (!dictUI || typeof dictUI.lookupAt !== 'function') return;
 
-    let rect = { left: 0, top: 0 };
-    try { rect = wv.getBoundingClientRect() || rect; } catch (_) { /* ignore */ }
+    // 坐标换算：guest 上报的是页面 CSS px，页面被放大过时与宿主 px 不是一回事
+    const pt = guestPoint(wv, payload.x, payload.y, payload.dpr);
     dictUI.lookupAt(
       word,
-      (rect.left || 0) + (payload.x || 0),
-      (rect.top || 0) + (payload.y || 0),
+      pt.x,
+      pt.y,
       {
         onResult: (r) => {
           // 查到才朗读（先弹窗再出声）：词典未收录时别只听见读音，

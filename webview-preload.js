@@ -1324,6 +1324,8 @@ function onContextMenuInner(e) {
     ipcRenderer.sendToHost('mb-video-context-menu', {
       x: e.clientX,
       y: e.clientY,
+      // 坐标换算用（宿主菜单要按宿主坐标系定位）
+      dpr: window.devicePixelRatio || 1,
       sources,
       playing: videoEl.paused === false, // 用于提示「正在播放」，不影响下载源选择
       title: topTitle(),
@@ -1355,6 +1357,9 @@ function onContextMenuInner(e) {
   ipcRenderer.sendToHost('mb-context-menu', {
     x: e.clientX,
     y: e.clientY,
+    // guest 的 CSS 像素 ≠ 宿主像素（页面被 setZoomLevel 放大过时）
+    // 宿主靠这个 dpr 把坐标换算回宿主坐标系，见 guest-coords.js。
+    dpr: window.devicePixelRatio || 1,
     link,
     selection,
     selectionUrl,
@@ -1975,7 +1980,9 @@ function anOnMouseUp(e) {
       ipcRenderer.sendToHost('mb-anno-selection', {
         anchor,
         x: e.clientX || 0,
-        y: e.clientY || 0
+        y: e.clientY || 0,
+        // 坐标换算用：宿主据此把 guest CSS px 还原成宿主 px（见 guest-coords.js）
+        dpr: window.devicePixelRatio || 1
       });
     } catch (_) { /* ignore */ }
   }, 0);
@@ -2508,7 +2515,9 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       ipcRenderer.sendToHost('mb-point-read-click', {
         word: hit.word,
         x: e.clientX || 0,
-        y: e.clientY || 0
+        y: e.clientY || 0,
+        // 坐标换算用（宿主弹卡片的位置要用宿主坐标系）
+        dpr: window.devicePixelRatio || 1
       });
     } catch (_) { /* ignore */ }
   }

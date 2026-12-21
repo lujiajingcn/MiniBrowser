@@ -311,6 +311,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.send('mb-agent-doc-command-response', { token, payload })
 });
 
+// guest 坐标换算层：先注入，供标注工具栏/词典卡/右键菜单/点读卡共用。
+// 页面被宿主放大（setZoomLevel）后，guest 的 CSS 像素与宿主像素不再 1:1，
+// 浮层若直接相加坐标会整体偏到左上角。
+(function injectGuestCoords() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-guest-coords-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-guest-coords-script';
+      s.src = 'guest-coords.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
 // 本地文档 UI 判定层：先注入，供标注/索引/摘要/词典/进度共用。
 // 只有当前激活标签是本地文档时，这些伴读按钮和卡片才显示。
 (function injectLocalDocUI() {

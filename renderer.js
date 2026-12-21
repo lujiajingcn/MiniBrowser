@@ -994,6 +994,26 @@ function getVisibleShellBottom() {
   return bottom;
 }
 
+/**
+ * guest（webview）坐标 → 宿主窗口坐标。
+ *
+ * guest 上报的是**页面 CSS 像素**；宿主用 webview.setZoomLevel() 放大页面后，
+ * guest 的 1 CSS px 在宿主上占 zoom 倍的像素 —— 直接相加会让浮层整体偏到
+ * 左上角（PDF 阅读器 215% 时，右键菜单位置差出几百像素）。
+ * 换算细节见 guest-coords.js：宿主 px = guest px × (guestDpr ÷ hostDpr)。
+ *
+ * guest-coords.js 由 preload 注入；诊断窗口等没有它时退化成旧行为（按 1:1）。
+ */
+function guestPointToHost(wv, x, y, guestDpr) {
+  const gc = window.MbGuestCoords;
+  if (gc && typeof gc.toHost === 'function') return gc.toHost(wv, x, y, guestDpr);
+  let rect = { left: 0, top: 0 };
+  try {
+    if (wv && typeof wv.getBoundingClientRect === 'function') rect = wv.getBoundingClientRect() || rect;
+  } catch (_) { /* ignore */ }
+  return { x: (rect.left || 0) + (Number(x) || 0), y: (rect.top || 0) + (Number(y) || 0) };
+}
+
 function positionContextMenu(el, x, y, opts) {
   const o = opts || {};
   const margin = 6;
@@ -2174,9 +2194,9 @@ function wireWebview(tab) {
       const link = payload.link;
       // 并排视图里右键某一列时，菜单动作（刷新/后退/选中文字处理等）应作用于被右键的那一列。
       if (tileMode && tab.id !== activeTabId) setActiveTab(tab.id);
-      const rect = wv.getBoundingClientRect();
-      const x = rect.left + (payload.x || 0);
-      const y = rect.top + (payload.y || 0);
+      const pt = guestPointToHost(wv, payload.x, payload.y, payload.dpr);
+      const x = pt.x;
+      const y = pt.y;
       // 选中文字优先：即使用户在链接上拖选，意图多半也是收藏/复制这段文字。
       // 无选中且命中链接 → 链接菜单；都没有 → 通用菜单（含无框模式开关）。
       if (payload.selection && String(payload.selection).trim()) {
@@ -4156,10 +4176,8 @@ async function showVideoContextMenu(payload, wv) {
     });
     contextMenuList.appendChild(more);
   }
-  const rect = wv ? wv.getBoundingClientRect() : { left: 0, top: 0 };
-  const x = rect.left + (p.x || 0);
-  const y = rect.top + (p.y || 0);
-  positionContextMenu(contextMenu, x, y);
+  const pt = guestPointToHost(wv, p.x, p.y, p.dpr);
+  positionContextMenu(contextMenu, pt.x, pt.y);
 }
 
 // 保存页面（离线查看）：把当前活动 webview 的页面存为本地文件，断网可双击打开

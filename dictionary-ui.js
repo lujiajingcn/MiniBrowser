@@ -103,6 +103,23 @@
     card.classList.remove('mb-dict-show');
   }
 
+  /**
+   * guest（webview）坐标 → 宿主坐标。
+   *
+   * guest 上报的是**页面 CSS 像素**；页面被宿主放大后（setZoomLevel），
+   * guest 的 1 CSS px 在宿主上占 zoom 倍的像素 —— 直接相加会让词典卡偏到
+   * 左上角。换算细节见 guest-coords.js。
+   */
+  function guestPoint(wv, x, y, guestDpr) {
+    const gc = window.MbGuestCoords;
+    if (gc && typeof gc.toHost === 'function') return gc.toHost(wv, x, y, guestDpr);
+    let rect = { left: 0, top: 0 };
+    try {
+      if (wv && typeof wv.getBoundingClientRect === 'function') rect = wv.getBoundingClientRect() || rect;
+    } catch (_) { /* ignore */ }
+    return { x: (rect.left || 0) + (Number(x) || 0), y: (rect.top || 0) + (Number(y) || 0) };
+  }
+
   function speak(text, lang) {
     try {
       if (!window.speechSynthesis) return;
@@ -299,10 +316,11 @@
     if (!text) { hide(); return; }
     // 只处理「短」选中：单词/短语直接查；长句段落也允许，但离线词库会落空走 AI。
     if (text.length > 200) { hide(); return; }
-    let r;
-    try { r = wv.getBoundingClientRect(); } catch (_) { r = { left: 0, top: 0 }; }
-    card._x = (r.left || 0) + (payload.x || 0);
-    card._anchorY = (r.top || 0) + (payload.y || 0);
+    // 坐标换算：guest 上报的是页面 CSS px，页面被 setZoomLevel 放大过时
+    // 它与宿主 px 不是一回事（直接相加会让卡片偏到左上角）。见 guest-coords.js。
+    const pt = guestPoint(wv, payload.x, payload.y, payload.dpr);
+    card._x = pt.x;
+    card._anchorY = pt.y;
     doLookup(text);
   }
 
