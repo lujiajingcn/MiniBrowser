@@ -295,7 +295,9 @@
     if (boundWvs) boundWvs.add(wv);
 
     wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
-    wv.addEventListener('did-navigate', () => loadAndApply(wv));
+    // 主框架导航 = 换了文档或重载：文本层要重建，就绪标记必须作废，
+    // 否则同一份 PDF 重载后仍按「已就绪」放行，标注又会落在半成品 DOM 上。
+    wv.addEventListener('did-navigate', () => { clearPdfTextReady(wv); loadAndApply(wv); });
     wv.addEventListener('did-navigate-in-page', () => loadAndApply(wv));
     wv.addEventListener('did-finish-load', () => loadAndApply(wv));
   }
@@ -318,6 +320,35 @@
 
   function safeUrl(wv) {
     try { return String(wv.getURL() || ''); } catch (_) { return ''; }
+  }
+
+  // ---------------- PDF 就绪门禁 ----------------
+  // PDF 阅读器在**全部**页文本层建完之后才发 mb-pdf-text-ready（见 pdf-viewer.js：
+  // 标注锚点是全文字符偏移，构建未完成就铺标注会包错偏移）。
+  // 标注 UI 之前不等这个信号：启动初期 PDF 只渲染出前几页，点「书签」时
+  // 锚点落在半成品 DOM 上，等全文渲染完再跳就落到别的页去了。
+  // 这里记「哪个 webview 的哪份文档已就绪」，换文档/重载时作废重来。
+  const pdfTextReadyKeys = new WeakMap();
+
+  function markPdfTextReady(wv) {
+    if (!wv) return;
+    const key = normalizeDocKey(safeUrl(wv));
+    if (key) pdfTextReadyKeys.set(wv, key);
+  }
+
+  function clearPdfTextReady(wv) {
+    if (!wv) return;
+    pdfTextReadyKeys.delete(wv);
+  }
+
+  /** 文档是否已可安全标注：PDF 需等文本层全部建好，其余本地文档照旧。 */
+  function isDocReady(wv) {
+    const url = safeUrl(wv);
+    // 只有自建 PDF 阅读器（mb-view://pdf/）有「文本层就绪」信号；
+    // file:// 的 PDF 由 Chromium 内置阅读器渲染，没有这个信号，保持原行为。
+    if (!LD.isPdfViewUrl || !LD.isPdfViewUrl(url)) return true;
+    const key = normalizeDocKey(url);
+    return !!key && pdfTextReadyKeys.get(wv) === key;
   }
 
   function activeWebview() {
@@ -412,7 +443,10 @@
       hideForNonDoc();
       return;
     }
-    fab.classList.remove('hidden');
+    // PDF 要等全部页文本层建好才露出标注入口：锚点是全文字符偏移，
+    // 文档没建完就点「书签」，存下的偏移在全文渲染后会落到别的页上。
+    if (isDocReady(state.webview)) fab.classList.remove('hidden');
+    else fab.classList.add('hidden');
     layoutFloating();
     if (state.webview !== currentWebview || state.key !== currentDocKey) {
       loadAndApply(state.webview);
@@ -663,14 +697,19 @@
   function onGuestMessage(wv, e) {
     const payload = (e.args && e.args[0]) || {};
     const ch = e.channel;
+    // PDF 文本层就绪信号要先处理、再做「是否激活标签」的过滤：
+    // 后台标签就绪时同样要记下，否则切过去时标注入口永远不出现。
+    if (ch === 'mb-anno-text-ready') {
+      markPdfTextReady(wv);
+      if (isActiveLocalDoc(wv)) {
+        loadAndApply(wv);
+        try { syncDocState(LD.snapshot ? LD.snapshot() : null); } catch (_) { /* ignore */ }
+      }
+      return;
+    }
     // 网页 / 后台标签的上报一律忽略，避免弹出标注工具栏。
     if (!isActiveLocalDoc(wv)) {
       if (ch === 'mb-anno-selection-clear') toolbar.classList.add('hidden');
-      return;
-    }
-    // PDF 阅读器的文本层建好后重新铺标注（页面加载事件早于全部页文本层完成）。
-    if (ch === 'mb-anno-text-ready') {
-      loadAndApply(wv);
       return;
     }
     // 跳转结果：失败（标注没包住且 scrollY 兜底也不可用）旧版完全静默，
@@ -681,6 +720,9 @@
     }
     if (ch === 'mb-anno-selection') {
       if (!isRealWebview(wv)) return;
+      // 文档还没加载完（PDF 文本层未建齐）时不出工具栏：这时选区/书签锚点
+      // 是半成品 DOM 上的偏移，存下来会跳到错误的页。
+      if (!isDocReady(wv)) { toolbar.classList.add('hidden'); return; }
       currentWebview = wv;
       const url = safeGetUrl(wv);
       currentDocKey = normalizeDocKey(url);

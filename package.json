@@ -35,6 +35,7 @@
     "diag:agent-search": "electron --disable-gpu --no-sandbox diag-agent-search.js",
     "diag:agent-search-e2e": "electron --disable-gpu --no-sandbox diag-agent-search-e2e.js",
     "diag:agent-pdf": "electron --disable-gpu --no-sandbox diag-agent-pdf.js",
+    "diag:anno-pdf-ready": "electron --disable-gpu --no-sandbox diag-anno-pdf-ready.js",
     "diag:video-merge": "electron --disable-gpu --no-sandbox diag-video-context-merge.js",
     "diag:site": "electron --disable-gpu --no-sandbox diag-site-video.js",
     "icon": "electron build/make-icon.js",
