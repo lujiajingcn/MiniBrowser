@@ -7822,6 +7822,52 @@ async function mbDocCommand(args, ownerTab) {
     return { ok: false, error: '未知的交互动作：' + (ia || '(空)') };
   }
 
+  // ---- 本地文件上传到网页的文件输入框（upload_file 工具） ----
+  // DOM.setFileInputFiles 只能在主进程用 CDP 做；渲染层只负责定位当前标签页的 guest。
+  // guest 里用 DataTransfer 造 File 不可靠：网页的上传组件会立刻把 input.files 清空。
+  if (action === 'upload_file') {
+    const selector = String(args.selector || '').trim();
+    const filePath = String(args.path || '').trim();
+    if (!selector || selector.length > 300) return { ok: false, error: '缺少文件输入框的 CSS selector' };
+    if (!filePath) return { ok: false, error: '缺少要上传的文件路径' };
+    if (!window.electronAPI || !window.electronAPI.agentUploadFile) {
+      return { ok: false, error: '当前环境不支持文件上传' };
+    }
+    let wcId = 0;
+    try {
+      wcId = typeof wv.getWebContentsId === 'function' ? wv.getWebContentsId() : 0;
+    } catch (_) { wcId = 0; }
+    if (!wcId) return { ok: false, error: '无法定位当前标签页的渲染进程' };
+    let r = null;
+    try {
+      r = await window.electronAPI.agentUploadFile({ webContentsId: wcId, selector: selector, path: filePath });
+    } catch (e) {
+      return { ok: false, error: '上传调用失败：' + String(e && e.message || e).slice(0, 120) };
+    }
+    if (!r || !r.ok) return { ok: false, error: (r && r.error) || '上传失败' };
+    // 回读页面确认：上传组件有时会在 change 之后立刻清空 input，
+    // 所以这里只如实报告当前读到的文件名，不据此断言「上传成功」。
+    let picked = '';
+    try {
+      const raw = await wv.executeJavaScript(
+        '(function(){var el=document.querySelector(' + JSON.stringify(selector) + ');' +
+        'if(!el||!el.files||!el.files.length)return "";' +
+        'return el.files[0].name;})()'
+      );
+      picked = String(raw || '');
+    } catch (_) { picked = ''; }
+    return {
+      ok: true,
+      path: r.path,
+      name: r.name,
+      size: r.size,
+      picked: picked,
+      note: picked
+        ? '已把「' + r.name + '」挂到页面文件输入框（页面读到 ' + picked + '）'
+        : '已把「' + r.name + '」挂到页面文件输入框'
+    };
+  }
+
   if (action === 'zoom') {
     const pct = Math.max(30, Math.min(300, Math.floor(Number(args.percent) || 100)));
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。

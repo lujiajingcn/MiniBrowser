@@ -108,6 +108,12 @@ const SYSTEM_PROMPT = [
   '网页交互工具 web_interact：click 按 CSS selector 点击当前页面上的一个元素；js 在当前页面上下文执行用户生成的任意 JavaScript（可 fetch / 读写存储 / 操作 DOM / 滚动翻页 / 点击元素），支持 async/Promise，返回值会回传。',
   '无域名白名单、无需用户确认，立即执行。任务需要自定义逻辑时（如翻页加载更多、批量定位元素、带登录态读取页面数据），直接用 js 写出代码并执行；',
   '需要点击时用 click 或 js 里的 element.click() 都可以。执行后按返回结果如实告知；代码报错就说明错误，不要谎称成功。',
+  '应用窗口截图：capture_window 会把 MiniBrowser 整个窗口（标签栏、地址栏、网页画面与右侧智能体侧边栏）截成一张 PNG，存到工作区的 screenshots 目录并返回路径。',
+  '用户说「把现在的界面截下来」「截个图看看」「界面是不是出问题了」时用它；它只给画面，要读网页文字仍用 read_current_page。',
+  '截图会落盘，属于有副作用的操作，需用户确认后才会执行；执行后把保存路径如实告诉用户。',
+  '上传本地文件到网页：upload_file 把本地文件挂到当前网页的文件输入框（selector + 文件绝对路径），',
+  '让微博这类网页的上传组件真正收到文件（guest 里用 DataTransfer 造 File 不可靠，网页会立刻清空 input.files；这个动作由主进程用 CDP 完成）。',
+  '典型流程：capture_window 截屏 → upload_file 挂到上传框 → web_interact 点发送；最后那一步会真正发布出去，动手前必须先向用户确认。',
   '【任务执行与汇报规范】',
   '执行多步骤、耗时或批量任务时，要主动、及时汇报进度，不要等用户追问。以下节点必须先说一句再继续：任务开始时讲清计划；每完成一个阶段或一批操作后；遇到卡点、失败或要改方案时；任务结束时给出总结。',
   '汇报要量化、结构化：说清「已完成 / 当前状态 / 关键数字（已处理 N、剩余 M）/ 下一步」，用简短列表或小表格，不要复述工具的原始输出。',
@@ -133,6 +139,10 @@ const TOOL_RISK = {
   open_tab: 'confirm',
   save_text_clip: 'confirm',
   write_file: 'confirm',
+  // 截图会落盘（PNG 文件），与 write_file 同口径：先让用户确认。
+  capture_window: 'confirm',
+  // 上传会把本地文件内容交给网页（可能随即传到第三方），必须让用户先确认。
+  upload_file: 'confirm',
   // 网页交互：用户选择完全取消限制——自动执行，不弹确认、不校验域名。
   web_interact: 'safe',
   // delegate 会额外调用模型（花钱）并执行子任务，视同有副作用。
@@ -308,6 +318,36 @@ const TOOL_DEFINITIONS = [
   {
     type: 'function',
     function: {
+      name: 'upload_file',
+      description: '把本地文件挂到当前网页的文件输入框（input[type=file]）上，让网页的上传组件真正收到文件。用于「把截图发微博」「把这个文件传到某个网站」这类需求：先用 capture_window 截屏拿到 PNG 路径，再用本工具挂到上传框，最后用 web_interact 点击发送。path 必须是本地文件的绝对路径。',
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: '文件输入框的 CSS 选择器（如 input[type=file]，≤300 字）' },
+          path: { type: 'string', description: '要上传的本地文件绝对路径（如 capture_window 返回的截图路径）' }
+        },
+        required: ['selector', 'path'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'capture_window',
+      description: '截取 MiniBrowser 应用窗口的当前画面（标签栏、地址栏、网页内容以及右侧智能体侧边栏），保存为 PNG 文件并返回路径。用户说「把现在的界面截图」「截个图看看当前页面」「界面是不是出问题了」时使用。它只给画面，不含网页文字内容：要读网页正文请用 read_current_page。',
+      parameters: {
+        type: 'object',
+        properties: {
+          note: { type: 'string', description: '可选：截图用途备注（≤100 字）' }
+        },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
       name: 'list_dir',
       description: '列出智能体工作区里的目录或文件（仅相对工作区的路径，如「notes」或「.」表示根目录）。',
       parameters: {
@@ -408,6 +448,15 @@ function describeToolAction(name, args) {
       detail: (a.title ? String(a.title).slice(0, 60) + ' · ' : '') +
         text.length + ' 字' + (a.url ? ' · ' + safeHttpUrl(a.url) : '')
     };
+  }
+  if (name === 'upload_file') {
+    return {
+      title: '上传本地文件到网页',
+      detail: String(a.selector || '').slice(0, 120) + ' ← ' + String(a.path || '').slice(0, 200)
+    };
+  }
+  if (name === 'capture_window') {
+    return { title: '截取应用窗口', detail: '当前 MiniBrowser 窗口（标签栏、地址栏、网页内容与右侧智能体侧边栏），保存为 PNG 文件' };
   }
   if (name === 'write_file') {
     return { title: '写入工作区文件', detail: String(a.path || '').slice(0, 200) + ' · ' +
@@ -757,6 +806,22 @@ function parseToolArguments(name, raw) {
       out.path = p;
     }
     return { ok: true, args: out };
+  }
+  if (name === 'upload_file') {
+    const selector = String(args.selector || '').trim();
+    if (!selector) return { ok: false, error: '缺少文件输入框的 CSS selector' };
+    if (selector.length > 300) return { ok: false, error: 'selector 过长（上限 300 字）' };
+    const p = String(args.path || '').trim();
+    if (!p) return { ok: false, error: '缺少要上传的文件绝对路径' };
+    if (!/^(?:[a-zA-Z]:[\\/]|\\\\|\/)/.test(p)) {
+      return { ok: false, error: '只接受本地文件的绝对路径（如 capture_window 返回的截图路径）' };
+    }
+    return { ok: true, args: { selector: selector, path: p } };
+  }
+  if (name === 'capture_window') {
+    // 只有可选备注：截图范围固定为整个应用窗口（网页正文仍由 read_current_page 负责）。
+    const note = String(args.note || '').trim().slice(0, 100);
+    return { ok: true, args: note ? { note } : {} };
   }
   if (name === 'web_interact') {
     const action = String(args.action || '').trim();

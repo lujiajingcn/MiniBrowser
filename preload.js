@@ -233,6 +233,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentTest: (patch) => ipcRenderer.invoke('mb-agent-test', patch),
   agentRenderMarkdown: (src) => ipcRenderer.invoke('mb-agent-render-markdown', src),
   agentChat: (payload) => ipcRenderer.invoke('mb-agent-chat', payload),
+  // 本地文件挂到网页的文件输入框（真正的赋值在主进程用 CDP 完成，见 agent-upload.js）
+  agentUploadFile: (payload) => ipcRenderer.invoke('mb-agent-upload-file', payload),
   agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
   agentSessionForDoc: (payload) => ipcRenderer.invoke('mb-agent-session-for-doc', payload),

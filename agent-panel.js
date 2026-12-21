@@ -478,7 +478,7 @@
 
   // ---------- 对话里的产物入口 ----------
   // 只有「会生成文件」的工具结果才在对话里列为产物；口径与主进程 agent-core.js 一致。
-  const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip']);
+  const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip', 'capture_window']);
   const ARTIFACT_PATH_KEYS = ['path', 'file', 'filePath', 'outputPath', 'savedPath'];
 
   function artifactPathOf(name, content) {

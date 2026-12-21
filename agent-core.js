@@ -22,6 +22,8 @@ const S = require('./agent-search.js');
 const M = require('./agent-mcp.js');
 const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
+const CAPTURE = require('./agent-capture.js');
+const UPLOAD = require('./agent-upload.js');
 const PDF = require('./pdf-text.js');
 const PDFURL = require('./pdf-url.js');
 const BOOK = require('./book-index.js');
@@ -1298,7 +1300,7 @@ function bookNotReadyText(status) {
 // ---------- 工具白名单执行 ----------
 
 /** 会生成文件的工具：只有它们的成功结果才在对话里列为「可查看产物」。 */
-const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip']);
+const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip', 'capture_window']);
 
 /** 从工具结果里取产物路径（与 agent-artifacts.js 的字段口径保持一致）。 */
 function artifactPathOf(name, result) {
@@ -1520,6 +1522,22 @@ async function executeTool(name, args, ctrl) {
       action: 'web_interact',
       interact: args
     }, 60000);
+  }
+  if (name === 'upload_file') {
+    // 把本地文件挂到网页的文件输入框：真正的赋值由主进程用 CDP 完成（DOM.setFileInputFiles），
+    // 渲染层负责定位当前标签页的 guest —— guest 里用 DataTransfer 注入不可靠。
+    return requestRendererDocCommand(ctrl, {
+      action: 'upload_file',
+      selector: args.selector,
+      path: args.path
+    });
+  }
+  if (name === 'capture_window') {
+    // 截「整个应用窗口」只能在主进程做：guest 拿不到应用外壳（标签栏/地址栏/智能体侧边栏），
+    // 宿主的 capturePage() 截的是整窗合成画面，<webview> 的网页画面已包含在内。
+    const win = ctrl && ctrl.win;
+    if (!win) return { ok: false, error: '窗口已关闭，无法截图' };
+    return CAPTURE.captureAppWindow(win, { workspaceRoot: workspaceRoot(loadConfig()) });
   }
   if (name === 'save_text_clip') {
     return saveTextClip(args);
@@ -2108,6 +2126,7 @@ let installed = false;
 function setupAgent() {
   if (installed) return;
   installed = true;
+  UPLOAD.setupAgentUpload();
 
   ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
   // 网页端对话落盘（网页端登录模式不走模型接口，没有 startChat 那条链路）。

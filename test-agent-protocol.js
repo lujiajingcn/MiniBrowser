@@ -434,6 +434,36 @@ test('工具轮次上限与收尾汇报指令', () => {
   assert.match(P.buildRoundLimitWrapPrompt(0), /25 轮/);
   assert.match(P.buildRoundLimitWrapPrompt(7), /7 轮/);
 });
+test('应用窗口截图：capture_window 已注册、需确认、备注可校验', () => {
+  assert.ok(P.TOOL_DEFINITIONS.some((d) => d.function.name === 'capture_window'));
+  assert.ok(P.buildSystemPrompt(null).includes('capture_window'));
+  // 截图会落盘 → 与 write_file 同口径需用户确认。
+  assert.equal(P.toolNeedsApproval('capture_window'), true);
+  const r = P.parseToolArguments('capture_window', '{"note":" 看看界面  "}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.note, '看看界面');
+  assert.deepEqual(P.parseToolArguments('capture_window', '{}').args, {});
+  // 备注超长要截断，不报错。
+  assert.equal(P.parseToolArguments('capture_window', JSON.stringify({ note: 'x'.repeat(500) })).args.note.length, 100);
+  assert.ok(P.describeToolAction('capture_window', {}).title.includes('截取'));
+});
+test('本地文件上传：upload_file 参数校验与风险分级', () => {
+  assert.ok(P.TOOL_DEFINITIONS.some((d) => d.function.name === 'upload_file'));
+  assert.ok(P.buildSystemPrompt(null).includes('upload_file'));
+  // 会把本地文件交给网页 → 落盘/外发类副作用，需用户确认
+  assert.equal(P.toolNeedsApproval('upload_file'), true);
+  const ok = P.parseToolArguments('upload_file', '{"selector":"input[type=file]","path":"C:/tmp/a.png"}');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.args.selector, 'input[type=file]');
+  assert.equal(ok.args.path, 'C:/tmp/a.png');
+  // 缺参数 / 相对路径 / 空 selector / selector 超长都要拒绝
+  assert.equal(P.parseToolArguments('upload_file', '{"selector":"#pick"}').ok, false);
+  assert.equal(P.parseToolArguments('upload_file', '{"path":"C:/tmp/a.png"}').ok, false);
+  assert.equal(P.parseToolArguments('upload_file', '{"selector":"#pick","path":"a.png"}').ok, false);
+  assert.equal(P.parseToolArguments('upload_file', '{"selector":"","path":"C:/tmp/a.png"}').ok, false);
+  assert.equal(P.parseToolArguments('upload_file', JSON.stringify({ selector: 'x'.repeat(400), path: 'C:/tmp/a.png' })).ok, false);
+  assert.ok(P.describeToolAction('upload_file', { selector: '#pick', path: 'C:/tmp/a.png' }).title.includes('上传'));
+});
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }

@@ -23,6 +23,9 @@ const MAX_LIST = 300;
 const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_TEXT_CHARS = 400000;
 const PATH_KEYS = ['path', 'file', 'filePath', 'outputPath', 'savedPath'];
+// 图片产物（应用窗口截图）：随详情一起返回 data URL，侧边栏能直接显示。
+const IMAGE_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 function normalizePath(p) {
   const s = path.resolve(String(p || ''));
@@ -177,8 +180,10 @@ function readArtifact(payload) {
   try {
     st = fs.statSync(abs);
     if (!st.isFile()) return { ok: false, error: '不是文件' };
-    if (st.size > MAX_READ_BYTES) {
-      return { ok: false, error: '文件超过 ' + Math.round(MAX_READ_BYTES / 1024 / 1024) + ' MB，请用系统程序打开' };
+    // 图片产物（整窗截图）比文本产物大得多，单独用更宽的上限，否则 2K/4K 窗口的截图根本读不出来。
+    const limit = IMAGE_MIME[path.extname(abs).toLowerCase()] ? MAX_IMAGE_BYTES : MAX_READ_BYTES;
+    if (st.size > limit) {
+      return { ok: false, error: '文件超过 ' + Math.round(limit / 1024 / 1024) + ' MB，请用系统程序打开' };
     }
   } catch (e) {
     return { ok: false, error: '读取失败：' + ((e && e.message) || String(e)) };
@@ -186,6 +191,18 @@ function readArtifact(payload) {
   let buf;
   try { buf = fs.readFileSync(abs); } catch (e) {
     return { ok: false, error: '读取失败：' + ((e && e.message) || String(e)) };
+  }
+  // 图片产物：直接给 data URL，侧边栏内嵌显示，不用用户再开外部看图程序。
+  const mime = IMAGE_MIME[path.extname(abs).toLowerCase()];
+  if (mime && buf.length <= MAX_IMAGE_BYTES) {
+    return {
+      ok: true,
+      path: abs,
+      name: path.basename(abs),
+      size: st.size,
+      binary: true,
+      image: { mime: mime, dataUrl: 'data:' + mime + ';base64,' + buf.toString('base64') }
+    };
   }
   // 含 NUL 字节的按二进制处理，不往渲染进程塞乱码。
   const binary = buf.includes(0);

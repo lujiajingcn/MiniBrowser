@@ -86,6 +86,9 @@
       '.mb-artifact-resizer.dragging .mb-artifact-resizer-grip{opacity:1}',
       '.mb-artifact-resizer-grip .icon{width:12px;height:12px;display:block;',
       'fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}',
+      // 图片产物（应用窗口截图）内嵌显示：宽度自适应详情栏，不撑破布局。',
+      '.mb-artifact-image{max-width:100%;height:auto;display:block;border-radius:6px;',
+      'border:1px solid var(--surface-border);background:#fff}',
       // 「列表 / 详情」之间的横向分割线：始终存在，同一套手柄，图标转 90°。
       '#mb-artifact-vsplitter{flex:0 0 auto;height:9px;display:flex;',
       'align-items:center;justify-content:center;cursor:row-resize;-webkit-app-region:no-drag}',
@@ -557,6 +560,16 @@
     if (!content) return;
     if (!r || !r.ok) {
       content.textContent = (r && r.error) || '读取失败';
+      return;
+    }
+    if (r.image && r.image.dataUrl) {
+      // 图片产物（应用窗口截图）：在详情里内嵌显示。
+      content.textContent = '';
+      const img = document.createElement('img');
+      img.className = 'mb-artifact-image';
+      img.alt = r.name || '产物图片';
+      img.src = r.image.dataUrl;
+      content.appendChild(img);
       return;
     }
     content.textContent = r.binary
