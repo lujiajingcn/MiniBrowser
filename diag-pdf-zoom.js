@@ -1,19 +1,19 @@
 'use strict';
 
 /**
- * 本地 PDF 缩放百分比语义诊断（Electron）。
+ * 本地 PDF 缩放百分比诊断（Electron）。
  *
- * 问题：打开本地 PDF 时，PDF 工具栏上的百分比，是不是「用户看到的实际放大倍数」。
- *
- * 已知的缩放模型（vendor/pdfjs/viewer/pdf-viewer.js）：
+ * 口径：PDF 工具栏标签显示的是**文档实际放大倍数** = 布局缩放 scale × 应用缩放 Z。
  *   ① 布局缩放 scale：打开时 fitScale() = clamp((clientWidth - 36) / nativeWidth, 0.6, 2.4)，
  *      之后固定不变（为保文本层字符偏移稳定），页面按 nativeWidth × scale 渲染成 CSS px；
- *   ② 宿主缩放 Z = 1.2 ^ zoomLevel：webview.setZoomLevel()，应用级缩放。
- *   屏幕上的实际放大倍数 = scale × Z。
- *   而工具栏标签 #mbTbZoomLabel 显示的只是 ②（宿主缩放百分比）。
+ *   ② 应用缩放 Z = 1.2 ^ zoomLevel：webview.setZoomLevel()，整帧放大、**不重排**
+ *      （实测 guest 的布局视口宽与 devicePixelRatio 都不随缩放变）。
  *
- * 本脚本量出每档状态下：标签值、布局缩放 scale、宿主缩放 Z、实际放大倍数，
- * 并用「页面在屏幕上是否撑满阅读区」做交叉验证。
+ * 本脚本量四件事：
+ *   1. 标签值是否等于文档实际放大倍数（scale × Z）；
+ *   2. ± 按钮是否按标签口径（文档倍数）步进；
+ *   3. 「适应宽度」派发的命令；
+ *   4. 屏幕实测：缩放前后 PDF 白页的像素宽度，应当正好是 Z 倍。
  *
  * 运行：electron --disable-gpu --no-sandbox diag-pdf-zoom.js
  * 结果：%TEMP%/mb-pdf-zoom-diag/result.json
@@ -37,11 +37,14 @@ cp.registerPrivileges(protocol);
 const PDFURL = require('./pdf-url.js');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const TB_ZOOM_PRESETS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 const result = {
   at: new Date().toISOString(),
   fixture: null,
   samples: [],
+  plusStep: null,
   fitWidthCmd: null,
+  screenShot: null,
   verdict: '',
   errors: [],
   pass: false
@@ -120,10 +123,7 @@ async function measureHost(win) {
   return JSON.parse(raw || '{}');
 }
 
-/**
- * 屏幕实测：抓 webview 区域截图，扫出 PDF 白色页面在屏幕上的像素宽度。
- * 这是「用户到底看到多大」的直接证据，不依赖任何换算假设。
- */
+/** 屏幕实测：抓 webview 区域截图，扫出 PDF 白色页面在屏幕上的像素宽度。 */
 async function screenPageWidth(win) {
   const rectCode = [
     '(() => {',
@@ -164,16 +164,18 @@ async function screenPageWidth(win) {
   const raw = await win.webContents.executeJavaScript(code);
   return JSON.parse(raw || '{}');
 }
-/**
- * 采一档状态。
- * level = 宿主 zoom level（0 = 100%），hostZoom = 1.2^level。
- */
+
+function labelPct(label) {
+  const n = parseInt(String(label || '').replace('%', ''), 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 采一档状态：标签值应当等于 布局缩放 × 应用缩放。 */
 async function sample(guest, win, label, level, native) {
   const g = await measureGuest(guest);
   const h = await measureHost(win);
   const hostZoom = Math.pow(1.2, level || 0);
 
-  // 布局缩放：优先读阅读器写在文本层上的 --scale-factor；否则用 页面宽/原生宽 反推。
   let layoutScale = g.scaleFactor;
   let scaleSource = 'textLayer --scale-factor';
   if (!(layoutScale > 0) && native && native.width > 0 && g.pageCssWidth > 0) {
@@ -181,39 +183,30 @@ async function sample(guest, win, label, level, native) {
     scaleSource = 'pageCssWidth / nativeWidth';
   }
 
-  // dpr 交叉验证：宿主 px = guest px × (guestDpr ÷ hostDpr)，故该比值应等于宿主缩放倍率。
-  const dprRatio = h.dpr ? (g.dpr || 0) / h.dpr : 0;
-
-  const shown = parseInt(String(g.label).replace('%', ''), 10);
-  const effectivePct = layoutScale * hostZoom * 100;
-
+  const shown = labelPct(g.label);
+  const expected = Math.round(layoutScale * hostZoom * 100);
   const row = {
     label: label,
-    shownPct: Number.isFinite(shown) ? shown : null,
+    shownPct: shown,
+    expectedDocPct: expected,
+    labelOk: shown !== null && Math.abs(shown - expected) <= 1,
     hostZoomFactor: Math.round(hostZoom * 1000) / 1000,
     layoutScale: Math.round(layoutScale * 10000) / 10000,
     scaleSource: scaleSource,
-    effectivePct: Math.round(effectivePct * 10) / 10,
-    diffPct: Math.round((effectivePct - (Number.isFinite(shown) ? shown : 0)) * 10) / 10,
     guestDpr: g.dpr,
     hostDpr: h.dpr,
-    dprRatio: Math.round(dprRatio * 1000) / 1000,
-    pageCssWidth: g.pageCssWidth,
     clientWidth: g.clientWidth,
-    pageOnScreenWidth: Math.round(g.pageCssWidth * hostZoom),
-    viewportOnScreenWidth: Math.round((g.clientWidth || 0) * hostZoom),
+    innerWidth: g.innerWidth,
+    vvScale: g.vvScale,
+    pageCssWidth: g.pageCssWidth,
     nativeWidth: native ? (native.width || 0) : 0,
     nativeError: native ? (native.error || '') : ''
   };
   result.samples.push(row);
   console.log('  ' + label +
     '：标签=' + g.label +
-    ' 布局缩放=' + row.layoutScale + '(' + scaleSource + ')' +
-    ' 宿主缩放=' + row.hostZoomFactor +
-    ' 实际放大=' + row.effectivePct + '%' +
-    ' 差=' + row.diffPct + 'pt' +
-    ' | 页面在屏幕上=' + row.pageOnScreenWidth + 'px 阅读区=' + row.viewportOnScreenWidth + 'px' +
-    ' dpr比=' + row.dprRatio);
+    ' 期望(布局' + row.layoutScale + '×应用' + row.hostZoomFactor + ')=' + expected + '%' +
+    (row.labelOk ? ' ✓' : ' ✗'));
   return row;
 }
 
@@ -297,36 +290,63 @@ app.whenReady().then(async () => {
       await sleep(300);
     }
 
-    // ① 刚打开（宿主缩放 100%）
-    await sample(guest, win, '刚打开(宿主100%)', 0, native);
+    // ① 刚打开（应用缩放 100%）——标签应显示文档实际放大倍数
+    const s100 = await sample(guest, win, '刚打开(应用100%)', 0, native);
+    const layoutScale = s100.layoutScale;
 
-    // ② 宿主缩放：分别试 WebContents.setZoomLevel 与 webview DOM 的 setZoomLevel，
-    //    确认缩放到底作用在哪一层（会不会改变 guest 的布局视口）。
+    // ② 应用缩放放大到 200%（宿主做法：setZoomLevel + 把百分比推给阅读器标签）
     const level = Math.log(2) / Math.log(1.2);
-    const before = await measureGuest(guest);
     guest.setZoomLevel(level);
-    await sleep(900);
-    const afterWc = await measureGuest(guest);
-    const wcInfo = { zoomFactor: guest.getZoomFactor(), zoomLevel: guest.getZoomLevel() };
-    await js('document.getElementById("diag-doc").setZoomLevel(' + level.toFixed(6) + ')');
-    await sleep(900);
-    const afterDom = await measureGuest(guest);
-    const domInfo = { zoomFactor: guest.getZoomFactor(), zoomLevel: guest.getZoomLevel() };
-    result.zoomApply = {
-      before: before, afterWc: afterWc, wcInfo: wcInfo, afterDom: afterDom, domInfo: domInfo
-    };
-    console.log('  缩放生效检查：');
-    const brief = (m) => 'clientWidth=' + m.clientWidth + ' innerWidth=' + m.innerWidth + ' vvWidth=' + m.vvWidth + ' vvScale=' + m.vvScale + ' dpr=' + m.dpr;
-    console.log('    基线              ' + brief(before));
-    console.log('    WebContents 缩放  ' + brief(afterWc) + ' factor=' + wcInfo.zoomFactor + ' level=' + wcInfo.zoomLevel);
-    console.log('    webview DOM 缩放  ' + brief(afterDom) + ' factor=' + domInfo.zoomFactor + ' level=' + domInfo.zoomLevel);
-    // 标签按宿主做法推送
     guest.send('mb-pdf-zoom-push', { percent: Math.round(Math.pow(1.2, level) * 100) });
-    await sleep(600);
-    await sample(guest, win, '宿主缩放200%', level, native);
+    await sleep(1000);
+    await sample(guest, win, '应用缩放200%', level, native);
 
-    // ③ 屏幕实测：100% 与 200% 下，PDF 白色页面在屏幕上的像素宽度
-    // 隐藏窗口不产生新帧，截图会是陈旧帧——先置为非激活显示，让它真正出帧。
+    // ③ ± 按钮：应按文档倍数档位步进，派发的命令换算回应用缩放
+    const grabCmd = (btnId) => [
+      '(async () => {',
+      '  let captured = null;',
+      '  const h = (e) => { if (e.detail && e.detail.args) captured = e.detail.args; };',
+      '  window.addEventListener("mb-pdf-toolbar-cmd", h);',
+      '  const btn = document.getElementById("' + btnId + '");',
+      '  if (btn) btn.click();',
+      '  await new Promise((r) => setTimeout(r, 400));',
+      '  window.removeEventListener("mb-pdf-toolbar-cmd", h);',
+      '  return JSON.stringify(captured);',
+      '})()'
+    ].join('\n');
+    const beforePlus = await measureGuest(guest);
+    const curDoc = labelPct(beforePlus.label);
+    const plusCmd = JSON.parse((await guest.executeJavaScript(grabCmd('mbTbZoomIn'))) || 'null');
+    let expectNextDoc = null;
+    for (const p of TB_ZOOM_PRESETS) { if (p > curDoc + 0.5) { expectNextDoc = p; break; } }
+    if (expectNextDoc == null) expectNextDoc = Math.min(300, curDoc + 10);
+    // 宿主做法：应用命令里的应用缩放，并把百分比回推给阅读器
+    if (plusCmd && plusCmd.action === 'zoom') {
+      guest.setZoomLevel(Math.log((plusCmd.percent / 100)) / Math.log(1.2));
+      guest.send('mb-pdf-zoom-push', { percent: plusCmd.percent });
+      await sleep(900);
+    }
+    const afterPlus = await measureGuest(guest);
+    const shownAfterPlus = labelPct(afterPlus.label);
+    result.plusStep = {
+      labelBefore: beforePlus.label,
+      cmd: plusCmd,
+      expectNextDocPct: expectNextDoc,
+      labelAfter: afterPlus.label,
+      labelAfterPct: shownAfterPlus,
+      ok: !!plusCmd && plusCmd.action === 'zoom' &&
+        shownAfterPlus !== null && Math.abs(shownAfterPlus - expectNextDoc) <= 1
+    };
+    console.log('  ± 按钮：' + beforePlus.label + ' → 派发 ' + JSON.stringify(plusCmd) +
+      ' → 标签 ' + afterPlus.label + '（期望 ' + expectNextDoc + '%）' +
+      (result.plusStep.ok ? ' ✓' : ' ✗'));
+
+    // ④ 「适应宽度」：应派发 100%（铺满宽度对应的应用缩放）
+    const fitCmd = JSON.parse((await guest.executeJavaScript(grabCmd('mbTbFitWidth'))) || 'null');
+    result.fitWidthCmd = fitCmd;
+    console.log('  「适应宽度」派发的命令：' + JSON.stringify(fitCmd));
+
+    // ⑤ 屏幕实测：100% 与 200% 下，PDF 白色页面在屏幕上的像素宽度
     win.showInactive();
     await sleep(1500);
     guest.setZoomLevel(0);
@@ -335,43 +355,34 @@ app.whenReady().then(async () => {
     guest.setZoomLevel(level);
     await sleep(1500);
     const shot200 = await screenPageWidth(win);
-    result.screenShot = { at100: shot100, at200: shot200 };
-    console.log('  屏幕实测：100% 时白页宽=' + shot100.pageWhiteW + 'px（截图 ' + shot100.shotW + 'x' + shot100.shotH + '）' +
-      ' 200% 时白页宽=' + shot200.pageWhiteW + 'px（截图 ' + shot200.shotW + 'x' + shot200.shotH + '）');
-
-    // ④ 点「适应宽度」：阅读器算出该用的百分比并派发 zoom 命令
-    const fitCode = [
-      '(async () => {',
-      '  let captured = null;',
-      '  const h = (e) => { if (e.detail && e.detail.args) captured = e.detail.args; };',
-      '  window.addEventListener("mb-pdf-toolbar-cmd", h);',
-      '  const btn = document.getElementById("mbTbFitWidth");',
-      '  if (btn) btn.click();',
-      '  await new Promise((r) => setTimeout(r, 500));',
-      '  window.removeEventListener("mb-pdf-toolbar-cmd", h);',
-      '  return JSON.stringify(captured);',
-      '})()'
-    ].join('\n');
-    const fitCmd = await guest.executeJavaScript(fitCode);
-    result.fitWidthCmd = JSON.parse(fitCmd || 'null');
-    console.log('  「适应宽度」派发的命令：' + fitCmd);
+    result.screenShot = { at100: shot100, at200: shot200, ratio: Math.round((shot200.pageWhiteW / (shot100.pageWhiteW || 1)) * 100) / 100 };
+    console.log('  屏幕实测：100% 时白页宽=' + shot100.pageWhiteW + 'px，200% 时白页宽=' + shot200.pageWhiteW +
+      'px（比值 ' + result.screenShot.ratio + '，期望 2）');
   } catch (err) {
     result.errors.push(String((err && err.stack) || err));
     console.error('[diag] 异常：', err);
     process.exitCode = 1;
   } finally {
     const rows = result.samples.filter((s) => s.layoutScale > 0);
-    if (rows.length) {
-      const maxDiff = Math.max.apply(null, rows.map((r) => Math.abs(r.diffPct)));
-      result.verdict = maxDiff <= 2
-        ? '标签百分比与实际放大倍数一致（误差 ≤2pt）'
-        : '标签百分比 ≠ 实际放大倍数：标签只反映宿主缩放，实际放大还要乘布局缩放 scale（最大差 ' + maxDiff + 'pt）';
-      console.log('\n结论：' + result.verdict);
-    } else {
-      result.verdict = '未取到布局缩放，无法判定';
-      console.log('\n结论：' + result.verdict);
+    const allOk = rows.length > 0 && rows.every((r) => r.labelOk);
+    const parts = [];
+    parts.push(allOk ? '标签 = 文档实际放大倍数 ✓' : '标签与文档实际放大倍数不一致 ✗');
+    if (result.plusStep) parts.push(result.plusStep.ok ? '± 按文档倍数步进 ✓' : '± 步进异常 ✗');
+    if (result.fitWidthCmd) {
+      parts.push(result.fitWidthCmd.action === 'zoom' && Number(result.fitWidthCmd.percent) === 100
+        ? '「适应宽度」派发 100% ✓'
+        : '「适应宽度」派发异常 ✗');
     }
-    result.pass = !result.errors.length && result.samples.length > 0;
+    if (result.screenShot && result.screenShot.ratio) {
+      parts.push(Math.abs(result.screenShot.ratio - 2) <= 0.05
+        ? '屏幕实测白页宽正好 2 倍 ✓'
+        : '屏幕实测白页宽比值异常 ✗');
+    }
+    result.verdict = parts.join('；');
+    console.log('\n结论：' + result.verdict);
+    result.pass = !result.errors.length && rows.length > 0 && allOk &&
+      !!(result.plusStep && result.plusStep.ok) &&
+      !!(result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' && Number(result.fitWidthCmd.percent) === 100);
     save();
     console.log('详情：' + RESULT_FILE);
     app.exit(process.exitCode || 0);

@@ -163,23 +163,48 @@
     if (tbTotalEl) tbTotalEl.setAttribute('data-label', '/ ' + state.total + ' 页');
   }
 
-  /** 宿主推送的缩放百分比（菜单 / Ctrl+滚轮 / 智能体 zoom 都会推）。 */
-  function setToolbarZoom(pct) {
-    tbZoomPct = Math.max(30, Math.min(300, Math.round(Number(pct) || 100)));
-    if (tbZoomLabel) tbZoomLabel.setAttribute('data-label', tbZoomPct + '%');
+  /**
+   * 标签口径：**文档实际放大倍数** = 布局缩放 scale × 应用缩放 tbZoomPct。
+   *
+   * PDF 有两层缩放：布局缩放（打开时按宽度铺满算出的固定比例，为了文本层
+   * 字符偏移稳定不再变）与应用缩放（宿主 setZoomLevel 整帧放大）。屏幕上文档
+   * 的真实大小是两者之积；只显示应用缩放会漏掉布局缩放那一层——阅读区比
+   * 页面窄时标签写着 100%，文档实际只有 67%。所以标签按文档倍数显示。
+   */
+  function docZoomPct() {
+    return Math.max(1, Math.round((scale || 1) * tbZoomPct));
   }
 
-  function nextZoomPct(dir) {
+  function updateZoomLabel() {
+    if (tbZoomLabel) tbZoomLabel.setAttribute('data-label', docZoomPct() + '%');
+  }
+
+  /** 宿主推送的应用缩放百分比（菜单 / Ctrl+滚轮 / 智能体 zoom 都会推）。 */
+  function setToolbarZoom(pct) {
+    tbZoomPct = Math.max(30, Math.min(300, Math.round(Number(pct) || 100)));
+    updateZoomLabel();
+  }
+
+  /**
+   * ± 按钮：按标签口径（文档倍数）步进，再换算回应用缩放百分比下发。
+   * 应用缩放 = 文档倍数 ÷ 布局缩放。
+   */
+  function nextAppPct(dir) {
+    const cur = docZoomPct();
+    let next = null;
     if (dir > 0) {
       for (const p of TB_ZOOM_PRESETS) {
-        if (p > tbZoomPct + 0.5) return p;
+        if (p > cur + 0.5) { next = p; break; }
       }
-      return Math.min(300, tbZoomPct + 10);
+      if (next == null) next = Math.min(300, cur + 10);
+    } else {
+      for (let i = TB_ZOOM_PRESETS.length - 1; i >= 0; i--) {
+        if (TB_ZOOM_PRESETS[i] < cur - 0.5) { next = TB_ZOOM_PRESETS[i]; break; }
+      }
+      if (next == null) next = Math.max(30, cur - 10);
     }
-    for (let i = TB_ZOOM_PRESETS.length - 1; i >= 0; i--) {
-      if (TB_ZOOM_PRESETS[i] < tbZoomPct - 0.5) return TB_ZOOM_PRESETS[i];
-    }
-    return Math.max(30, tbZoomPct - 10);
+    const appPct = Math.round(next / (scale || 1));
+    return Math.max(30, Math.min(300, appPct));
   }
 
   /**
@@ -190,25 +215,20 @@
    * 书级 PDF 上要几分钟，还会动到标注锚点依赖的字符偏移；浏览器级缩放把
    * 画布与文本层一起等比放大，两者始终对齐，且是即时的。
    *
-   * 推导（当前态记 Z = 当前缩放倍数 = 宿主百分比 / 100）：
-   *   Wd = 阅读区设备像素宽 = clientWidth * Z（Chromium 页面缩放会改布局视口），
-   *   P  = 页面 CSS 宽（= 首页宽 * 布局缩放 scale；窗口变化后不再改变）。
-   * 目标态要求「页面 CSS 宽 = 视口 CSS 宽 - 边距」（与打开时 fitScale 同一边距）：
-   *   P = Wd / Z' - 边距  →  Z' = Wd / (P + 边距)。
-   * 换算成百分比：pct' = pct * clientWidth / (P + 边距)。
+   * 布局缩放 scale 本身就是打开时按宽度铺满算出来的（fitScale），所以
+   * 「铺满宽度」对应的应用缩放就是 100%——此时文档倍数 = scale，正是 fit-width
+   * 缩放。应用缩放是整帧放大、**不重排**（实测缩放前后 guest 的布局视口宽与
+   * devicePixelRatio 恒定），页面的宽度占比不随缩放变化，因此不能再按
+   * clientWidth 反推倍率：旧公式假设缩放会改布局视口，与实际行为不符，
+   * 在 200% 下会算出 196% 这种没有意义的结果。
    */
-  const TB_FIT_MARGIN = 36;
-
   async function fitWidthPercent() {
     const entry = pages[0];
     if (!pdfDoc || !entry || !entry.el) return null;
     // 页面实际 CSS 宽度（.page 元素宽度 = 画布宽度，最贴近渲染值）
     const pageCssWidth = entry.el.offsetWidth;
     if (!pageCssWidth) return null;
-    const clientW = document.documentElement.clientWidth || 900;
-    const pct = tbZoomPct || 100;
-    const next = Math.round(pct * clientW / (pageCssWidth + TB_FIT_MARGIN));
-    return Math.max(30, Math.min(300, next));
+    return 100;
   }
 
   function jumpToInputPage() {
@@ -227,7 +247,7 @@
     onBtn('mbTbLast', () => goToPage(pages.length || state.total || 1));
     onBtn('mbTbPrev', () => goToPage(currentPage - 1));
     onBtn('mbTbNext', () => goToPage(currentPage + 1));
-    onBtn('mbTbZoomOut', () => sendToolbarCmd('zoom', { percent: nextZoomPct(-1) }));
+    onBtn('mbTbZoomOut', () => sendToolbarCmd('zoom', { percent: nextAppPct(-1) }));
     // 「适应宽度」：算出撑满宽度所需的百分比，交给宿主按该比例缩放。
     if (tbFitWidthBtn) {
       tbFitWidthBtn.addEventListener('click', async () => {
@@ -236,7 +256,7 @@
         sendToolbarCmd('zoom', { percent: pct });
       });
     }
-    onBtn('mbTbZoomIn', () => sendToolbarCmd('zoom', { percent: nextZoomPct(1) }));
+    onBtn('mbTbZoomIn', () => sendToolbarCmd('zoom', { percent: nextAppPct(1) }));
     onBtn('mbTbOpen', () => sendToolbarCmd('open_file_dialog', {}));
     if (tbPageInput) {
       tbPageInput.addEventListener('keydown', (e) => {
@@ -558,6 +578,8 @@
   async function buildSkeleton() {
     state.total = pdfDoc.numPages;
     scale = await fitScale();
+    // 布局缩放定下来后立刻刷新标签（此时才知道文档实际放大倍数）
+    updateZoomLabel();
     for (let i = 0; i < pdfDoc.numPages; i++) {
       const page = await pdfDoc.getPage(i + 1);
       const viewport = page.getViewport({ scale });

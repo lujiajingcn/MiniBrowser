@@ -158,6 +158,15 @@ app.whenReady().then(async () => {
     result.toolbarDom.zoomLabel = await guest.executeJavaScript(
       "document.getElementById('mbTbZoomLabel').getAttribute('data-label')"
     ).catch(() => '');
+    // 标签口径：文档实际放大倍数 = 布局缩放 × 应用缩放，期望值按阅读器的布局缩放算
+    result.pdfScale = await guest.executeJavaScript(
+      "(() => { const tl = document.querySelector('.textLayer'); const v = tl ? parseFloat(tl.style.getPropertyValue('--scale-factor')) : NaN; return Number.isFinite(v) ? v : 0; })()"
+    ).catch(() => 0);
+    result.expectedZoomPct = Math.round((result.pdfScale || 1) * 150);
+    // ± 按文档倍数档位步进：取当前文档倍数之上的下一档
+    const PRESETS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+    result.expectedZoomPctNext = PRESETS.find((p) => p > result.expectedZoomPct + 0.5) ||
+      Math.min(300, result.expectedZoomPct + 10);
 
     // ---- 查找（宿主查找栏） ----
     result.roundTrip.find = await roundTrip({ action: 'find', text: '价格' });
@@ -226,6 +235,7 @@ app.whenReady().then(async () => {
     result.errors.push((e && e.stack) || String(e));
   } finally {
     const rt = result.roundTrip;
+    const lblPct = (s) => { const n = parseInt(String(s || '').replace('%', ''), 10); return Number.isFinite(n) ? n : -999; };
     const okShape = (r, page) => r && r.ok === true &&
       (page === undefined || r.page === page) &&
       (r.total === undefined || r.total === 3 || r.total === undefined);
@@ -237,7 +247,7 @@ app.whenReady().then(async () => {
       result.toolbarDom.pageInput === '3' &&
       result.toolbarDom.totalLabel === '/ 3 页' &&
       result.toolbarDom.textEmpty === true &&
-      result.toolbarDom.zoomLabel === '150%' &&
+      Math.abs(lblPct(result.toolbarDom.zoomLabel) - result.expectedZoomPct) <= 1 &&
       okShape(rt.zoom) && rt.zoom.percent === 150 &&
       rt.find && rt.find.ok === true &&
       rt.findStop && rt.findStop.ok === true &&
@@ -249,7 +259,7 @@ app.whenReady().then(async () => {
       result.toolbarButtons.afterPrev === 1 &&
       result.toolbarButtons.afterInputJump === 3 &&
       result.toolbarButtons.pageInputSynced === '3' &&
-      result.toolbarButtons.zoomLabel === '175%' &&
+      Math.abs(lblPct(result.toolbarButtons.zoomLabel) - result.expectedZoomPctNext) <= 1 &&
       result.toolbarFind && result.toolbarFind.barShown === true &&
       result.toolbarFind.input === '供给' &&
       result.negative && result.negative.switchAway && result.negative.switchAway.ok === true &&
