@@ -6157,15 +6157,44 @@ const AGENT_PAGE_READ_MS = 6000;
 // 给到 12 秒总预算；失败/超时都降级为「无正文」，不影响模型基于选区本身回答。
 const AGENT_LINK_READ_MS = 12000;
 
+// 默认正文抽取脚本：注入隐藏 webview 执行，返回 JSON 字符串。
+// innerText 为主，textContent 兜底前先移除 script/style（知乎错误页的脚本垃圾
+// 远长于可见文本，取更长者会把脚本当正文）。
+const PAGE_TEXT_EXTRACT_SCRIPT =
+  '(function(){' +
+  'var t=(document.title||"");var b=document.body;' +
+  'var a=b&&b.innerText?b.innerText:"";' +
+  'var c="";' +
+  'if(b&&b.textContent){' +
+  '  var clone=b.cloneNode(true);' +
+  '  var bad=clone.querySelectorAll("script,style,noscript,template");' +
+  '  for(var i=0;i<bad.length;i++){try{bad[i].parentNode.removeChild(bad[i]);}catch(e){}}' +
+  '  c=clone.textContent||"";' +
+  '}' +
+  'var x=a.length>=c.length?a:c;' +
+  'return JSON.stringify({title:t,text:x.slice(0,20000),url:location.href,' +
+  'ready:document.readyState,bodyLen:b?b.innerHTML.length:0,' +
+  'aLen:a.length,cLen:c.length});})()';
+
 /**
  * 用临时隐藏 webview 读取指定 URL 的正文（不进标签系统、不挂业务 preload）。
  * 之所以不复用当前 webview：选中文字所在链接往往不是当前页，且知乎等站点需要
  * JS 渲染 + 登录态，用 net.request 拿 HTML 会是空壳；隐藏 webview 共享 session，
  * 能拿到登录后渲染好的正文。
  * @param {string} rawUrl
- * @returns {Promise<{url:string,title:string,text:string,error?:string}>}
+ * @param {object} [options]
+ *   extract     —— 自定义抽取脚本（搜索页用），返回 {title,url,text,results}
+ *   needResults —— 以「解析出条目」为完成条件（搜索模式），而不是以正文字数为准
+ *   minChars    —— 正文达标字数（默认 200）
+ *   timeoutMs   —— 本次读取的总预算（默认 AGENT_LINK_READ_MS）
+ * @returns {Promise<{url:string,title:string,text:string,results?:Array,error?:string}>}
  */
-function readUrlViaHiddenWebview(rawUrl) {
+function readUrlViaHiddenWebview(rawUrl, options) {
+  const opts = options || {};
+  const extractScript = opts.extract || '';
+  const needResults = !!opts.needResults;
+  const minChars = Number(opts.minChars) > 0 ? Number(opts.minChars) : 200;
+  const readBudgetMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : AGENT_LINK_READ_MS;
   const url = String(rawUrl || '');
   if (!/^https?:\/\//i.test(url)) {
     console.log('[mb] readUrl 结束', { reason: '非http链接', url, textLen: 0, error: '非 http(s) 链接' });
@@ -6223,27 +6252,16 @@ function readUrlViaHiddenWebview(rawUrl) {
       const readOnce = async () => {
         if (done || !wv || typeof wv.executeJavaScript !== 'function') return;
         try {
-          const r = await wv.executeJavaScript(
-            '(function(){' +
-            'var t=(document.title||"");var b=document.body;' +
-            'var a=b&&b.innerText?b.innerText:"";' +
-            'var c="";' +
-            'if(b&&b.textContent){' +
-            '  var clone=b.cloneNode(true);' +
-            '  var bad=clone.querySelectorAll("script,style,noscript,template");' +
-            '  for(var i=0;i<bad.length;i++){try{bad[i].parentNode.removeChild(bad[i]);}catch(e){}}' +
-            '  c=clone.textContent||"";' +
-            '}' +
-            'var x=a.length>=c.length?a:c;' +
-            'return JSON.stringify({title:t,text:x.slice(0,20000),url:location.href,' +
-            'ready:document.readyState,bodyLen:b?b.innerHTML.length:0,' +
-            'aLen:a.length,cLen:c.length});})()',
-            false
-          );
+          const r = await wv.executeJavaScript(extractScript || PAGE_TEXT_EXTRACT_SCRIPT, false);
           const obj = JSON.parse(r || '{}');
           const text = String(obj.text || '');
           const title = String(obj.title || '');
-          const one = { url: String(obj.url || url), title, text };
+          const one = {
+            url: String(obj.url || url),
+            title,
+            text,
+            results: Array.isArray(obj.results) ? obj.results : []
+          };
           // 反爬/登录墙/错误页特征：命中即视为无效正文，不提前结束。
           const blockSignals = [
             '你似乎来到了没有知识存在的荒原', '没有知识存在的荒原',
@@ -6268,10 +6286,27 @@ function readUrlViaHiddenWebview(rawUrl) {
             });
           }
           if (blocked) return; // 等真实内容；超时分支会给出明确错误
+          if (needResults) {
+            // 搜索模式：以「解析出条目」为完成条件。
+            // 必须连续两次条数不变才算稳定 —— 必应视频这类页面是 JS 异步渲染的，
+            // 第一次读到往往只有一两条，立刻结束会漏掉大部分结果。
+            // 另外记下「条目最多」的那次读数：搜索页会中途重渲染，条目数会短暂归零，
+            // 只保留最后一次读数会把已经抽到的结果丢掉。
+            const n = Array.isArray(obj.results) ? obj.results.length : 0;
+            if (n > (readOnce.bestCount || 0)) {
+              readOnce.bestCount = n;
+              lastRead = one;
+            }
+            if (n > 0) {
+              if (n === readOnce.lastCount) finish(one, '搜索结果就绪');
+              readOnce.lastCount = n;
+            }
+            return;
+          }
           // 记录最长的一次结果，超时/未达阈值时用它降级，而不是直接返回空。
           if (!lastRead || text.length > lastRead.text.length) lastRead = one;
-          // 拿到像样的正文就提前结束（>=200 字，避免把导航壳当正文）。
-          if (text.length >= 200) finish(one, '正文达标');
+          // 拿到像样的正文就提前结束（避免把导航壳当正文）。
+          if (text.length >= minChars) finish(one, '正文达标');
         } catch (e) {
           // 打印首次错误，便于区分「页面尚未就绪」与「executeJavaScript 真失败」。
           if (!readOnce.firstErr) {
@@ -6302,22 +6337,95 @@ function readUrlViaHiddenWebview(rawUrl) {
       document.body.appendChild(wv);
       wv.src = url;
       timer = setTimeout(() => {
-        if (lastRead && lastRead.text) {
-          // 轮询期间读到了一些内容（可能不足 200 字），总比空强，仍交给模型。
+        if (needResults && lastRead && lastRead.results && lastRead.results.length) {
+          // 超时前已经解析出条目：照样交给模型，只是条数可能不完整。
+          finish(lastRead, '超时-有条目');
+        } else if (lastRead && lastRead.text) {
+          // 轮询期间读到了一些内容（可能不足阈值字数），总比空强，仍交给模型。
           finish(lastRead, '超时-有部分正文');
         } else {
           finish({
             url,
             title: '',
             text: '',
-            error: '读取链接正文超时（' + (AGENT_LINK_READ_MS / 1000) + ' 秒，页面可能需登录或拦截了自动访问）'
+            error: '读取链接正文超时（' + (readBudgetMs / 1000) + ' 秒，页面可能需登录或拦截了自动访问）'
           }, '超时-无正文');
         }
-      }, AGENT_LINK_READ_MS);
+      }, readBudgetMs);
     } catch (e) {
       finish({ url, title: '', text: '', error: '创建读取视图失败：' + ((e && e.message) || String(e)) }, '创建失败');
     }
   });
+}
+
+/**
+ * 后台联网搜索。
+ *
+ * 用隐藏 webview 打开搜索页，用 agent-search.js 的抽取脚本解析出
+ * 「标题 + 链接 + 摘要」条目。某个引擎解析不到条目就自动换下一个，
+ * 直到拿到结果或时间预算用完。
+ *
+ * 为什么不能只做一个引擎 + 整页正文：必应对中文长查询会退化成单字字面匹配
+ * （搜「毛大庆 房子质量」返回的是「毛（汉语汉字）」这类词典条目），
+ * 而百度 / 360 对同一查询返回的正是目标内容。
+ */
+async function searchViaHiddenWebview(query, kind) {
+  const S = (typeof window !== 'undefined' && window.MBSearch) ? window.MBSearch : null;
+  if (!S) {
+    return {
+      ok: false, engine: '', engineLabel: '', url: '', title: '', results: [], text: '',
+      error: '搜索模块未加载'
+    };
+  }
+  const engines = S.pickEngines(query, kind);
+  const attempts = [];
+  const deadline = Date.now() + 26000;
+  for (const eng of engines) {
+    const left = deadline - Date.now();
+    if (left <= 2500) break;
+    const url = S.buildUrl(eng.id, query);
+    // 单个引擎最多 9 秒，且必须给后面的引擎留出余量。
+    const budget = Math.min(9000, Math.max(3000, left - 800));
+    let r = null;
+    try {
+      r = await readUrlViaHiddenWebview(url, {
+        extract: S.buildExtractScript(eng.id),
+        needResults: true,
+        timeoutMs: budget
+      });
+    } catch (e) {
+      r = {
+        url: url, title: '', text: '', results: [],
+        error: '引擎读取失败：' + ((e && e.message) || String(e))
+      };
+    }
+    const results = S.normalizeResults(r.results, eng.id);
+    if (results.length) {
+      console.log('[mb] 搜索命中', { engine: eng.id, query: String(query || ''), count: results.length });
+      return {
+        ok: true,
+        engine: eng.id,
+        engineLabel: eng.label,
+        url: r.url || url,
+        title: r.title || '',
+        results: results,
+        text: r.text || ''
+      };
+    }
+    attempts.push({ engine: eng.id, label: eng.label, error: r.error || '未解析出结果条目' });
+  }
+  console.log('[mb] 搜索所有引擎均无结果', { query: String(query || ''), attempts: attempts });
+  return {
+    ok: false,
+    engine: '',
+    engineLabel: '',
+    url: '',
+    title: '',
+    results: [],
+    text: '',
+    error: '所有搜索引擎都没能解析出结果条目',
+    attempts: attempts
+  };
 }
 
 /** 两个地址是否指向同一个页面（忽略协议大小写、末尾斜杠与 # 片段）。 */
@@ -7905,6 +8013,8 @@ window.mbAgentHost = {
     return ctx;
   },
   readUrl: (url) => readUrlViaHiddenWebview(url),
+  // 智能体 search_web：多引擎回退 + 结构化结果抽取，不打开可见标签页。
+  readSearch: (query, kind) => searchViaHiddenWebview(query, kind),
   // 文档控制（control_document 工具 / PDF 工具栏共用调度器）
   docCommand: (args) => mbDocCommand(args),
   // 网页端登录：复用浏览器里已登录的网页版会话，无需 API key。

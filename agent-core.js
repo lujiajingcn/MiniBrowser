@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { app, ipcMain, net, shell, safeStorage, BrowserWindow, dialog } = require('electron');
 const P = require('./agent-protocol.js');
+const S = require('./agent-search.js');
 const M = require('./agent-mcp.js');
 const SKILL = require('./agent-skill-core.js');
 const { saveTextClip } = require('./text-clips.js');
@@ -37,8 +38,9 @@ const DELEGATE_TIMEOUT_MS = 60000;
 const STREAM_TIMEOUT_MS = 120000;
 const TEST_TIMEOUT_MS = 20000;
 const CONTEXT_TIMEOUT_MS = 20000;
-// 搜索结果由渲染层隐藏 webview 读取（其内部已有 12 秒超时），主进程留一点余量。
-const SEARCH_TIMEOUT_MS = 16000;
+// 搜索由渲染层隐藏 webview 读取：多引擎依次回退，渲染层总预算 26 秒，
+// 主进程这里留足余量，否则引擎还没试完就被主进程掐断。
+const SEARCH_TIMEOUT_MS = 35000;
 // 文档控制命令：渲染层跳页最多重试 6 秒（20×300ms），这里留出余量。
 const DOC_COMMAND_TIMEOUT_MS = 10000;
 const TITLE_TIMEOUT_MS = 15000;
@@ -705,17 +707,19 @@ function requestRendererContext(win, ctrl) {
 }
 
 /**
- * 请求渲染层用隐藏 webview 读取必应搜索结果正文。
- * 不再打开可见标签页：既保住用户当前浏览位置，也把搜索结果真正交给模型，
- * 避免过去「开了标签却只回一个 URL、模型只能凭记忆回答」的问题。
+ * 请求渲染层做后台联网搜索。
+ * 不打开可见标签页：既保住用户当前浏览位置，也把搜索结果真正交给模型。
+ *
+ * 渲染层会按引擎优先级依次尝试（中文：百度 → 360 → 必应；英文：必应 → 百度 → 360），
+ * 并把搜索页解析成「标题 + 链接 + 摘要」条目；这里负责把条目排成模型能直接引用的正文。
  */
-function requestRendererSearch(ctrl, query) {
+function requestRendererSearch(ctrl, query, kind) {
   const q = String(query || '').trim();
-  const url = 'https://www.bing.com/search?q=' + encodeURIComponent(q);
+  const searchKind = kind === 'video' ? 'video' : 'web';
   return new Promise((resolve) => {
     const token = 'search-' + Date.now() + '-' + crypto.randomBytes(3).toString('hex');
     let done = false;
-    const onAbort = () => finish({ ok: false, error: '搜索已取消', query: q, url });
+    const onAbort = () => finish({ ok: false, error: '搜索已取消', query: q, url: '' });
     function finish(r) {
       if (done) return;
       done = true;
@@ -723,17 +727,43 @@ function requestRendererSearch(ctrl, query) {
       pendingSearches.delete(token);
       if (ctrl && ctrl.abortHooks) ctrl.abortHooks.delete(onAbort);
       const raw = r || {};
-      const text = P.truncateText(String(raw.text || ''), P.MAX_PAGE_CHARS);
+      const results = S.normalizeResults(raw.results, raw.engine);
+      const engineLabel = String(raw.engineLabel || raw.engine || '');
+      let searchText = '';
+      let searchError = '';
+      if (results.length) {
+        searchText = S.formatResults({
+          query: q,
+          engine: raw.engine,
+          engineLabel: engineLabel,
+          results: results
+        });
+      } else {
+        // 没解析出条目时绝不把整页正文糊给模型——那正是「搜出来的东西跟问题无关」的根源。
+        // 如实报失败，并附上各引擎的失败原因，提示模型换更短的关键词重试。
+        searchError = String(raw.error || '未解析出搜索结果条目');
+        const attempts = Array.isArray(raw.attempts) ? raw.attempts : [];
+        if (attempts.length) {
+          searchError += '（' + attempts
+            .map((a) => (a.label || a.engine || '?') + '：' + (a.error || '无结果'))
+            .join('；') + '）';
+        }
+      }
       resolve({
         ok: true,
         query: q,
-        url: String(raw.url || url),
+        kind: searchKind,
+        ...(raw.engine ? { engine: String(raw.engine) } : {}),
+        ...(engineLabel ? { engineLabel: engineLabel } : {}),
+        ...(raw.url ? { url: String(raw.url) } : {}),
         ...(raw.title ? { title: String(raw.title) } : {}),
-        searchText: text,
-        ...(raw.error ? { searchError: String(raw.error) } : {}),
-        note: raw.error
-          ? ('搜索读取失败：' + String(raw.error))
-          : ('已搜索：' + q + '（后台读取，未打开标签页）')
+        results: results,
+        searchText: searchText,
+        ...(searchError ? { searchError: searchError } : {}),
+        note: searchError
+          ? ('搜索没拿到可用结果：' + searchError)
+          : ('已搜索：' + q + '（来源：' + (engineLabel || '搜索') + '，命中 ' + results.length +
+             ' 条，后台读取，未打开标签页）')
       });
     }
     const timer = setTimeout(() => {
@@ -744,7 +774,9 @@ function requestRendererSearch(ctrl, query) {
       if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
       ctrl.abortHooks.add(onAbort);
     }
-    if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-search-request', { token, query: q, url })) {
+    if (!sendToRenderer(ctrl && ctrl.win, 'mb-agent-search-request', {
+      token, query: q, kind: searchKind
+    })) {
       finish({ text: '', error: '无法向页面请求搜索结果' });
     }
   });
@@ -1448,9 +1480,9 @@ async function executeTool(name, args, ctrl) {
     };
   }
   if (name === 'search_web') {
-    // 搜索不再打开可见标签：渲染层隐藏 webview 读取结果正文后回传，
-    // 用户浏览位置不变，模型也终于能拿到搜索结果而不是一条裸 URL。
-    return requestRendererSearch(ctrl, args.query);
+    // 搜索不再打开可见标签：渲染层隐藏 webview 跑多引擎搜索、解析出结构化条目后回传，
+    // 用户浏览位置不变，模型拿到的也不再是一条裸 URL 或一坨与问题无关的整页正文。
+    return requestRendererSearch(ctrl, args.query, args.kind);
   }
   if (name === 'open_tab') {
     const url = args.url;

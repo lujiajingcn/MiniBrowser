@@ -2050,15 +2050,22 @@
         if (window.mbAgentHost && window.mbAgentHost.openTab) window.mbAgentHost.openTab(url, { mode });
       });
     }
-    // search_web：用隐藏 webview 读取必应结果正文，不打开可见标签、不打断当前浏览。
+    // search_web：用隐藏 webview 跑多引擎搜索并解析出结构化条目，
+    // 不打开可见标签、不打断当前浏览。
     if (api.onAgentSearchRequest) {
-      api.onAgentSearchRequest(async ({ token, url }) => {
-        let payload = { url, title: '', text: '', error: '当前环境不支持后台读取搜索结果' };
-        if (window.mbAgentHost && window.mbAgentHost.readUrl) {
+      api.onAgentSearchRequest(async ({ token, query, kind }) => {
+        let payload = {
+          url: '', title: '', text: '', results: [],
+          error: '当前环境不支持后台搜索'
+        };
+        if (window.mbAgentHost && window.mbAgentHost.readSearch) {
           try {
-            payload = (await window.mbAgentHost.readUrl(url)) || payload;
+            payload = (await window.mbAgentHost.readSearch(query, kind)) || payload;
           } catch (e) {
-            payload = { url, title: '', text: '', error: '后台读取搜索结果失败：' + ((e && e.message) || String(e)) };
+            payload = {
+              url: '', title: '', text: '', results: [],
+              error: '后台搜索失败：' + ((e && e.message) || String(e))
+            };
           }
         }
         if (api.agentSearchResponse) api.agentSearchResponse(token, payload);

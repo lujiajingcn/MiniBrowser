@@ -26,7 +26,9 @@ function finish(o) {
   try { fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) { /* ignore */ }
   setTimeout(() => app.exit(0), 300);
 }
-setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 60000);
+// search_web 现在要真的联网搜索（每个引擎最多 9 秒 + 加载时间），
+// 两次搜索就可能花掉 20 多秒，看门狗必须放宽，否则会误报超时。
+setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 120000);
 
 const TEST_KEY = 'sk-diag-agent-tabs';
 const TARGET = 'https://example.com/diag-target';
