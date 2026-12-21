@@ -805,7 +805,8 @@ const anDom = { AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS, anTextOf
 /**
  * webview 内部注入脚本（最小权限）。
  * 行为：页面内「可导航链接」的左键 / 中键 / Ctrl+左键点击，一律在新建标签页打开；
- * 同页锚点、javascript:、mailto: 等保持原生行为。
+ * 但左键点击若已被页面脚本接管（preventDefault：登录弹窗、下拉菜单、SPA 跳转等），
+ * 则尊重页面行为，不拦截；同页锚点、javascript:、mailto: 等保持原生行为。
  * 额外能力：探测页面内 <video>，右键提供「下载视频」，并把视频源（含 HLS 的 .m3u8）
  * 上报给外壳，由主进程下载为 MP4。
  *
@@ -1035,25 +1036,33 @@ function isEraserActive() {
   }
 }
 
-// 1. 左键点击所有可导航链接 → 新标签
-document.addEventListener(
+// 1. 左键点击未被页面脚本接管的可导航链接 → 新标签
+//
+// 【为什么挂在 window 冒泡阶段、且必须检查 e.defaultPrevented】
+// 有的站点把 <a> 当按钮用：点击由页面脚本处理（打开登录弹窗 / 展开菜单 / SPA 路由），
+// 锚上的 href 只是占位（例如链家首页登录按钮是未渲染的模板 "<%=data.loginUrl%>"）。
+// 若在捕获阶段就 preventDefault + stopPropagation，页面脚本永远收不到这次点击，
+// 外壳会拿占位 href 去新标签里打开，站点只回一个 400。
+// 冒泡到 window 时页面自己的处理器（元素 / body / document 上的）都已执行完：
+//  - 页面调用了 preventDefault（或 return false）→ 说明它接管了这次点击，本处理器让路；
+//  - 页面 stopPropagation 且未 preventDefault → 事件到不了这里，按原生行为在当页导航；
+//  - 无人处理 → 仍按外壳习惯在新标签打开。
+window.addEventListener(
   'click',
   (e) => {
     if (e.button !== 0) return; // 只处理左键
     // 橡皮擦工作期间让路：此时点击是「删除这个元素」而不是「打开这个链接」。
-    // 不让路的话，本处理器与橡皮擦都在 click 捕获阶段竞争，而本处理器注册更早
-    // （页面加载时就装了），会先把链接开去新标签，橡皮擦再删除元素 ——
-    // 表现为「点链接既开了页面、元素也消失」。
     if (isEraserActive()) return;
+    // 页面脚本已经处理了这次点击（登录弹窗、下拉菜单、SPA 跳转……），尊重页面行为。
+    if (e.defaultPrevented) return;
     const a = findAnchor(e.composedPath());
     if (!a) return;
     const href = a.href;
     if (!href || !shouldOpenNewTab(href)) return;
     e.preventDefault();
-    e.stopPropagation();
     emitNewWindow(href, { via: 'click', target: a.getAttribute('target'), referrer: linkReferrer(a, href) });
   },
-  true
+  false
 );
 
 // 2. 中键点击链接 → 新标签（浏览器习惯，且阻止默认的「特殊粘贴」行为）
