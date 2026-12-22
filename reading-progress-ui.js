@@ -492,7 +492,7 @@
     try { return LD.activeWebview() === wv; } catch (_) { return false; }
   }
 
-  async function loadAndApply(wv, allowRestore) {
+  async function loadAndApply(wv, allowRestore, forceRestore) {
     if (!isRealWebview(wv)) return;
     const url = safeGetUrl(wv);
     if (!isLocalDocumentUrl(url)) {
@@ -515,7 +515,7 @@
     // 避免把过期标签的进度写成当前文档（启动恢复时尤其常见）。
     if (!hasCardFocus(wv)) {
       // 后台标签：只静默续读自己的位置，不抢卡片焦点、不弹提示。
-      if (allowRestore) applyRestore(wv, url, key, record, true);
+      if (allowRestore) applyRestore(wv, url, key, record, true, forceRestore);
       return;
     }
 
@@ -535,16 +535,19 @@
     renderCard();
 
     if (!allowRestore || !record) return;
-    applyRestore(wv, url, key, record, false);
+    applyRestore(wv, url, key, record, false, forceRestore);
   }
 
   /** 续读：页码型跳页、滚动型下发恢复指令；每个 webview 对同一文档只自动续读一次。 */
-  function applyRestore(wv, url, key, record, silent) {
+  function applyRestore(wv, url, key, record, silent, forceRestore) {
     if (!record) return;
     let set = restoredOnce.get(wv);
     if (!set) { set = new Set(); restoredOnce.set(wv, set); }
     if (set.has(key)) return;
     set.add(key);
+    // 显式带 #page=N 打开（比如智能体「在新标签页打开第 450 页」）时，
+    // 以目标页为准，不要被历史阅读进度拉回上次停留的页；手动点续读时强制恢复。
+    if (!forceRestore && /#page=\d+/i.test(String(url || ''))) return;
 
     const say = (msg) => { if (!silent) toast(msg); };
     const savedPage = Number(record.page) || 0;
@@ -827,7 +830,7 @@
       const set = restoredOnce.get(wv) || new Set();
       set.delete(currentDocKey);
       restoredOnce.set(wv, set);
-      loadAndApply(wv, true);
+      loadAndApply(wv, true, true);
     }
   };
 })();

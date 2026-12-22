@@ -51,11 +51,23 @@ const server = http.createServer((req, res) => {
     let lastUserIdx = -1;
     msgs.forEach((m, i) => { if (m.role === 'user') lastUserIdx = i; });
     // 只看本轮最后一条 user 之后的 tool 结果：多轮会话里历史 tool 消息不应干扰。
-    const hasToolResult = msgs.some((m, i) => m.role === 'tool' && i > lastUserIdx);
+    const toolResults = msgs.filter((m, i) => m.role === 'tool' && i > lastUserIdx);
+    const hasToolResult = toolResults.length > 0;
     const lastUser = lastUserIdx >= 0 ? msgs[lastUserIdx] : null;
     const text = String((lastUser && lastUser.content) || '');
     if (!hasToolResult) seenTexts.push(text.slice(0, 120));
-    if (!hasToolResult) {
+    if (text.includes('MULTICASE') && toolResults.length === 1) {
+      // 同一任务第二轮再发起一个有副作用的工具调用：统一授权后应自动放行。
+      const tool = { name: 'save_text_clip', arguments: '{"text":"连续执行文字","title":"统一授权测试"}' };
+      write({ choices: [{ delta: { tool_calls: [{
+        index: 0, id: 'call_approval_2', type: 'function',
+        function: { name: tool.name, arguments: '' }
+      }] } }] });
+      write({ choices: [{ delta: { tool_calls: [{
+        index: 0, function: { arguments: tool.arguments }
+      }] } }] });
+      write({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
+    } else if (!hasToolResult) {
       let tool;
       if (text.includes('OPENCASE')) {
         tool = { name: 'open_tab', arguments: '{"url":"https://example.com/"}' };
@@ -63,6 +75,8 @@ const server = http.createServer((req, res) => {
         tool = { name: 'save_text_clip', arguments: '{"text":"诊断文字","title":"审批测试"}' };
       } else if (text.includes('CANCELCASE')) {
         tool = { name: 'open_tab', arguments: '{"url":"https://example.org/"}' };
+      } else if (text.includes('MULTICASE')) {
+        tool = { name: 'open_tab', arguments: '{"url":"https://example.net/"}' };
       } else {
         tool = { name: 'read_current_page', arguments: '{}' };
       }
@@ -75,7 +89,7 @@ const server = http.createServer((req, res) => {
       }] } }] });
       write({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] });
     } else {
-      const toolMsg = msgs.find((m, i) => m.role === 'tool' && i > lastUserIdx);
+      const toolMsg = toolResults[toolResults.length - 1];
       let content;
       try {
         const r = JSON.parse(String((toolMsg && toolMsg.content) || '{}'));
@@ -248,14 +262,30 @@ async function main() {
     fails.push('取消路径：卡片未收尾，实际「' + c.cardText + '」');
   }
 
+  // D. 统一授权：同一任务里第一次确认点「允许」后，后续副作用工具不再弹确认。
+  const d = await ask('MULTICASE 连续执行两个工具', 'allow');
+  const dTypes = d.events.map((e) => e.type);
+  const dApprovals = d.events.filter((e) => e.type === 'approval');
+  const dTools = d.events.filter((e) => e.type === 'tool');
+  if (dApprovals.length !== 1) fails.push('统一授权：整个任务应只确认一次，实际 ' + dApprovals.length + ' 次 → ' + dTypes.join(','));
+  if (dTools.length !== 2) fails.push('统一授权：两个工具都应执行，实际 ' + dTools.length + ' 个 → ' + dTypes.join(','));
+  if (dTools.some((t) => !t.ok)) fails.push('统一授权：后续工具未成功执行 → ' + JSON.stringify(dTools.map((t) => ({ name: t.name, ok: t.ok, detail: t.detail }))));
+  if (!dTypes.includes('done')) fails.push('统一授权：未收到 done → ' + dTypes.join(','));
+  if (d.cardText !== '已执行') fails.push('统一授权：卡片应停在「已执行」，实际「' + d.cardText + '」');
+  // 另起一个新任务时仍需重新确认一次（授权只覆盖当前任务，不跨任务永久放行）。
+  const e = await ask('SAVECASE 新任务应重新确认', 'deny');
+  const eApprovals = e.events.filter((ev) => ev.type === 'approval');
+  if (eApprovals.length !== 1) fails.push('新任务应重新确认：实际 ' + eApprovals.length + ' 次 → ' + e.events.map((ev) => ev.type).join(','));
+
   finish({
     pass: fails.length === 0,
     fails,
     allowTypes: aTypes,
     denyTypes: bTypes,
     cancelTypes: cTypes,
+    multiTypes: dTypes,
     denyDetail: bTool && bTool.detail,
-    cardTexts: { allow: a.cardText, deny: b.cardText, cancel: c.cardText },
+    cardTexts: { allow: a.cardText, deny: b.cardText, cancel: c.cardText, multi: d.cardText },
     seenTexts,
     sentStates,
     shot: shotPath || undefined

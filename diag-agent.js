@@ -49,6 +49,8 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
     const write = (obj) => res.write('data: ' + JSON.stringify(obj) + '\n\n');
     if (!hasToolResult) {
+      // 调用工具前先输出一段说明文字：验证「文字 → 工具调用 → 后续文字」按顺序显示。
+      write({ choices: [{ delta: { content: '先看一下当前页面。' } }] });
       write({ choices: [{ delta: { tool_calls: [{
         index: 0, id: 'call_mock_1', type: 'function',
         function: { name: 'read_current_page', arguments: '' }
@@ -115,8 +117,13 @@ async function main() {
   if (JSON.stringify(pub).includes('sk-secret-for-diag')) fails.push('密钥明文泄漏到渲染层');
 
   await js("window.__agentEvents=[]; window.electronAPI.onAgentEvent(e=>window.__agentEvents.push(e)); true");
-  const sent = await js("window.electronAPI.agentChat({requestId:'diag-agent-1',text:'总结这个页面',context:{url:'https://example.com',title:'诊断页'}})");
-  if (!sent || !sent.ok) fails.push('发起对话失败：' + JSON.stringify(sent));
+  // 通过面板输入框和发送按钮发起，才能真正走渲染层的流式事件处理并检查显示顺序。
+  await js("(function(){" +
+    "const ta=document.querySelector('.ag-composer textarea');" +
+    "ta.value='总结这个页面';" +
+    "ta.dispatchEvent(new Event('input',{bubbles:true}));" +
+    "document.querySelector('.ag-send-btn').click();" +
+    "return true;})()");
 
   let events = [];
   for (let i = 0; i < 100; i++) {
@@ -131,6 +138,62 @@ async function main() {
   if (done && done.text !== '已读取页面') fails.push('最终回答不符：' + done.text);
   const tool = events.find((e) => e.type === 'tool');
   if (tool && tool.name !== 'read_current_page') fails.push('工具名不符：' + tool.name);
+
+  // 执行过程必须按发生顺序排列：用户提问 → 工具调用行 → 最终回答气泡。
+  // 旧实现把回答气泡固定在最上面，工具行全堆在下面，done 时还会覆盖掉过程文字。
+  const timeline = await js("(function(){" +
+    "return Array.from(document.querySelectorAll('.ag-messages > *')).map(function(n){" +
+    "  if (n.classList.contains('ag-msg')) return n.classList.contains('user') ? 'user' : 'assistant';" +
+    "  if (n.classList.contains('ag-tool-item') || n.classList.contains('ag-note') || n.classList.contains('ag-artifact-row')) return 'tool';" +
+    "  if (n.classList.contains('ag-approval')) return 'approval';" +
+    "  return n.className;" +
+    "});})()");
+  const userAt = timeline.indexOf('user');
+  const toolAt = timeline.indexOf('tool');
+  const answerAt = timeline.lastIndexOf('assistant');
+  if (!(userAt >= 0 && toolAt > userAt && answerAt > toolAt)) {
+    fails.push('执行过程未按顺序显示：' + JSON.stringify(timeline));
+  }
+  // 完整时序应是：用户 → 工具前的说明文字 → 工具调用 → 最终回答。
+  if (timeline.join(',') !== 'user,assistant,tool,assistant') {
+    fails.push('执行过程分段顺序不符：' + JSON.stringify(timeline));
+  }
+  // 工具调用信息默认可折叠：摘要在外，点击展开完整信息，再点收起。
+  const toolFold = await js("(function(){" +
+    "const item=document.querySelector('.ag-messages > .ag-tool-item');" +
+    "if(!item) return {found:false};" +
+    "const head=item.querySelector('.ag-tool-head');" +
+    "const detail=item.querySelector('.ag-tool-detail');" +
+    "if(!head || !detail) return {found:false};" +
+    "const before=detail.classList.contains('hidden');" +
+    "head.click();" +
+    "const after=!detail.classList.contains('hidden') && head.getAttribute('aria-expanded')==='true';" +
+    "const text=detail.textContent;" +
+    "head.click();" +
+    "const collapsed=detail.classList.contains('hidden') && head.getAttribute('aria-expanded')==='false';" +
+    "return {found:true,before:before,after:after,collapsed:collapsed,text:text};})()");
+  if (!toolFold.found) fails.push('未渲染可折叠工具卡片');
+  else {
+    if (!toolFold.before || !toolFold.after || !toolFold.collapsed) {
+      fails.push('工具卡片折叠/展开状态不符：' + JSON.stringify(toolFold));
+    }
+    if (String(toolFold.text || '').indexOf('read_current_page') < 0 ||
+        String(toolFold.text || '').indexOf('执行结果') < 0) {
+      fails.push('工具卡片展开详情缺少调用/结果信息：' + String(toolFold.text || '').slice(0, 200));
+    }
+  }
+  // 从历史对话重新加载后，过程顺序也必须保持一致。
+  await js("document.querySelector('.ag-history-item').click(); true");
+  await wait(600);
+  const historyTimeline = await js("(function(){" +
+    "return Array.from(document.querySelectorAll('.ag-messages > *')).map(function(n){" +
+    "  if (n.classList.contains('ag-msg')) return n.classList.contains('user') ? 'user' : 'assistant';" +
+    "  if (n.classList.contains('ag-tool-item') || n.classList.contains('ag-note') || n.classList.contains('ag-artifact-row')) return 'tool';" +
+    "  return n.className;" +
+    "});})()");
+  if (historyTimeline.join(',') !== 'user,assistant,tool,assistant') {
+    fails.push('历史对话过程顺序不符：' + JSON.stringify(historyTimeline));
+  }
 
   const sessions = await js('window.electronAPI.agentSessionsList()');
   if (!Array.isArray(sessions) || sessions.length < 1) fails.push('会话未落盘');
@@ -150,7 +213,10 @@ async function main() {
   let onDisk = '';
   try { onDisk = fs.readFileSync(sessionFile, 'utf8'); } catch (_) { /* ignore */ }
   if (!onDisk.includes('已读取页面')) fails.push('会话文件不含模型回答');
-  if (!onDisk.includes('https://example.com')) fails.push('会话文件不含页面上下文');
+  // 通过面板发送时上下文取自当前标签页（本地测试页），不再是直接传入的示例地址。
+  if (!onDisk.includes(localPage) && !onDisk.includes('https://example.com')) {
+    fails.push('会话文件不含页面上下文');
+  }
 
   // 场景：进入多选模式后把历史对话全部删除，批量操作条（全选/置顶/删除/完成）必须隐藏。
   await js("window.confirm = () => true; true");
