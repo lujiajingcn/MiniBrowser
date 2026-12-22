@@ -2411,8 +2411,11 @@
     }
   }
 
-  /** 供 renderer.js 右键菜单调用：展开侧边栏、带上选区与来源链接并预填问题。 */
-  window.mbAgentAsk = function (selection, meta) {
+  /**
+   * 供 renderer.js 右键菜单 / 文档划词卡片调用：展开侧边栏、带上选区与来源链接并预填问题。
+   * opts.autoSend 为 true 时预填后立即发送（文档划词卡片「在智能体中解释」）。
+   */
+  window.mbAgentAsk = function (selection, meta, opts) {
     const text = String(selection || '').trim();
     if (!text) return;
     if (window.setSidebarCollapsed) window.setSidebarCollapsed(false);
@@ -2423,7 +2426,8 @@
     el.input.value = '请解释下面这段网页文字：\n' + text.slice(0, 4000);
     syncSendState();
     el.input.focus();
-    // 带上来源信息，但让用户能先改问题再发送：这里只预填，不自动发。
+    // 默认只预填，让用户能先改问题再发送；文档划词卡片传 autoSend 时直接发送。
+    if (opts && opts.autoSend) send();
   };
 
   buildDom();

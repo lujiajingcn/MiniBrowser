@@ -239,7 +239,9 @@
     const askBtn = document.createElement('button');
     askBtn.textContent = '在智能体中解释';
     askBtn.addEventListener('click', () => {
-      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {});
+      // 文档划词卡片的「在智能体中解释」：写入输入框后直接发送，
+      // 省去用户再点一次发送；右键菜单入口仍保持只预填不自动发。
+      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {}, { autoSend: true });
     });
     actions.appendChild(askBtn);
     body.appendChild(actions);
