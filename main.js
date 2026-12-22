@@ -151,6 +151,50 @@ const USER_DATA_DIR = process.env.MB_USER_DATA_DIR
 app.setPath('userData', USER_DATA_DIR);
 
 /**
+ * 窗口关闭前先让渲染层把当前本地文档的阅读位置落盘，再真正关闭。
+ *
+ * 滚动进度上报有 600ms 防抖、PDF 页码 3 秒轮询一次，用户读完立刻退出时
+ * 最后一次位置可能还没写到 ReadingProgress/。这里阻止首次 close，
+ * 调用 window.mbReadingProgress.flushForExit()（同步查询 guest 当前滚动位置 /
+ * 阅读器页码后 await 保存），完成或超时后再关窗口。
+ */
+function attachCloseFlush(win) {
+  // idle：尚未关闭；flushing：阻止关闭并等待渲染层落盘；closing：落盘结束，放行关闭
+  let state = 'idle';
+  win.on('close', (event) => {
+    if (state === 'closing') return;
+    const wc = win.webContents;
+    if (!wc || wc.isDestroyed()) return;
+    event.preventDefault();
+    if (state === 'flushing') return; // 保存期间重复点关闭，继续等待本次保存
+    state = 'flushing';
+    let finished = false;
+    let timer = null;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (timer) clearTimeout(timer);
+      state = 'closing';
+      try {
+        if (!win.isDestroyed()) win.close();
+      } catch (_) { /* ignore */ }
+    };
+    // 兜底超时：渲染层异常/guest 无响应时也要能正常退出。
+    timer = setTimeout(finish, 1800);
+    try {
+      const p = wc.executeJavaScript(
+        "(function(){try{var m=window.mbReadingProgress;" +
+        "if(!m||typeof m.flushForExit!=='function')return null;" +
+        "return m.flushForExit();}catch(e){return null;}})()"
+      );
+      Promise.resolve(p).catch(() => null).then(finish, finish);
+    } catch (_) {
+      finish();
+    }
+  });
+}
+
+/**
  * 创建主窗口。
  * 安全配置：关闭 nodeIntegration、开启 contextIsolation，
  * 仅通过 preload 暴露受限的 electronAPI 给渲染进程。
@@ -181,6 +225,7 @@ function createWindow(offscreen) {
   });
 
   win.loadFile(path.join(__dirname, 'index.html'));
+  attachCloseFlush(win);
 
   // 置顶状态变化时通知渲染层：用户可能从系统窗口菜单改过置顶状态，
   // 工具栏上的图钉按钮需要跟着变。
@@ -864,6 +909,7 @@ ipcMain.on('mb-create-window', (event, payload) => {
   pendingWindowLaunch.set(wcId, { url, referrer });
   w.webContents.once('destroyed', () => pendingWindowLaunch.delete(wcId));
   w.loadFile(path.join(__dirname, 'index.html'));
+  attachCloseFlush(w);
 });
 
 /**

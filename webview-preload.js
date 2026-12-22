@@ -2169,6 +2169,16 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     kick();
   }
 
+  // 宿主退出前主动查询当前滚动位置：滚动上报有 600ms 防抖，
+  // 用户滚完立刻关窗口时可能还没发出，退出时按需取一次精确值。
+  ipcRenderer.on('mb-progress-query', (_e, payload) => {
+    try {
+      const m = rpMetrics();
+      m.reqId = (payload && payload.reqId) || '';
+      ipcRenderer.sendToHost('mb-progress-metrics', m);
+    } catch (_) { /* ignore */ }
+  });
+
   // 宿主下发续读位置。文档刚加载完时高度可能还在变，分三次重试。
   ipcRenderer.on('mb-progress-restore', (_e, payload) => {
     const p = payload || {};

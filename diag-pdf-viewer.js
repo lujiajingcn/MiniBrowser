@@ -14,7 +14,9 @@
  *     点击跳页、高亮当前章；且开合面板不改变 document.body.textContent
  *     （标注锚点是字符偏移，文本流必须保持干净）；
  *  7. 「适应宽度」按钮：在查找框左侧、纯图标无文本节点；点击派发 zoom 命令；
- *     百分比换算在 100% 与放大 200% 两种状态下都能把页面算回「铺满宽度」。
+ *     百分比换算在 100% 与放大 200% 两种状态下都能把页面算回「铺满宽度」；
+ *  8. PDF 工具栏重复的「打开本地文件」按钮（mbTbOpen）已删除，工具栏里
+ *     不再有同名按钮或残留的 flex 占位。
  *
  * 运行：electron --disable-gpu --no-sandbox diag-pdf-viewer.js
  * 结果：%TEMP%/mb-pdf-viewer-diag/result.json
@@ -54,6 +56,7 @@ const result = {
   fitWidthPct100: null,
   fitWidthPctZoomed: null,
   fitWidthCmd: null,
+  pdfOpenBtnRemoved: null,
   docKeyOk: false,
   bookKeyOk: false,
   urlHelpers: null,
@@ -276,6 +279,21 @@ app.whenReady().then(async () => {
       return captured;
     })()`);
 
+    // PDF 工具栏「打开本地文件」按钮与主工具栏功能完全重复，已删除；
+    // 工具栏里不应再出现同名按钮或残留的 flex 占位。
+    result.pdfOpenBtnRemoved = await guest.executeJavaScript(`(() => {
+      const tb = document.getElementById('mbPdfToolbar');
+      const btn = document.getElementById('mbTbOpen');
+      const labeled = tb ? Array.from(tb.querySelectorAll('button')).filter((b) =>
+        /打开本地文件/.test((b.getAttribute('aria-label') || '') + ' ' + (b.title || ''))
+      ).length : -1;
+      return {
+        missing: !btn,
+        labeledInToolbar: labeled,
+        flexSpacer: !!(tb && tb.querySelector('.tb-flex'))
+      };
+    })()`);
+
     // 划词 → 工具栏 → 高亮
     await guest.executeJavaScript(`(() => {
       const spans = Array.from(document.querySelectorAll('.textLayer span'))
@@ -470,6 +488,9 @@ app.whenReady().then(async () => {
       result.bookKeyOk && result.urlHelpers && result.urlHelpers.display === result.fileUrl &&
       result.urlHelpers.normalized === result.viewerUrl &&
       result.toolbar && result.toolbar.hidden === false && result.toolbar.w > 10 &&
+      result.pdfOpenBtnRemoved && result.pdfOpenBtnRemoved.missing === true &&
+      result.pdfOpenBtnRemoved.labeledInToolbar === 0 &&
+      result.pdfOpenBtnRemoved.flexSpacer === false &&
       result.highlightSpans >= 1 &&
       result.bookmarkSel && result.bookmarkSel.ok === true &&
       result.progress && result.progress.mode === 'page' && result.progress.page === 3 &&

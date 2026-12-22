@@ -38,6 +38,8 @@
   const SAVE_INTERVAL_MS = 30000;
   const PDF_POLL_MS = 3000;
   const MAX_ADD_MS = 120000;
+  // 记录退出时正在阅读的本地文档，供下次启动直接回到该文档并续读。
+  const LAST_READING_KEY = 'mb_last_reading_doc';
 
   let currentWebview = null;
   let currentDocKey = '';
@@ -62,6 +64,11 @@
   const boundWvs = new WeakSet();
   const seenWvs = new WeakSet();
   const restoredOnce = new WeakMap(); // wv -> Set(docKey)，每个文档只自动续读一次
+  const metricsWaiters = new Map();   // 退出前向 guest 查询滚动位置的 requestId -> resolve
+  let metricsReqSeq = 0;
+  // 页码型自动续读进行中：在目标页真正生效前，禁止轮询把临时页码（通常第 1 页）
+  // 写回进度文件覆盖上次位置。wv -> { key, page, until }
+  const pendingPageRestore = new WeakMap();
 
   // ---------------- DOM & 样式 ----------------
   const STYLE_ID = 'mb-reading-progress-style';
@@ -377,6 +384,22 @@
     try { return String(wv.getURL() || ''); } catch (_) { return ''; }
   }
 
+  function rememberLastReading(wv, url, key) {
+    if (!isLocalDocumentUrl(url)) return;
+    try {
+      localStorage.setItem(LAST_READING_KEY, JSON.stringify({
+        url: String(url || ''),
+        docKey: key || normalizeDocKey(url),
+        title: docTitleOf(wv, url),
+        updatedAt: new Date().toISOString()
+      }));
+    } catch (_) { /* ignore */ }
+  }
+
+  function clearLastReading() {
+    try { localStorage.removeItem(LAST_READING_KEY); } catch (_) { /* ignore */ }
+  }
+
   function toast(msg) {
     if (!toastEl) return;
     toastEl.textContent = String(msg || '');
@@ -432,6 +455,15 @@
       // PDF 翻页只改 hash，不需要重新读进度；滚动文档也由 guest 自己上报
       currentWebview = currentWebview || wv;
     });
+    // 启动恢复时如果 webview 在脚本注入前就已经加载完成，did-finish-load
+    // 会错过；这里补一次续读，避免「重启后没跳到上次位置」。
+    try {
+      if (typeof wv.isLoading === 'function' && !wv.isLoading()) {
+        setTimeout(() => {
+          try { loadAndApply(wv, true); } catch (_) { /* ignore */ }
+        }, 0);
+      }
+    } catch (_) { /* ignore */ }
   }
 
   function bindAllWebviews() {
@@ -463,6 +495,9 @@
     root.classList.add('hidden');
     detail.classList.add('hidden');
     toastEl.classList.add('hidden');
+    // 切到网页/非本地文档后不再视为「正在阅读的本地文档」，
+    // 下次启动按正常会话恢复，不强行拉回旧文档。
+    clearLastReading();
   }
 
   LD.subscribe((state) => {
@@ -532,6 +567,7 @@
       pendingCountOpen = true;
     }
     currentRecord = record;
+    rememberLastReading(wv, url, key);
     renderCard();
 
     if (!allowRestore || !record) return;
@@ -552,10 +588,17 @@
     const say = (msg) => { if (!silent) toast(msg); };
     const savedPage = Number(record.page) || 0;
     if (record.mode === 'page' && savedPage > 1) {
+      // 在恢复落地前先挂起该文档的页码轮询，避免打开瞬间第 1 页把历史记录覆盖掉。
+      pendingPageRestore.set(wv, { key, page: savedPage, until: Date.now() + 15000 });
       if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
-        // 自建阅读器：不整页重载（会重建全部文本层），等就绪后直接跳页。
+        // 自建阅读器：不整页重载（会重建全部文本层），骨架就绪后直接跳页。
         gotoPdfPage(wv, savedPage).then((ok) => {
-          if (ok) say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+          const p = pendingPageRestore.get(wv);
+          if (p && p.key === key && p.page === savedPage) pendingPageRestore.delete(wv);
+          if (ok) {
+            if (key === currentDocKey) lastPdfPage = savedPage;
+            say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
+          }
         });
         return;
       }
@@ -564,7 +607,11 @@
         try {
           wv.loadURL(next);
           say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
-        } catch (_) { /* ignore */ }
+        } catch (_) {
+          pendingPageRestore.delete(wv);
+        }
+      } else {
+        pendingPageRestore.delete(wv);
       }
       return;
     }
@@ -634,6 +681,11 @@
     if (!isLocalDocumentUrl(wvUrl)) return;
     const ch = e.channel;
     const payload = (e.args && e.args[0]) || {};
+    if (ch === 'mb-progress-metrics') {
+      const waiter = metricsWaiters.get(String(payload.reqId || ''));
+      if (waiter) waiter(payload);
+      return;
+    }
     // 自建 PDF 阅读器用页码记进度；页面滚动的通用上报会覆盖成 scroll 模式。
     if (ch === 'mb-progress-report' && isPdfUrl(wvUrl)) return;
     if (ch === 'mb-progress-report') {
@@ -665,17 +717,23 @@
     }
   }
 
-  /** 等阅读器文本层就绪后跳页；期间不重载页面。 */
+  /**
+   * 等阅读器页面骨架就绪后跳页；期间不重载页面。
+   * 不依赖 v.ready（全部页文本层建完）：大书文本层可能几分钟才建完，
+   * 只要 goToPage 能命中页面元素即可滚动定位。
+   */
   async function gotoPdfPage(wv, page) {
     const n = Math.max(1, Math.floor(Number(page) || 1));
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 60; i++) {
       try {
         const ok = await wv.executeJavaScript(
-          '(() => { const v = window.__mbPdfViewer; if (!v || !v.ready) return false; v.goToPage(' + n + '); return true; })()'
+          '(() => { const v = window.__mbPdfViewer;' +
+          ' if (!v || typeof v.goToPage !== "function") return false;' +
+          ' return v.goToPage(' + n + ') === true; })()'
         );
         if (ok) return true;
-      } catch (_) { /* 页面还没加载好 */ }
-      await new Promise((r) => setTimeout(r, 300));
+      } catch (_) { /* 阅读器还没加载好 */ }
+      await new Promise((r) => setTimeout(r, i < 5 ? 120 : 250));
     }
     return false;
   }
@@ -697,6 +755,18 @@
       }
     } catch (_) { return; }
     if (!st || !st.ok || !st.page) return;
+
+    // 自动续读尚未落地：等到目标页出现再解除；期间不要把第 1 页写回去。
+    const pending = pendingPageRestore.get(wv);
+    if (pending && pending.key === key) {
+      if (st.page === pending.page) {
+        pendingPageRestore.delete(wv);
+        lastPdfPage = st.page;
+        return;
+      }
+      if (Date.now() < pending.until) return;
+      pendingPageRestore.delete(wv);
+    }
 
     const changed = st.page !== lastPdfPage;
     const due = Date.now() - lastSaveAt >= SAVE_INTERVAL_MS;
@@ -729,6 +799,125 @@
 
   setInterval(() => { pollPdf().catch(() => {}); }, PDF_POLL_MS);
   setInterval(() => { try { tickElapsed(); } catch (_) {} }, SAVE_INTERVAL_MS);
+
+  // ---------------- 退出前保存 ----------------
+  function queryGuestMetrics(wv, timeoutMs) {
+    return new Promise((resolve) => {
+      const reqId = 'prog-' + (++metricsReqSeq);
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        metricsWaiters.delete(reqId);
+        resolve(v);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs || 450);
+      metricsWaiters.set(reqId, (m) => finish(m));
+      try {
+        wv.send('mb-progress-query', { reqId });
+      } catch (_) {
+        finish(null);
+      }
+    });
+  }
+
+  async function capturePositionForExit(wv, url, key) {
+    if (isPdfUrl(url)) {
+      let st = null;
+      try {
+        const probe = (LD.isPdfViewUrl && LD.isPdfViewUrl(url))
+          ? pdfViewerState(wv)
+          : (API.progressPdfState
+            ? API.progressPdfState({
+                url,
+                totalPages: (currentRecord && currentRecord.totalPages) || 0
+              })
+            : Promise.resolve(null));
+        st = await Promise.race([
+          Promise.resolve(probe),
+          new Promise((r) => setTimeout(() => r(null), 700))
+        ]);
+      } catch (_) { /* 探测失败退回缓存值 */ }
+      let page = st && st.ok !== false ? (Number(st.page) || 0) : 0;
+      // 刚启动还没完成自动跳页就退出时，不要把临时的第 1 页覆盖历史目标页。
+      const pending = pendingPageRestore.get(wv);
+      if (pending && pending.key === key && pending.page > 1 &&
+          page !== pending.page && Date.now() < pending.until) {
+        page = pending.page;
+      }
+      if (!page && lastPdfPage) page = lastPdfPage;
+      if (!page && key === currentDocKey && currentRecord) page = Number(currentRecord.page) || 0;
+      if (!page) return null;
+      const totalPages = (st && Number(st.total)) ||
+        (currentRecord && Number(currentRecord.totalPages)) || 0;
+      return { mode: 'page', page, totalPages, heading: '' };
+    }
+    const m = await queryGuestMetrics(wv, 500);
+    if (m) {
+      return {
+        mode: 'scroll',
+        scrollY: Number(m.scrollY) || 0,
+        scrollHeight: Number(m.scrollHeight) || 0,
+        viewportHeight: Number(m.viewportHeight) || 0,
+        ratio: Number(m.ratio) || 0,
+        heading: String(m.heading || '')
+      };
+    }
+    if (lastPosition && lastPosition.mode !== 'page') return Object.assign({}, lastPosition);
+    if (key === currentDocKey && currentRecord && currentRecord.mode === 'scroll') {
+      return {
+        mode: 'scroll',
+        scrollY: currentRecord.scrollY || 0,
+        scrollHeight: currentRecord.scrollHeight || 0,
+        viewportHeight: currentRecord.viewportHeight || 0,
+        ratio: currentRecord.ratio || 0,
+        heading: currentRecord.heading || ''
+      };
+    }
+    return null;
+  }
+
+  /**
+   * 退出前采集并落盘当前本地文档的阅读位置。
+   * 主进程在窗口 close 时调用并等待返回，随后再真正关闭窗口。
+   */
+  async function flushForExit() {
+    const wv = activeWebview();
+    if (!wv) return { ok: false, reason: 'no-local-doc' };
+    const url = safeGetUrl(wv);
+    if (!isLocalDocumentUrl(url)) return { ok: false, reason: 'not-local-doc' };
+    const key = normalizeDocKey(url);
+    if (!key) return { ok: false, reason: 'no-key' };
+    const title = docTitleOf(wv, url);
+    rememberLastReading(wv, url, key);
+    const position = await capturePositionForExit(wv, url, key);
+    if (!position) return { ok: false, reason: 'no-position' };
+    const isCurrent = key === currentDocKey;
+    const payload = Object.assign({}, position, {
+      docKey: key,
+      title,
+      addMs: isCurrent ? addMsNow() : 0
+    });
+    if (isCurrent && pendingCountOpen) {
+      payload.countOpen = true;
+      pendingCountOpen = false;
+    }
+    if (isCurrent) {
+      lastPosition = Object.assign({}, position);
+      lastSaveAt = Date.now();
+    }
+    try {
+      const r = await API.progressSave(payload);
+      if (isCurrent && r && r.ok && r.record) {
+        currentRecord = r.record;
+        renderCard();
+      }
+      return r || { ok: false };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  }
 
   // ---------------- 卡片渲染 ----------------
   function renderCard() {
@@ -823,6 +1012,7 @@
     isPdfUrl,
     isLocalDocumentUrl,
     restoreHint: () => { dismissedDocKeys.delete(currentDocKey); renderCard(); },
+    flushForExit,
     refresh: () => loadAndApply(activeWebview(), false),
     restore: () => {
       const wv = activeWebview();

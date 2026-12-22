@@ -187,10 +187,6 @@ body {
   background: rgba(240, 246, 252, 0.18);
 }
 
-.tb-flex {
-  flex: 1 1 auto;
-}
-
 /* 页码提示：文字来自 ::before 的 attr()，不进入 DOM 文本，避免污染标注偏移 */
 .hud {
   position: fixed;

@@ -5577,16 +5577,56 @@ if (window.electronAPI && window.electronAPI.onOpenInTab) {
   });
 }
 
-const launchUrl =
+const launchArgUrl =
   window.electronAPI && window.electronAPI.getLaunchUrl && /^https?:/i.test(window.electronAPI.getLaunchUrl())
     ? window.electronAPI.getLaunchUrl()
-    : homeUrl();
+    : '';
+const launchUrl = launchArgUrl || homeUrl();
+
+// 上次退出时正在阅读的本地文档（由阅读进度模块写入）。
+// 启动后直接回到这篇文档；阅读位置由阅读进度模块在页面加载完成后自动续读。
+const LAST_READING_KEY = 'mb_last_reading_doc';
+function savedLastReadingDoc() {
+  try {
+    const o = JSON.parse(localStorage.getItem(LAST_READING_KEY) || 'null');
+    const url = o && typeof o.url === 'string' ? o.url : '';
+    if (!url || !/^(mb-view:|file:)/i.test(url)) return null;
+    return { url, title: String(o.title || '') };
+  } catch (_) {
+    return null;
+  }
+}
+function sameLocalDocUrl(a, b) {
+  const norm = (u) => {
+    const s = String(u || '');
+    try {
+      if (window.electronAPI && window.electronAPI.pdfDocKeyOf) {
+        const k = window.electronAPI.pdfDocKeyOf(s);
+        if (k) return k;
+      }
+    } catch (_) { /* 退回字符串归一化 */ }
+    return s.split('#')[0].split('?')[0];
+  };
+  return norm(a) === norm(b);
+}
 
 // 设置里关闭「启动时恢复上次会话」时，不读取上次的标签
 const restored = settings.restoreSession ? restoreTabs() : false;
-if (!restored) {
+// 显式带启动网址（electron . <url>）时优先打开该网址，不抢回本地文档。
+const lastRead = launchArgUrl ? null : savedLastReadingDoc();
+let startupLastReadTabId = null;
+if (lastRead) {
+  const exist = tabs.find((t) => sameLocalDocUrl(t.url, lastRead.url));
+  if (exist) setActiveTab(exist.id);
+  else startupLastReadTabId = createTab(lastRead.url).id;
+} else if (!restored) {
   createTab(launchUrl);
 }
+
+// 退出前把当前标签页写回 localStorage，避免导航后还没等到保存事件就被关闭。
+window.addEventListener('beforeunload', () => {
+  try { saveTabs(); } catch (_) { /* ignore */ }
+});
 
 // 独立新窗口（右键「在新窗口中打开」）：主进程把目标地址挂在待取队列里，
 // 这里主动拉一次。did-finish-load 晚于本脚本执行，所以不能靠主进程提前写全局变量。
@@ -5598,7 +5638,8 @@ if (!restored) {
     const url = info && info.url;
     if (!url || !/^https?:/i.test(url)) return;
     const t = activeTab();
-    if (t && tabs.length === 1 && t.url === homeUrl()) {
+    if (t && tabs.length === 1 &&
+        (t.url === homeUrl() || t.id === startupLastReadTabId)) {
       loadUrlWithReferrer(t.webview, url, info.referrer || '');
       t.url = url;
       urlInput.value = url;
@@ -8627,12 +8668,6 @@ async function mbDocCommand(args, ownerTab) {
     createTab(url);
     return { ok: true, note: '已打开：' + (args.name || url) };
   }
-  if (action === 'open_file_dialog') {
-    // 仅 PDF 工具栏的 📂 按钮使用（弹系统文件框）；智能体走 open_file。
-    openLocalFile();
-    return { ok: true, note: '已弹出打开文件对话框' };
-  }
-
   // ---- 以下为 PDF 翻页类操作 ----
   if (!['goto_page', 'next_page', 'prev_page', 'first_page', 'last_page'].includes(action)) {
     return { ok: false, error: '未知的文档操作：' + action };
