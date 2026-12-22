@@ -215,20 +215,30 @@
    * 书级 PDF 上要几分钟，还会动到标注锚点依赖的字符偏移；浏览器级缩放把
    * 画布与文本层一起等比放大，两者始终对齐，且是即时的。
    *
-   * 布局缩放 scale 本身就是打开时按宽度铺满算出来的（fitScale），所以
-   * 「铺满宽度」对应的应用缩放就是 100%——此时文档倍数 = scale，正是 fit-width
-   * 缩放。应用缩放是整帧放大、**不重排**（实测缩放前后 guest 的布局视口宽与
-   * devicePixelRatio 恒定），页面的宽度占比不随缩放变化，因此不能再按
-   * clientWidth 反推倍率：旧公式假设缩放会改布局视口，与实际行为不符，
-   * 在 200% 下会算出 196% 这种没有意义的结果。
+   * 不能固定派发 100%：布局缩放 scale 只在打开时按当时宽度算一次，之后
+   * 窗口缩放 / 侧边栏开合 / 并排视图都会改变阅读区宽度，此时 100% 既可能
+   * 超出阅读区出现横向滚动，也可能留下大片空白。
+   *
+   * 推导（记当前应用缩放 Z = tbZoomPct / 100）：
+   *   Chromium 页面缩放会改变布局视口：clientWidth 与 Z 大致成反比，
+   *   所以阅读区在 100% 口径下的宽度 Wd = clientWidth * Z（与缩放无关，只随
+   *   宿主给的 webview 宽度变化）；页面元素 CSS 宽 P 在打开后固定不变。
+   *   目标态要求「P = 视口 CSS 宽 - 边距」，对应 100% 口径宽度：
+   *     Z' * (P + TB_FIT_MARGIN) = Wd  →  pct' = pct * clientWidth / (P + 边距)。
+   * 结果按宿主允许的 30%~300% 夹取。
    */
+  const TB_FIT_MARGIN = 36;
+
   async function fitWidthPercent() {
     const entry = pages[0];
     if (!pdfDoc || !entry || !entry.el) return null;
     // 页面实际 CSS 宽度（.page 元素宽度 = 画布宽度，最贴近渲染值）
     const pageCssWidth = entry.el.offsetWidth;
     if (!pageCssWidth) return null;
-    return 100;
+    const clientW = document.documentElement.clientWidth || 900;
+    const pct = tbZoomPct || 100;
+    const next = Math.round(pct * clientW / (pageCssWidth + TB_FIT_MARGIN));
+    return Math.max(30, Math.min(300, next));
   }
 
   function jumpToInputPage() {

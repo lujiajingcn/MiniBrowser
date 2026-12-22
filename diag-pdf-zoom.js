@@ -341,10 +341,22 @@ app.whenReady().then(async () => {
       ' → 标签 ' + afterPlus.label + '（期望 ' + expectNextDoc + '%）' +
       (result.plusStep.ok ? ' ✓' : ' ✗'));
 
-    // ④ 「适应宽度」：应派发 100%（铺满宽度对应的应用缩放）
+    // ④ 「适应宽度」：应按当前阅读区宽度算出铺满所需的应用缩放，而不是固定 100%
+    const beforeFit = await measureGuest(guest);
+    const appPct = Number(plusCmd && plusCmd.percent) || 100;
+    const expectFit = Math.max(30, Math.min(300,
+      Math.round(appPct * (beforeFit.clientWidth || 900) / ((beforeFit.pageCssWidth || 1) + 36))));
     const fitCmd = JSON.parse((await guest.executeJavaScript(grabCmd('mbTbFitWidth'))) || 'null');
     result.fitWidthCmd = fitCmd;
-    console.log('  「适应宽度」派发的命令：' + JSON.stringify(fitCmd));
+    result.fitExpect = {
+      appPct: appPct,
+      clientWidth: beforeFit.clientWidth,
+      pageCssWidth: beforeFit.pageCssWidth,
+      percent: expectFit
+    };
+    console.log('  「适应宽度」派发的命令：' + JSON.stringify(fitCmd) +
+      '（期望 ' + expectFit + '% = 应用' + appPct + '% × 视口' + beforeFit.clientWidth +
+      ' / (页宽' + beforeFit.pageCssWidth + ' + 36)）');
 
     // ⑤ 屏幕实测：100% 与 200% 下，PDF 白色页面在屏幕上的像素宽度
     win.showInactive();
@@ -369,8 +381,9 @@ app.whenReady().then(async () => {
     parts.push(allOk ? '标签 = 文档实际放大倍数 ✓' : '标签与文档实际放大倍数不一致 ✗');
     if (result.plusStep) parts.push(result.plusStep.ok ? '± 按文档倍数步进 ✓' : '± 步进异常 ✗');
     if (result.fitWidthCmd) {
-      parts.push(result.fitWidthCmd.action === 'zoom' && Number(result.fitWidthCmd.percent) === 100
-        ? '「适应宽度」派发 100% ✓'
+      parts.push(result.fitWidthCmd.action === 'zoom' && result.fitExpect &&
+        Number(result.fitWidthCmd.percent) === result.fitExpect.percent
+        ? '「适应宽度」按当前宽度算出 ' + result.fitExpect.percent + '% ✓'
         : '「适应宽度」派发异常 ✗');
     }
     if (result.screenShot && result.screenShot.ratio) {
@@ -382,7 +395,8 @@ app.whenReady().then(async () => {
     console.log('\n结论：' + result.verdict);
     result.pass = !result.errors.length && rows.length > 0 && allOk &&
       !!(result.plusStep && result.plusStep.ok) &&
-      !!(result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' && Number(result.fitWidthCmd.percent) === 100);
+      !!(result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' && result.fitExpect &&
+        Number(result.fitWidthCmd.percent) === result.fitExpect.percent);
     save();
     console.log('详情：' + RESULT_FILE);
     app.exit(process.exitCode || 0);

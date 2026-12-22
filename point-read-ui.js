@@ -46,6 +46,9 @@
    * pan_tool_alt 的 round 变体（Apache-2.0），AudioBook 里带一段 scale/translate
    * 的 group 把图形撑到 24dp 按钮里居中。移植时保留同样的变换，
    * 免得两个工程的同一个功能长得不一样。
+   *
+   * 这里只把原填充轮廓改为线性描边（不填充），路径本身不变，
+   * 以便与工具栏其它 24x24 线性图标风格统一。
    */
   const ICON_HTML =
     '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
@@ -65,8 +68,10 @@
     const css = [
       '#mb-point-read{display:none}',
       '#mb-point-read.mb-point-read-visible{display:flex}',
-      // 填充型图标：覆盖 .toolbar .icon 的「线性描边」设定
-      '.toolbar .extra-buttons #mb-point-read .icon{fill:currentColor;stroke:none;stroke-width:0}',
+      // 与其它工具栏图标一致的线性风格：不填充、圆头描边。
+      // 组内 scale(1.1) 会把线宽同步放大，这里按 1.7 / 1.1 反向补偿，视觉粗细一致。
+      '.toolbar .extra-buttons #mb-point-read .icon{fill:none;stroke:currentColor;' +
+      'stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round}',
       // 激活态：与橡皮擦 / 去粗体 / 黑白模式同款「页面处理开关」按钮
       '#mb-point-read[aria-pressed="true"]{background:var(--eraser-active-bg);color:var(--eraser-active-fg);' +
       'box-shadow:inset 0 0 0 1px var(--eraser-active-border)}',
