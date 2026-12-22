@@ -126,6 +126,7 @@ const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupTextClips } = require('./text-clips');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
+const { computeSidebarAdjustedBounds } = require('./window-bounds');
 const { setupAgent } = require('./agent-core');
 
 /**
@@ -220,6 +221,11 @@ function createWindow(offscreen) {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // 侧边栏切换时主窗口会被遮罩窗口暂时盖住（处于 occluded 状态），
+      // 关闭后台节流保证渲染层仍能及时绘制新布局，避免遮罩撤掉后仍是旧帧。
+      backgroundThrottling: false,
+      // 告知 preload：主进程已注册侧边栏同步调整窗口的 IPC，可走 sendSync 路径
+      additionalArguments: ['--mb-sidebar-sync'],
       offscreen: !!offscreen
     }
   });
@@ -420,7 +426,7 @@ function setupShowServer() {
       const cmd = buf.trim();
       if (cmd === 'show') {
         // 把所有窗口显示出来：取消任务栏跳过 + 还原最小化 + 显示 + 聚焦
-        BrowserWindow.getAllWindows().forEach((w) => {
+        BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover).forEach((w) => {
           try {
             w.setSkipTaskbar(false);
             skipTaskbarWins.delete(w.id);
@@ -435,7 +441,7 @@ function setupShowServer() {
       } else if (cmd === 'normal' || cmd === 'reset') {
         // 恢复普通视图：关闭透明/无框等「让窗口看不见」的模式。
         // executeJavaScript 是异步的，这里自己负责回复与关闭 socket（不走末尾的 socket.end）。
-        const wins = BrowserWindow.getAllWindows();
+        const wins = BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover);
         let pending = wins.length;
         let okCount = 0;
         let detail = '';
@@ -483,7 +489,7 @@ function setupShowServer() {
         // 「任务栏有图标、点开却看不到界面」这类问题，光看进程活着没用 ——
         // 窗口可能是隐藏的、被最小化的、跑到屏幕外、或者尺寸异常。
         // 把 visible / minimized / bounds 原样报出来，才能判断是哪一种。
-        const wins = BrowserWindow.getAllWindows().map((w) => {
+        const wins = BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover).map((w) => {
           let b = null;
           try {
             b = w.getBounds();
@@ -569,6 +575,7 @@ if (!gotSingleInstanceLock) {
     // 第二次启动：把已有窗口全部显示出来并聚焦
     let shown = 0;
     for (const w of BrowserWindow.getAllWindows()) {
+      if (w.__mbSidebarCover) continue;
       if (w.isMinimized()) w.restore();
       // 窗口被「隐藏窗口」功能隐藏过（setSkipTaskbar(true) + hide()）时，
       // 光 show() 还不够 —— 任务栏入口也要恢复，否则用户依然找不到它。
@@ -827,6 +834,330 @@ app.whenReady().then(() => {
     } else if (action === 'close') win.close();
   });
 
+  // ---------- 侧边栏切换遮罩 ----------
+  // Windows 上 setBounds 改变窗口位置/尺寸后，在新一帧渲染完成前，系统会把旧的
+  // 窗口画面贴到新的窗口位置上（内容看起来瞬移/裁切一下，即用户看到的「闪一下」）。
+  // 解决：切换前把浏览器主体截图到一个置顶的无边框遮罩窗口（位置 = 切换后
+  // 浏览器主体的屏幕位置，前后不变），切换完成且主窗口已绘制新帧后再隐藏遮罩。
+  // 展开时侧边栏出现在窗口左侧新区域，额外用一个遮罩显示新侧边栏的截图。
+  let sidebarCovers = null; // { page, side, ownerId }
+  let sidebarCoverState = null; // 当前正在遮罩的切换上下文
+  let sidebarCoverTopTimer = null; // 切换瞬间持续保持遮罩在最上层（防止主窗口被系统抬起）
+
+  function createSidebarCoverWindow() {
+    const cover = new BrowserWindow({
+      width: 120,
+      height: 120,
+      show: false,
+      frame: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      skipTaskbar: true,
+      focusable: false,
+      hasShadow: false,
+      backgroundColor: '#f5f7fa',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+        backgroundThrottling: false
+      }
+    });
+    cover.__mbSidebarCover = true;
+    try {
+      cover.setAlwaysOnTop(true, 'screen-saver');
+    } catch (_) {
+      cover.setAlwaysOnTop(true);
+    }
+    try {
+      cover.setIgnoreMouseEvents(true);
+    } catch (_) {
+      /* ignore */
+    }
+    cover.loadURL(
+      'data:text/html;charset=utf-8,' +
+      encodeURIComponent(
+        '<html><body style="margin:0;overflow:hidden;background:#f5f7fa">' +
+        '<img id="cover-img" style="position:fixed;inset:0;width:100vw;height:100vh;display:block" /></body></html>'
+      )
+    );
+    return cover;
+  }
+
+  /** 把当前可见的遮罩窗口重新抬到最上层，并在切换后的短时间内持续保持。 */
+  function liftSidebarCovers(durationMs) {
+    const lift = () => {
+      if (!sidebarCovers) return;
+      for (const c of [sidebarCovers.page, sidebarCovers.side]) {
+        if (c && !c.isDestroyed() && c.isVisible() && c.getOpacity() > 0) {
+          try { c.moveTop(); } catch (_) { /* ignore */ }
+        }
+      }
+    };
+    lift();
+    if (sidebarCoverTopTimer) {
+      clearInterval(sidebarCoverTopTimer);
+      sidebarCoverTopTimer = null;
+    }
+    const duration = durationMs === undefined ? 220 : durationMs;
+    const started = Date.now();
+    sidebarCoverTopTimer = setInterval(() => {
+      if (!sidebarCovers || Date.now() - started > duration) {
+        clearInterval(sidebarCoverTopTimer);
+        sidebarCoverTopTimer = null;
+        return;
+      }
+      lift();
+    }, 4);
+  }
+
+  function destroySidebarCovers() {
+    if (sidebarCoverTopTimer) {
+      clearInterval(sidebarCoverTopTimer);
+      sidebarCoverTopTimer = null;
+    }
+    if (!sidebarCovers) return;
+    for (const c of [sidebarCovers.page, sidebarCovers.side]) {
+      if (c && !c.isDestroyed()) {
+        try { c.destroy(); } catch (_) { /* ignore */ }
+      }
+    }
+    sidebarCovers = null;
+    sidebarCoverState = null;
+  }
+
+  /** 预热遮罩窗口：窗口保持「已显示但完全不透明（opacity=0）」状态，
+   *  首次显示图像前先让它在不可见状态下完成绘制，再切到 opacity=1。
+   *  直接 show/hide 的首次显示会晚一帧出现黑屏/旧帧，导致首次点击闪一下。 */
+  async function warmUpSidebarCover(cover) {
+    if (!cover || cover.isDestroyed()) return;
+    try {
+      cover.setBounds({ x: 0, y: 0, width: 2, height: 2 });
+      cover.setOpacity(0);
+      cover.showInactive();
+    } catch (_) { /* ignore */ }
+    try {
+      await cover.webContents.executeJavaScript(
+        'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'
+      );
+    } catch (_) { /* ignore */ }
+  }
+
+  async function ensureSidebarCovers(win) {
+    if (sidebarCovers) {
+      const dead = [sidebarCovers.page, sidebarCovers.side].some((c) => !c || c.isDestroyed());
+      if (!dead) {
+        if (sidebarCovers.ready) { try { await sidebarCovers.ready; } catch (_) { /* ignore */ } }
+        return sidebarCovers;
+      }
+      destroySidebarCovers();
+    }
+    const ownerId = win.id;
+    const page = createSidebarCoverWindow();
+    const side = createSidebarCoverWindow();
+    sidebarCovers = { page, side, ownerId, ready: null };
+    sidebarCovers.ready = (async () => {
+      try {
+        await Promise.all([
+          new Promise((resolve) => { page.webContents.once('did-finish-load', resolve);
+            setTimeout(resolve, 1000); }),
+          new Promise((resolve) => { side.webContents.once('did-finish-load', resolve);
+            setTimeout(resolve, 1000); })
+        ]);
+      } catch (_) { /* ignore */ }
+      await Promise.all([warmUpSidebarCover(page), warmUpSidebarCover(side)]);
+    })();
+    if (!win.__mbSidebarCoverHook) {
+      win.__mbSidebarCoverHook = true;
+      win.once('closed', () => {
+        if (sidebarCovers && sidebarCovers.ownerId === ownerId) destroySidebarCovers();
+      });
+    }
+    await sidebarCovers.ready;
+    return sidebarCovers;
+  }
+
+  async function showSidebarCover(cover, image, rect, bgColor) {
+    if (!cover || cover.isDestroyed()) return false;
+    if (!image || image.isEmpty()) return false;
+    const dataUrl = image.toDataURL();
+    const bg = typeof bgColor === 'string' && bgColor ? bgColor : '#f5f7fa';
+    try {
+      await cover.webContents.executeJavaScript(
+        'new Promise((resolve, reject) => {' +
+        '  const im = document.getElementById("cover-img");' +
+        '  document.body.style.background = ' + JSON.stringify(bg) + ';' +
+        '  im.onerror = () => reject(new Error("cover image load failed"));' +
+        '  im.src = ' + JSON.stringify(dataUrl) + ';' +
+        '  const done = () => resolve(true);' +
+        '  const fail = () => reject(new Error("cover image decode failed"));' +
+        '  if (im.decode) im.decode().then(done, fail); else if (im.complete) done(); else im.onload = done;' +
+        '})'
+      );
+    } catch (_) {
+      return false;
+    }
+    // 先保持不可见（opacity=0）移动窗口并绘制新图像，绘制完成后再显示，
+    // 避免首次显示时露出空白/旧帧
+    cover.setBounds({
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      width: Math.max(1, Math.round(rect.width)),
+      height: Math.max(1, Math.round(rect.height))
+    });
+    if (!cover.isVisible()) cover.showInactive();
+    try {
+      await cover.webContents.executeJavaScript(
+        'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))'
+      );
+    } catch (_) { /* ignore */ }
+    // 大图从 dataURL 解码到真正合成上屏偶尔会晚一帧，多留一点时间再显示
+    await new Promise((r) => setTimeout(r, 25));
+    cover.setOpacity(1);
+    liftSidebarCovers(220);
+    return true;
+  }
+
+  function hideSidebarCovers() {
+    if (sidebarCoverTopTimer) {
+      clearInterval(sidebarCoverTopTimer);
+      sidebarCoverTopTimer = null;
+    }
+    if (!sidebarCovers) return;
+    for (const c of [sidebarCovers.page, sidebarCovers.side]) {
+      if (c && !c.isDestroyed()) {
+        try { c.setOpacity(0); } catch (_) { /* ignore */ }
+      }
+    }
+    sidebarCoverState = null;
+  }
+
+  async function prepareSidebarCover(event, payload) {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return { ok: false };
+    if (win.isMaximized() || win.isFullScreen() || win.isMinimized()) return { ok: false };
+    if (!payload || !payload.rect) return { ok: false };
+    const delta = Number(payload.delta);
+    if (!Number.isFinite(delta) || delta === 0) return { ok: false };
+    const bounds = win.getBounds();
+    const display = require('electron').screen.getDisplayMatching(bounds);
+    const next = computeSidebarAdjustedBounds(bounds, delta, display.workArea, 320);
+    if (next.x === bounds.x && next.y === bounds.y &&
+        next.width === bounds.width && next.height === bounds.height) {
+      return { ok: false };
+    }
+    const content = win.getContentBounds();
+    const rx = Math.max(0, Math.round(Number(payload.rect.x) || 0));
+    const ry = Math.max(0, Math.round(Number(payload.rect.y) || 0));
+    const rw = Math.min(Math.round(Number(payload.rect.width) || 0), content.width - rx);
+    const rh = Math.min(Math.round(Number(payload.rect.height) || 0), content.height - ry);
+    if (!(rw > 0 && rh > 0)) return { ok: false };
+    const covers = await ensureSidebarCovers(win);
+    hideSidebarCovers();
+    let image = null;
+    try {
+      image = await win.webContents.capturePage({ x: rx, y: ry, width: rw, height: rh });
+    } catch (_) {
+      image = null;
+    }
+    if (!image || image.isEmpty()) return { ok: false };
+    const shown = await showSidebarCover(
+      covers.page,
+      image,
+      { x: content.x + rx, y: content.y + ry, width: rw, height: rh },
+      payload.bgColor
+    );
+    if (!shown) return { ok: false };
+    sidebarCoverState = {
+      winId: win.id,
+      mode: payload.mode === 'expand' ? 'expand' : 'collapse',
+      delta,
+      next,
+      prevWidth: bounds.width,
+      oldContent: content,
+      bounds
+    };
+    return { ok: true };
+  }
+
+  async function showSidebarPanelCover(event, payload) {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return { ok: false };
+    if (!sidebarCoverState || sidebarCoverState.winId !== win.id) return { ok: false };
+    if (!payload || !payload.rect) return { ok: false };
+    const content = win.getContentBounds();
+    const rx = Math.max(0, Math.round(Number(payload.rect.x) || 0));
+    const ry = Math.max(0, Math.round(Number(payload.rect.y) || 0));
+    const rw = Math.min(Math.round(Number(payload.rect.width) || 0), content.width - rx);
+    const rh = Math.min(Math.round(Number(payload.rect.height) || 0), content.height - ry);
+    if (!(rw > 0 && rh > 0)) return { ok: false };
+    let image = null;
+    try {
+      image = await win.webContents.capturePage({ x: rx, y: ry, width: rw, height: rh });
+    } catch (_) {
+      image = null;
+    }
+    if (!image || image.isEmpty()) return { ok: false };
+    const covers = await ensureSidebarCovers(win);
+    const st = sidebarCoverState;
+    // 最终窗口内容区在屏幕上的位置（内容区相对窗口外框可能有偏移）
+    const offsetX = st.oldContent.x - st.bounds.x;
+    const offsetY = st.oldContent.y - st.bounds.y;
+    const shown = await showSidebarCover(
+      covers.side,
+      image,
+      {
+        x: st.next.x + offsetX + rx,
+        y: st.next.y + offsetY + ry,
+        width: rw,
+        height: rh
+      },
+      '#f5f7fa'
+    );
+    return { ok: shown };
+  }
+
+  ipcMain.handle('mb-sidebar-cover-prepare', prepareSidebarCover);
+  ipcMain.handle('mb-sidebar-cover-sidebar', showSidebarPanelCover);
+  ipcMain.handle('mb-sidebar-cover-hide', () => { hideSidebarCovers(); return true; });
+
+  // 切换侧边栏时调整窗口尺寸：delta 为侧边栏可见宽度的变化量（展开为正、收起为负）。
+  // 窗口同步增/减 delta 宽并保持右边缘不动，尽量让网页区大小不变；
+  // 最大化 / 全屏 / 最小化状态下不调整（最大化时改 bounds 无效且会破坏还原尺寸）。
+  // 返回 { bounds, prevWidth }（未调整返回 null），渲染层据此等待窗口 resize 生效后再
+  // 释放对网页区宽度的临时锁定。
+  const adjustWindowForSidebar = (event, delta) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return null;
+    if (win.isMaximized() || win.isFullScreen() || win.isMinimized()) return null;
+    const d = Number(delta);
+    if (!Number.isFinite(d) || d === 0) return null;
+    const bounds = win.getBounds();
+    const display = require('electron').screen.getDisplayMatching(bounds);
+    const next = computeSidebarAdjustedBounds(bounds, d, display.workArea, 320);
+    if (next.x !== bounds.x || next.width !== bounds.width) {
+      win.setBounds(next, false);
+    }
+    // 窗口移动/缩放后系统可能把主窗口抬到遮罩之上，持续把遮罩置顶一小段时间
+    if (sidebarCovers) liftSidebarCovers(220);
+    // 返回前后宽度：渲染层用「宽度变化量」判断窗口 resize 是否已生效
+    // （window.innerWidth 与 BrowserWindow bounds.width 可能相差边框宽度）
+    return { bounds: next, prevWidth: bounds.width };
+  };
+  ipcMain.handle('mb-adjust-window-for-sidebar', adjustWindowForSidebar);
+  // 同步版本供正式窗口使用：阻塞渲染层直到窗口 resize 完成，页面布局变化与窗口尺寸
+  // 变化之间不会插入中间帧。诊断脚本等不带同步标记的窗口不会调用这些通道。
+  ipcMain.on('mb-can-adjust-window-for-sidebar', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    event.returnValue = !!(win && !win.isDestroyed() &&
+      !win.isMaximized() && !win.isFullScreen() && !win.isMinimized());
+  });
+  ipcMain.on('mb-adjust-window-for-sidebar-sync', (event, delta) => {
+    event.returnValue = adjustWindowForSidebar(event, delta);
+  });
+
   // 「钉在桌面」：窗口置顶但**不抢焦点**。
   //
   // Electron 的 setAlwaysOnTop 文档明确写着「regardless of whether it's
@@ -863,7 +1194,11 @@ app.whenReady().then(() => {
   setupShowServer();
 
   const args = parseLaunchArgs();
-  createWindow(!!args.captureOut);
+  const launchWin = createWindow(!!args.captureOut);
+  // 预热侧边栏切换用的遮罩窗口（隐藏状态），避免首次点击时现创建窗口造成延迟
+  if (!args.captureOut && launchWin) {
+    ensureSidebarCovers(launchWin).catch(() => {});
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow(false);
@@ -902,7 +1237,9 @@ ipcMain.on('mb-create-window', (event, payload) => {
       webviewTag: true,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: false,
+      backgroundThrottling: false,
+      additionalArguments: ['--mb-sidebar-sync']
     }
   });
   const wcId = w.webContents.id;

@@ -69,4 +69,39 @@ function clampPosition(limits, targetX, targetY) {
   };
 }
 
-module.exports = { computePositionLimits, clampPosition };
+/**
+ * 切换侧边栏时调整窗口 bounds，尽量让网页区宽度保持不变。
+ *
+ * 布局关系：窗口宽度 = 侧边栏宽度 + 网页区宽度。展开侧边栏会让网页区变窄，
+ * 因此展开时把窗口同步加宽 delta、收起时同步收窄 delta，并保持**右边缘不动**
+ * （x 反向平移），这样网页区的位置与大小都不变。
+ *
+ * 约束（「尽量」的边界）：
+ *   - 窗口最大不超过当前显示器工作区宽度；装不下时只加宽到工作区宽度；
+ *   - 窗口最小不低于 minWidth；收起时若触底，右边缘仍然保持不动；
+ *   - 位置按 computePositionLimits 约束在工作区内；高度与 y 不变。
+ *
+ * @param {{x:number,y:number,width:number,height:number}} bounds 当前窗口 bounds
+ * @param {number} delta 侧边栏可见宽度变化量（展开为正、收起为负）
+ * @param {{x:number,y:number,width:number,height:number}} workArea 显示器工作区
+ * @param {number} minWidth 窗口最小宽度
+ * @returns {{x:number,y:number,width:number,height:number}} 调整后的 bounds
+ */
+function computeSidebarAdjustedBounds(bounds, delta, workArea, minWidth) {
+  const d = Number(delta);
+  if (!Number.isFinite(d) || d === 0) {
+    return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+  }
+  const minW = Math.min(Math.max(1, Number(minWidth) || 0), bounds.width);
+  // 已比工作区宽时不再继续加宽（maxW 至少保留原宽度，避免反向把窗口压小）
+  const maxW = Math.max(bounds.width, workArea.width);
+  const width = Math.round(Math.min(Math.max(bounds.width + d, minW), maxW));
+  const wantX = bounds.x + bounds.width - width;
+  const limits = computePositionLimits(workArea, { width, height: bounds.height });
+  const x = Math.round(
+    Math.min(Math.max(wantX, limits.minX), Math.max(limits.minX, limits.maxX))
+  );
+  return { x, y: bounds.y, width, height: bounds.height };
+}
+
+module.exports = { computePositionLimits, clampPosition, computeSidebarAdjustedBounds };

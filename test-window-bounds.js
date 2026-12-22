@@ -9,7 +9,7 @@
  * 鼠标会落到 Chromium 为 frame:false 窗口保留的不可见 resize 边框上。
  */
 
-const { computePositionLimits, clampPosition } = require('./window-bounds');
+const { computePositionLimits, clampPosition, computeSidebarAdjustedBounds } = require('./window-bounds');
 
 let pass = 0;
 const fails = [];
@@ -90,6 +90,43 @@ function ok(cond, msg) {
   const L = computePositionLimits(area, bounds);
   ok(L.minX === 0 && L.maxX === 0, '4: 窗口等于屏幕时 x 应固定为 0，实际 ' + JSON.stringify(L));
   ok(L.minY === 0 && L.maxY === 0, '4: 窗口等于屏幕时 y 应固定为 0，实际 ' + JSON.stringify(L));
+}
+
+// ---------- 场景 5：切换侧边栏时调整窗口 bounds ----------
+{
+  const area = { x: 0, y: 0, width: 1920, height: 1040 };
+  // 展开侧边栏：窗口加宽 delta，右边缘与 y/高度不变，网页区大小不变
+  const b = { x: 400, y: 100, width: 900, height: 700 };
+  const grow = computeSidebarAdjustedBounds(b, 260, area, 320);
+  ok(grow.width === 1160, '5: 展开应加宽 260，实际 ' + grow.width);
+  ok(grow.x === 140, '5: 展开应左移 260 保持右边缘，实际 ' + grow.x);
+  ok(grow.x + grow.width === b.x + b.width, '5: 展开后右边缘应不变');
+  ok(grow.y === b.y && grow.height === b.height, '5: 展开不应改变 y/高度');
+
+  // 收起侧边栏：窗口收窄 delta，右边缘不变
+  const shrink = computeSidebarAdjustedBounds(grow, -260, area, 320);
+  ok(shrink.width === 900 && shrink.x === 400, '5: 收起应还原，实际 ' + JSON.stringify(shrink));
+
+  // 贴近左边缘展开：窗口不能跑出屏幕左侧，右边缘可向右扩展
+  const leftEdge = { x: 0, y: 0, width: 900, height: 700 };
+  const g2 = computeSidebarAdjustedBounds(leftEdge, 260, area, 320);
+  ok(g2.x === 0, '5: 贴左边缘展开时 x 不应为负，实际 ' + g2.x);
+  ok(g2.width === 1160, '5: 贴左边缘展开仍应加宽 260，实际 ' + g2.width);
+
+  // 窗口已占满工作区：无法再加宽，宽度封顶为工作区宽度
+  const full = { x: 0, y: 0, width: 1920, height: 1040 };
+  const g3 = computeSidebarAdjustedBounds(full, 260, area, 320);
+  ok(g3.width === 1920 && g3.x === 0, '5: 已占满工作区时宽度应封顶，实际 ' + JSON.stringify(g3));
+
+  // 收起触发最小宽度：不低于 minWidth，右边缘仍保持不动
+  const narrow = { x: 600, y: 0, width: 400, height: 600 };
+  const s2 = computeSidebarAdjustedBounds(narrow, -260, area, 320);
+  ok(s2.width === 320, '5: 收起不应低于最小宽度 320，实际 ' + s2.width);
+  ok(s2.x + s2.width === narrow.x + narrow.width, '5: 触底时右边缘仍应不变');
+
+  // delta 为 0 时原样返回
+  const same = computeSidebarAdjustedBounds(b, 0, area, 320);
+  ok(same.x === b.x && same.width === b.width, '5: delta=0 应原样返回');
 }
 
 console.log('\n==== 窗口拖动边界约束 单测 ====');

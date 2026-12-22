@@ -809,12 +809,24 @@ body.sidebar-collapsed .sidebar-resizer {
   opacity: 0;
 }
 
-/* 拖拽过程中关掉过渡，宽度跟手；同时让手柄保持高亮 */
-body.sidebar-resizing .sidebar {
+/* 拖拽过程中关掉过渡，宽度跟手；同时让手柄保持高亮。
+   切换侧边栏且需要同步调整窗口尺寸时也要关掉过渡：过渡期间网页区宽度
+   逐帧变化，与窗口 resize 不同步会让网页反复重排/重绘（表现为刷新闪烁）。 */
+body.sidebar-resizing .sidebar,
+body.sidebar-no-animation .sidebar {
   transition: none;
 }
-body.sidebar-resizing .sidebar-resizer {
+body.sidebar-resizing .sidebar-resizer,
+body.sidebar-no-animation .sidebar-resizer {
   transition: none;
+}
+
+/* 切换侧边栏、窗口尚未完成同步调整的间隙里，锁定浏览器主体的宽度，
+   使 webview 在整个切换过程中都不经历中间尺寸（避免重排/重绘造成的闪烁）。
+   窗口调整完成后由 renderer 移除该类，恢复正常 flex 布局。 */
+body.sidebar-adjusting .app-main {
+  flex: 0 0 var(--sidebar-hold-w, auto);
+  width: var(--sidebar-hold-w, auto);
 }
 
 /* 拖拽遮罩：覆盖整个窗口（包括 webview），拦截鼠标事件。

@@ -2294,8 +2294,74 @@ function maxSidebarWidth() {
 }
 let currentSidebarWidth = SIDEBAR_DEFAULT_W;
 
-function setSidebarCollapsed(collapsed) {
-  const on = !!collapsed;
+// 侧边栏切换期间锁定浏览器主体（.app-main）宽度，直到窗口 resize 在渲染层生效。
+// 否则切换瞬间到主进程 setBounds 生效之间，webview 会先变窄/变宽再恢复，
+// 即使最终尺寸相同，中间帧也会触发页面重排/重绘（视觉上就是刷新闪烁）。
+const appMainEl = document.querySelector('.app-main');
+let sidebarAdjustPending = 0;
+
+function releaseSidebarHoldWhenSettled() {
+  if (sidebarAdjustPending > 0) return;
+  document.body.classList.remove('sidebar-adjusting');
+  document.body.style.removeProperty('--sidebar-hold-w');
+  document.body.classList.remove('sidebar-no-animation');
+}
+
+/** 等待渲染层拿到新的窗口宽度（窗口 resize 已生效），再释放宽度锁定。
+ *  同时监听 resize 事件与定时轮询，避免窗口被遮挡/后台节流时 rAF 不触发。 */
+function waitForWindowWidth(targetWidth) {
+  return new Promise((resolve) => {
+    if (!(targetWidth > 0) || Math.abs(window.innerWidth - targetWidth) <= 1) {
+      return resolve();
+    }
+    let done = false;
+    let timer = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('resize', onResize);
+      clearTimeout(timer);
+      clearInterval(poll);
+      resolve();
+    };
+    const onResize = () => {
+      if (Math.abs(window.innerWidth - targetWidth) <= 1) finish();
+    };
+    window.addEventListener('resize', onResize);
+    const poll = setInterval(onResize, 16);
+    // 兜底：即使 resize 通知异常也不无限期锁定
+    timer = setTimeout(finish, 300);
+  });
+}
+
+/** 等待浏览器完成 n 帧绘制（带超时兜底，避免后台节流时卡住）。 */
+function waitForPaintedFrames(n) {
+  return new Promise((resolve) => {
+    let left = Math.max(1, n | 0);
+    let done = false;
+    let timer = 0;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const step = () => {
+      if (--left <= 0) return finish();
+      requestAnimationFrame(step);
+    };
+    timer = setTimeout(finish, 150);
+    requestAnimationFrame(step);
+  });
+}
+
+/** 侧边栏当前/目标可见宽度 */
+function sidebarVisibleWidth(collapsed) {
+  return collapsed ? 0 : currentSidebarWidth;
+}
+
+/** 切换侧边栏的 DOM 外观与持久化状态（不含窗口尺寸调整） */
+function updateSidebarUiState(on) {
   document.body.classList.toggle('sidebar-collapsed', on);
   if (sidebarToggleBtn) {
     sidebarToggleBtn.setAttribute('aria-pressed', on ? 'false' : 'true');
@@ -2308,6 +2374,158 @@ function setSidebarCollapsed(collapsed) {
     localStorage.setItem(SIDEBAR_KEY, on ? '1' : '0');
   } catch (_) {
     /* 隐私模式下 localStorage 可能不可用，忽略即可 */
+  }
+}
+
+/** 锁定浏览器主体宽度并关闭侧边栏过渡，直到窗口调整完成 */
+function lockSidebarLayoutUntilAdjusted() {
+  if (sidebarAdjustPending === 0 && appMainEl) {
+    const w = Math.round(appMainEl.getBoundingClientRect().width * 100) / 100;
+    document.body.style.setProperty('--sidebar-hold-w', w + 'px');
+    document.body.classList.add('sidebar-adjusting');
+  }
+  document.body.classList.add('sidebar-no-animation');
+  void document.body.offsetWidth;
+}
+
+function setSidebarCollapsed(collapsed, opts) {
+  const on = !!collapsed;
+  const wasCollapsed = document.body.classList.contains('sidebar-collapsed');
+  const allowAdjust = !(opts && opts.adjustWindow === false);
+  const delta = wasCollapsed !== on
+    ? sidebarVisibleWidth(on) - sidebarVisibleWidth(wasCollapsed)
+    : 0;
+  const api = window.electronAPI;
+  const hasSyncApi = !!(api &&
+    typeof api.canAdjustWindowForSidebarSync === 'function' &&
+    typeof api.adjustWindowForSidebarSync === 'function');
+  // 正式窗口先问主进程能否调整（最大化/全屏/最小化时不能）。
+  // 不能调整时保持原有的侧边栏过渡动画，不做宽度锁定。
+  const canSyncAdjust = hasSyncApi && api.canAdjustWindowForSidebarSync();
+  const wantAdjust = !!(allowAdjust && delta && api &&
+    (hasSyncApi ? canSyncAdjust : typeof api.adjustWindowForSidebar === 'function'));
+  if (wantAdjust) {
+    lockSidebarLayoutUntilAdjusted();
+  }
+  updateSidebarUiState(on);
+  if (wantAdjust) {
+    sidebarAdjustPending++;
+    const innerWBefore = window.innerWidth;
+    const finish = (res) => {
+      const next = res && res.bounds;
+      if (!next || !next.width) return Promise.resolve();
+      const widthDelta = next.width - res.prevWidth;
+      return waitForWindowWidth(innerWBefore + widthDelta);
+    };
+    if (canSyncAdjust) {
+      let res = null;
+      try {
+        res = api.adjustWindowForSidebarSync(delta);
+      } catch (_) {
+        res = null;
+      }
+      finish(res).catch(() => {}).then(() => {
+        sidebarAdjustPending--;
+        releaseSidebarHoldWhenSettled();
+      });
+    } else {
+      Promise.resolve()
+        .then(() => api.adjustWindowForSidebar(delta))
+        .catch(() => null)
+        .then(finish)
+        .catch(() => {})
+        .then(() => {
+          sidebarAdjustPending--;
+          releaseSidebarHoldWhenSettled();
+        });
+    }
+  }
+}
+
+// 点击按钮切换侧边栏：先用置顶遮罩窗口盖住浏览器主体（以及展开时左侧新增的
+// 侧边栏区域），再同步调整窗口，待主窗口绘制完新帧后撤掉遮罩，避免系统在
+// 窗口移动/缩放瞬间显示旧画面造成「闪一下」。
+let sidebarToggleBusy = false;
+
+async function toggleSidebarByClick() {
+  if (sidebarToggleBusy) return;
+  const wasCollapsed = document.body.classList.contains('sidebar-collapsed');
+  const on = !wasCollapsed;
+  const delta = sidebarVisibleWidth(on) - sidebarVisibleWidth(wasCollapsed);
+  const api = window.electronAPI;
+  const hasSyncApi = !!(api &&
+    typeof api.canAdjustWindowForSidebarSync === 'function' &&
+    typeof api.adjustWindowForSidebarSync === 'function');
+  const canSyncAdjust = hasSyncApi && !!api.canAdjustWindowForSidebarSync();
+  const isTransparentMode = document.body.classList.contains('transparent') ||
+    document.body.classList.contains('full-transparent');
+  const canCover = !!(canSyncAdjust && delta && !isTransparentMode && appMainEl && api &&
+    typeof api.sidebarCoverPrepare === 'function' &&
+    typeof api.sidebarCoverHide === 'function');
+  if (!canCover) {
+    setSidebarCollapsed(on);
+    return;
+  }
+  sidebarToggleBusy = true;
+  let coverOpen = false;
+  let locked = false;
+  let pendingAdded = false;
+  try {
+    const ar = appMainEl.getBoundingClientRect();
+    const bgColor = getComputedStyle(document.body).backgroundColor || '#f5f7fa';
+    const prep = await api.sidebarCoverPrepare({
+      mode: on ? 'collapse' : 'expand',
+      delta,
+      rect: { x: ar.x, y: ar.y, width: ar.width, height: ar.height },
+      bgColor
+    });
+    if (!prep || !prep.ok) {
+      sidebarToggleBusy = false;
+      setSidebarCollapsed(on);
+      return;
+    }
+    coverOpen = true;
+    lockSidebarLayoutUntilAdjusted();
+    locked = true;
+    updateSidebarUiState(on);
+    if (!on && typeof api.sidebarCoverShowSidebar === 'function') {
+      // 先让主窗口把展开后的侧边栏画出来（此时被页面遮罩盖住），再截图
+      await waitForPaintedFrames(2);
+      const sb = document.getElementById('sidebar');
+      const sr = sb ? sb.getBoundingClientRect() : null;
+      if (sr && sr.width > 0 && sr.height > 0) {
+        await api.sidebarCoverShowSidebar({
+          rect: { x: sr.x, y: sr.y, width: sr.width, height: sr.height }
+        });
+      }
+    }
+    sidebarAdjustPending++;
+    pendingAdded = true;
+    const innerWBefore = window.innerWidth;
+    let res = null;
+    try {
+      res = api.adjustWindowForSidebarSync(delta);
+    } catch (_) {
+      res = null;
+    }
+    if (res && res.bounds) {
+      await waitForWindowWidth(innerWBefore + (res.bounds.width - res.prevWidth));
+    }
+    // 等主窗口把新布局真正画出来后再撤遮罩
+    await waitForPaintedFrames(2);
+    await api.sidebarCoverHide();
+    coverOpen = false;
+    sidebarAdjustPending--;
+    pendingAdded = false;
+    releaseSidebarHoldWhenSettled();
+  } catch (_) {
+    if (coverOpen) {
+      try { await api.sidebarCoverHide(); } catch (_2) { /* ignore */ }
+    }
+    if (pendingAdded) sidebarAdjustPending = Math.max(0, sidebarAdjustPending - 1);
+    if (locked) releaseSidebarHoldWhenSettled();
+  } finally {
+    sidebarToggleBusy = false;
   }
 }
 
@@ -2346,7 +2564,7 @@ window.mbSidebar = {
     /* 同上 */
   }
   setSidebarWidth(savedWidth, false);
-  setSidebarCollapsed(collapsed);
+  setSidebarCollapsed(collapsed, { adjustWindow: false });
   // 窗口缩小时上限跟着变小，已保存的宽度若超限则收敛（变化时才写 localStorage）
   window.addEventListener('resize', () => {
     const max = maxSidebarWidth();
@@ -2355,7 +2573,7 @@ window.mbSidebar = {
   if (sidebarToggleBtn) {
     sidebarToggleBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      setSidebarCollapsed(!document.body.classList.contains('sidebar-collapsed'));
+      toggleSidebarByClick();
     });
   }
 })();

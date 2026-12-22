@@ -4,6 +4,10 @@ const { contextBridge, shell, ipcRenderer } = require('electron');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 
+// 正式窗口（由 main.js 创建）带有该标记，主进程已注册侧边栏同步 IPC 通道；
+// 诊断脚本等自行创建的窗口没有标记，避免 sendSync 因无监听而永久阻塞。
+const SIDEBAR_SYNC = process.argv.includes('--mb-sidebar-sync');
+
 // 本地 PDF 阅读器 URL 工具。
 // 【为什么内联】<webview>/preload 的沙箱不能 require 本地模块（会直接让 preload
 // 崩溃，页面表现为 ERR_FAILED）；主进程侧的同名实现见 pdf-url.js，两边保持同步。
@@ -208,6 +212,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   takeWindowLaunch: () => ipcRenderer.invoke('mb-take-window-launch'),
   // 无边框窗口控制：action = 'min' | 'max' | 'close'
   windowControl: (action) => ipcRenderer.send('mb-win-control', action),
+  // 侧边栏展开/收起时按宽度变化量调整窗口（非最大化时保持网页区大小不变），
+  // 返回 { bounds, prevWidth }（未调整返回 null）。
+  adjustWindowForSidebar: (delta) =>
+    ipcRenderer.invoke('mb-adjust-window-for-sidebar', delta),
+  // 同步版：正式窗口使用，确保窗口 resize 完成前渲染层不提交新布局（避免闪一帧）
+  canAdjustWindowForSidebarSync: () =>
+    SIDEBAR_SYNC && !!ipcRenderer.sendSync('mb-can-adjust-window-for-sidebar'),
+  adjustWindowForSidebarSync: (delta) =>
+    SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-adjust-window-for-sidebar-sync', delta) : null,
+  // 切换侧边栏时的屏幕遮罩：切换前盖住浏览器主体，切换完成后再隐藏，避免窗口
+  // 移动/缩放瞬间露出旧画面造成闪烁。
+  sidebarCoverPrepare: (payload) => ipcRenderer.invoke('mb-sidebar-cover-prepare', payload),
+  sidebarCoverShowSidebar: (payload) => ipcRenderer.invoke('mb-sidebar-cover-sidebar', payload),
+  sidebarCoverHide: () => ipcRenderer.invoke('mb-sidebar-cover-hide'),
   // 打开宿主窗口的开发者工具（看侧边栏/智能体日志；区别于 <webview> 网页的 DevTools）
   openHostDevTools: () => ipcRenderer.send('mb-open-host-devtools'),
   // 「钉在桌面」：窗口置顶但不抢焦点（类似 QQ 截图的「钉在桌面」）。
