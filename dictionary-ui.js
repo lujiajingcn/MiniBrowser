@@ -357,6 +357,10 @@
       // 若这次按下是为了重新划词，mouseup 后的新选区会再把卡片弹出来。
       // 点标注工具栏/卡片本身都是外壳 DOM，不会走到这里。
       hide();
+    } else if (ch === 'mb-context-menu' || ch === 'mb-video-context-menu') {
+      // 文档内容区右键：右键菜单由宿主绘制，与词典卡片同屏会互相遮挡；
+      // 收起卡片，只保留右键菜单。
+      hide();
     } else if (ch === 'mb-anno-selection-clear') {
       // 不立刻 hide：用户点标注工具栏发 mousedown 也会触发 clear，
       // 但词典卡片应保留直到用户点别处。这里仅在选区真正为空时才隐藏由 onSelection 处理。
@@ -400,6 +404,10 @@
   // 点击卡片外部关闭
   document.addEventListener('mousedown', (e) => {
     if (card.classList.contains('mb-dict-show') && !card.contains(e.target)) hide();
+  }, true);
+  // 宿主区域 / 卡片自身右键也收起：右键只保留右键菜单。
+  document.addEventListener('contextmenu', () => {
+    if (card.classList.contains('mb-dict-show')) hide();
   }, true);
 
   window.mbDictionaryUI = {

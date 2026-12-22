@@ -780,6 +780,14 @@
       }
       return;
     }
+    // 文档内容区右键：guest 的右键菜单（选中文字菜单 / 视频菜单）由宿主绘制，
+    // 划词工具栏与批注气泡也是宿主浮层，右键时两者会叠在一起。
+    // 右键意图是「换用右键菜单」，这里收起划词浮层，只保留右键菜单。
+    if (ch === 'mb-context-menu' || ch === 'mb-video-context-menu') {
+      toolbar.classList.add('hidden');
+      hideBubble();
+      return;
+    }
     // PDF 文本层就绪信号要先处理、再做「是否激活标签」的过滤：
     // 后台标签就绪时同样要记下，否则切过去时标注入口永远不出现。
     if (ch === 'mb-anno-text-ready') {
@@ -870,6 +878,13 @@
   // 宿主点击网页其它区域时收起浮动层（不干扰 guest 自身的 mousedown 转发）
   document.addEventListener('mousedown', (e) => {
     if (!e.target || e.target.id === 'mb-anno-root' || (e.target.closest && e.target.closest('#mb-anno-root'))) return;
+    toolbar.classList.add('hidden');
+    hideBubble();
+  }, true);
+
+  // 宿主区域 / 浮层自身右键同样收起划词浮层：右键只保留右键菜单。
+  // mousedown 监听器会跳过 #mb-anno-root，右键落在工具栏上时靠这里收起。
+  document.addEventListener('contextmenu', () => {
     toolbar.classList.add('hidden');
     hideBubble();
   }, true);
