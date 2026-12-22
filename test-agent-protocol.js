@@ -63,6 +63,42 @@ test('parseToolArguments：open_tab 拒绝 javascript: 与非法 JSON', () => {
   assert.equal(P.parseToolArguments('delete_file', '{}').ok, false);
 });
 
+test('parseToolArguments：open_tab 支持本地 PDF / 文件路径与 #page / page 参数', () => {
+  const encodedPath = encodeURIComponent('D:\\books\\C++ Primer.pdf');
+  // mb-view 阅读器地址 + #page
+  let r = P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'mb-view://pdf/' + encodedPath + '#page=450'
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.args.localPath, 'D:\\books\\C++ Primer.pdf');
+  assert.equal(r.args.page, 450);
+  // file:// 链接 + page 参数
+  r = P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'file:///D:/books/C++%20Primer.pdf', page: 12
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.args.page, 12);
+  assert.ok(/C\+\+ Primer\.pdf$/.test(r.args.localPath));
+  // Windows 绝对路径（带或不带 #page）
+  r = P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'D:\\books\\C++ Primer.pdf#page=7'
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.args.localPath, 'D:\\books\\C++ Primer.pdf');
+  assert.equal(r.args.page, 7);
+  // 非 PDF 不接受页码
+  assert.equal(P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'D:\\notes\\readme.md', page: 2
+  })).ok, false);
+  // 危险协议仍然拒绝
+  assert.equal(P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'mb-view://pdf/__data__/D%3A%2Fbooks%2Fa.pdf'
+  })).ok, false);
+  assert.equal(P.parseToolArguments('open_tab', JSON.stringify({
+    url: 'D:\\books\\a.pdf', page: 0
+  })).ok, false);
+});
+
 test('parseToolArguments：save_text_clip 净化来源 URL 并限长', () => {
   const r = P.parseToolArguments('save_text_clip', '{"text":" 内容 ","url":"file:///C:/x","title":"T"}');
   assert.equal(r.ok, true);
@@ -84,6 +120,20 @@ test('工具风险分级：只读工具免确认，副作用工具需确认', ()
   assert.equal(P.toolNeedsApproval('save_text_clip'), true);
   // 未知工具必须 fail-closed
   assert.equal(P.toolNeedsApproval('delete_file'), true);
+});
+
+test('审批复用键：仅 write_file 按规范化路径复用，其它工具每次确认', () => {
+  assert.equal(P.reusableApprovalKey('open_tab', { url: 'https://a.com' }), '');
+  assert.equal(P.reusableApprovalKey('save_text_clip', { text: 'x' }), '');
+  assert.equal(P.reusableApprovalKey('write_file', { path: 'zhihu/answer-maoge.json', content: 'a' }),
+    'write_file:zhihu/answer-maoge.json');
+  assert.equal(P.reusableApprovalKey('write_file', { path: '.\\zhihu\\answer-maoge.json', content: 'b' }),
+    'write_file:zhihu/answer-maoge.json');
+  assert.equal(P.reusableApprovalKey('write_file', { path: 'zhihu//answer-maoge.json', content: 'c' }),
+    'write_file:zhihu/answer-maoge.json');
+  assert.notEqual(P.reusableApprovalKey('write_file', { path: 'a.json', content: 'a' }),
+    P.reusableApprovalKey('write_file', { path: 'b.json', content: 'b' }));
+  assert.equal(P.reusableApprovalKey('write_file', { path: '', content: 'a' }), '');
 });
 
 test('审批请求构造与回传校验：token 匹配、布尔值、展示摘要', () => {
@@ -189,7 +239,10 @@ test('三期：allToolDefinitions / buildSystemPrompt', () => {
   };
   const prompt = P.buildSystemPrompt(cfg);
   assert.ok(prompt.includes('角色指令'));
-  assert.ok(prompt.includes('技能指令一'));
+  // 技能改为索引式注入：只出现名称/ID 与加载提示，不注入正文
+  assert.ok(prompt.includes('技能一'));
+  assert.ok(prompt.includes('load_skill'));
+  assert.ok(!prompt.includes('技能指令一'));
   assert.ok(!prompt.includes('技能指令二'));
   assert.equal(P.buildSystemPrompt(null).includes('网页助手'), true);
 });
@@ -497,6 +550,153 @@ test('用户明确授权直接执行时视为已确认，不再重复询问', ()
   // 网页端提示词也要带这条规则。
   assert.ok(P.buildWebToolPrompt(P.TOOL_DEFINITIONS).includes('不再重复询问'));
 });
+test('P0：新工具注册、校验与风险分级', () => {
+  const names = P.TOOL_DEFINITIONS.map((d) => d.function.name);
+  ['view_image', 'screenshot_tab', 'screenshot_element', 'list_tabs', 'read_tab', 'dom_snapshot',
+    'network_log', 'todo_write', 'load_skill', 'edit_file', 'grep_workspace'].forEach((n) => {
+    assert.ok(names.includes(n), '缺少工具：' + n);
+  });
+  assert.equal(P.toolNeedsApproval('view_image'), false);
+  assert.equal(P.toolNeedsApproval('list_tabs'), false);
+  assert.equal(P.toolNeedsApproval('dom_snapshot'), false);
+  assert.equal(P.toolNeedsApproval('todo_write'), false);
+  assert.equal(P.toolNeedsApproval('load_skill'), false);
+  assert.equal(P.toolNeedsApproval('screenshot_tab'), true);
+  assert.equal(P.toolNeedsApproval('screenshot_element'), true);
+  assert.equal(P.toolNeedsApproval('edit_file'), true);
+  // view_image / 截图 / todo / load_skill / edit / grep / read_tab 参数校验
+  assert.equal(P.parseToolArguments('view_image', '{"path":"screenshots/a.png"}').ok, true);
+  assert.equal(P.parseToolArguments('screenshot_element', '{"selector":"#main"}').ok, true);
+  assert.equal(P.parseToolArguments('screenshot_element', '{}').ok, false);
+  assert.equal(P.parseToolArguments('read_tab', '{"tabId":3}').args.tabId, 3);
+  assert.equal(P.parseToolArguments('read_tab', '{"tabId":"x"}').ok, false);
+  assert.equal(P.parseToolArguments('dom_snapshot', '{"limit":5}').args.limit, 20);
+  assert.equal(P.parseToolArguments('network_log', '{"filter":"api","limit":500}').args.limit, 100);
+  assert.equal(P.parseToolArguments('load_skill', '{"id":"a/b"}').ok, false);
+  assert.equal(P.parseToolArguments('load_skill', '{"id":"style-guide"}').ok, true);
+  const ed = P.parseToolArguments('edit_file', '{"path":"a.txt","old_string":"x","new_string":"y"}');
+  assert.equal(ed.ok, true);
+  assert.equal(P.parseToolArguments('edit_file', '{"path":"a.txt","old_string":"","new_string":"y"}').ok, false);
+  assert.equal(P.parseToolArguments('grep_workspace', '{"query":"hello","regex":true}').args.regex, true);
+  assert.equal(P.parseToolArguments('grep_workspace', '{"query":""}').ok, false);
+  assert.equal(P.parseToolArguments('read_file', '{"path":"a.txt","offset":2,"limit":10}').args.offset, 2);
+  assert.equal(P.parseToolArguments('read_file', '{"path":"a.txt","offset":0}').ok, false);
+  assert.ok(P.describeToolAction('edit_file', { path: 'a', old_string: 'x', new_string: 'y' }).title.includes('编辑'));
+});
+
+test('P0：web_interact 新动作参数校验', () => {
+  const t = P.parseToolArguments('web_interact', '{"action":"type","selector":"#q","text":"hello"}');
+  assert.equal(t.ok, true);
+  assert.equal(t.args.text, 'hello');
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"focus"}').ok, false);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"select","selector":"#s"}').ok, false);
+  const s = P.parseToolArguments('web_interact', '{"action":"select","selector":"#s","label":"北京"}');
+  assert.equal(s.ok, true);
+  assert.equal(s.args.label, '北京');
+  const w = P.parseToolArguments('web_interact', '{"action":"wait_for_selector","selector":".ok","timeoutMs":99999}');
+  assert.equal(w.args.timeoutMs, 30000);
+  const k = P.parseToolArguments('web_interact', '{"action":"press_key","key":"Enter"}');
+  assert.equal(k.ok, true);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"press_key"}').ok, false);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"hover","selector":"#x"}').ok, true);
+  assert.equal(P.parseToolArguments('web_interact', '{"action":"fill","selector":"#x","text":"abc"}').ok, true);
+});
+
+test('P0：配置新字段校验（权限/视觉/预算/白名单模式）', () => {
+  const base = P.DEFAULT_CONFIG;
+  assert.equal(P.validateConfigPatch({ permissionMode: 'auto' }, base).config.permissionMode, 'auto');
+  assert.equal(P.validateConfigPatch({ permissionMode: 'root' }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ allowedTools: ['write_file', 'mcp__fs__read'] }, base).ok, true);
+  assert.equal(P.validateConfigPatch({ allowedTools: ['bad tool'] }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ vision: 'on' }, base).config.vision, 'on');
+  assert.equal(P.validateConfigPatch({ vision: 'maybe' }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ contextBudgetTokens: 8000 }, base).config.contextBudgetTokens, 8000);
+  assert.equal(P.validateConfigPatch({ contextBudgetTokens: 100 }, base).ok, false);
+  assert.equal(P.validateConfigPatch({ webInteractMode: 'allowlist' }, base).config.webInteractMode, 'allowlist');
+  assert.equal(P.validateConfigPatch({ webInteractMode: 'x' }, base).ok, false);
+});
+
+test('P0/P1：权限决策（模式/始终允许/任务授权/只读注解）', () => {
+  assert.equal(P.approvalDecision('read_file', {}, {}), 'allow');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'ask' }), 'ask');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'auto' }), 'allow');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'readonly' }), 'deny');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'ask', allowedTools: ['write_file'] }), 'allow');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'ask', taskApproved: true }), 'allow');
+  assert.equal(P.approvalDecision('write_file', { path: 'a' }, { permissionMode: 'ask', approvedKeys: ['write_file:a'] }), 'allow');
+  assert.equal(P.approvalDecision('mcp__fs__read', {}, { mcpReadOnly: true }), 'allow');
+  assert.equal(P.approvalDecision('mcp__fs__write', {}, { mcpReadOnly: false }), 'ask');
+  // 只读模式对只读工具仍放行，但 web_interact（可改页面状态）要拒绝
+  assert.equal(P.approvalDecision('read_file', {}, { permissionMode: 'readonly' }), 'allow');
+  assert.equal(P.approvalDecision('web_interact', { action: 'js' }, { permissionMode: 'readonly' }), 'deny');
+  assert.equal(P.approvalDecision('web_interact', { action: 'js' }, { permissionMode: 'ask' }), 'allow');
+});
+
+test('P0：视觉开关与模型判断', () => {
+  assert.equal(P.modelSupportsVision('deepseek-chat'), false);
+  assert.equal(P.modelSupportsVision('deepseek-reasoner'), false);
+  assert.equal(P.modelSupportsVision('gpt-4o-mini'), true);
+  assert.equal(P.modelSupportsVision('qwen2.5-vl-72b'), true);
+  assert.equal(P.visionEnabled({ vision: 'off', model: 'gpt-4o' }), false);
+  assert.equal(P.visionEnabled({ vision: 'on', model: 'deepseek-chat' }), true);
+  assert.equal(P.visionEnabled({ vision: 'auto', model: 'deepseek-chat' }), false);
+  assert.equal(P.visionEnabled({ vision: 'auto', model: 'gpt-4o' }), true);
+});
+
+test('P0：token 估算、上下文裁剪与结果截断', () => {
+  assert.ok(P.estimateTokens('你好世界') >= 3);
+  assert.ok(P.estimateTokens('a'.repeat(350)) >= 90);
+  const est = P.estimateMessagesTokens([
+    { role: 'user', content: '你好' },
+    { role: 'assistant', content: '', toolCalls: [{ id: 'c', function: { name: 'x', arguments: '{}' } }] }
+  ]);
+  assert.ok(est > 8);
+  const big = { ok: true, text: 'x'.repeat(50000), note: 'ok' };
+  const capped = P.capToolResultForModel(big, 2000);
+  assert.equal(capped.truncated, true);
+  assert.ok(capped.text.length <= 2000);
+  assert.ok(capped.text.indexOf('truncated') !== -1);
+  const small = P.capToolResultForModel({ ok: true, text: 'hi' }, 2000);
+  assert.equal(small.truncated, false);
+  assert.equal(small.text, '{"ok":true,"text":"hi"}');
+});
+
+test('P1：待办归一化', () => {
+  const r = P.normalizeTodos([{ content: ' 第一步 ', status: 'in_progress' }, { content: '第二步', status: 'weird' }]);
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.todos[0], { content: '第一步', status: 'in_progress' });
+  assert.equal(r.todos[1].status, 'pending');
+  assert.equal(P.normalizeTodos([{ content: '' }]).ok, false);
+  assert.equal(P.normalizeTodos(Array.from({ length: 21 }, () => ({ content: 'x', status: 'pending' }))).ok, false);
+  assert.equal(P.parseToolArguments('todo_write', JSON.stringify({ todos: [{ content: 'a', status: 'pending' }] })).ok, true);
+});
+
+test('P1：重试判定与退避', () => {
+  assert.equal(P.isRetryableHttpStatus(429), true);
+  assert.equal(P.isRetryableHttpStatus(500), true);
+  assert.equal(P.isRetryableHttpStatus(503), true);
+  assert.equal(P.isRetryableHttpStatus(400), false);
+  assert.equal(P.isRetryableHttpStatus(401), false);
+  assert.ok(P.retryDelayMs(0) >= 600);
+  assert.equal(P.retryDelayMs(0, 2), 2000);
+  assert.ok(P.retryDelayMs(10) <= 15000);
+});
+
+test('P0：推理内容解析与上下文不可信标记', () => {
+  const d = P.eventToDelta({ data: JSON.stringify({ choices: [{ delta: { reasoning_content: '想一想' } }] }) });
+  assert.equal(d.reasoning, '想一想');
+  assert.equal(P.eventToDelta({ data: JSON.stringify({ choices: [{ delta: { content: '答' } }] }) }).reasoning, '');
+  const block = P.formatContextBlock({ url: 'https://a.com', selection: '选中', linkText: '链接正文' }, { pageText: '页面正文' });
+  assert.ok(block.includes('<untrusted_web_content>'));
+  assert.ok(block.includes('不可信外部内容'));
+  const sp = P.buildSystemPrompt(null);
+  assert.ok(sp.includes('安全边界'));
+  assert.ok(sp.includes('todo_write'));
+  assert.ok(sp.includes('load_skill'));
+  assert.ok(sp.includes('dom_snapshot'));
+  assert.ok(sp.includes('screenshot_tab'));
+});
+
 if (!process.exitCode) {
   console.log('[agent-protocol] 全部通过：' + passed + ' 项');
 }

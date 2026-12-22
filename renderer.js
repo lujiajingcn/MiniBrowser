@@ -7869,6 +7869,223 @@ async function mbDocCommand(args, ownerTab) {
   const wv = activeWebview();
   if (!wv) return { ok: false, error: '当前没有活动标签页' };
 
+  // ---- P0：标签页管理 / 后台标签读取 / 页面结构快照 / 网络请求 / 页面截图 ----
+  if (action === 'list_tabs') {
+    const list = tabs.slice(0, 50).map((t) => ({
+      id: t.id,
+      title: String(t.title || '').slice(0, 200),
+      url: String(t.url || '').slice(0, 500),
+      active: t.id === activeTabId
+    }));
+    return { ok: true, tabs: list, total: tabs.length, note: '共 ' + tabs.length + ' 个标签页' };
+  }
+  if (action === 'read_tab') {
+    let target = null;
+    if (args.tabId !== undefined && args.tabId !== null) {
+      target = tabs.find((t) => t.id === Number(args.tabId)) || null;
+      if (!target) return { ok: false, error: '没有找到 id=' + args.tabId + ' 的标签页（可先用 list_tabs 查看）' };
+    } else if (args.query) {
+      const q = String(args.query || '').trim().toLowerCase();
+      target = tabs.find((t) =>
+        String(t.title || '').toLowerCase().includes(q) ||
+        String(t.url || '').toLowerCase().includes(q)) || null;
+      if (!target) return { ok: false, error: '没有标题或网址包含「' + args.query + '」的标签页' };
+    } else {
+      target = tab;
+    }
+    if (!target || !target.webview) return { ok: false, error: '目标标签页不可读取' };
+    const targetUrl = String(target.url || '');
+    if (/\.pdf(?:[#?]|$)/i.test(targetUrl) || /^mb-view:\/\/pdf\//i.test(targetUrl)) {
+      return { ok: false, error: '该标签是本地 PDF：请先用 control_document 的 switch_tab 切换过去，再用 read_current_page 读取当前页' };
+    }
+    const readScript = '(function(){var b=document.body;' +
+      'var a=b&&b.innerText?b.innerText:"";' +
+      'var c="";' +
+      'if(b&&b.textContent){' +
+      '  var clone=b.cloneNode(true);' +
+      '  var bad=clone.querySelectorAll("script,style,noscript,template,svg");' +
+      '  for(var i=0;i<bad.length;i++){try{bad[i].parentNode.removeChild(bad[i]);}catch(e){}}' +
+      '  c=clone.textContent||"";' +
+      '}' +
+      'var at=(a||"").replace(/\\s+/g," ").trim();' +
+      'var x=at.length>=40?a:((c.length>at.length)?c:a);' +
+      'return {text:(x||"").slice(0,20000),title:document.title||"",url:location.href||"",ready:document.readyState||""};})()';
+    try {
+      const raw = await Promise.race([
+        target.webview.executeJavaScript(readScript, false),
+        new Promise((resolve) => setTimeout(() => resolve({ __timeout: true }), 10000))
+      ]);
+      const r = raw && typeof raw === 'object' ? raw : {};
+      if (r.__timeout) return { ok: false, error: '读取标签页正文超时（页面可能仍在加载）' };
+      const text = String(r.text || '').replace(/\s+/g, ' ').trim();
+      return {
+        ok: true,
+        tabId: target.id,
+        title: String(r.title || target.title || '').slice(0, 300),
+        url: String(r.url || targetUrl).slice(0, 500),
+        text,
+        note: '已读取标签「' + String(r.title || target.title || target.id).slice(0, 40) + '」正文 ' + text.length + ' 字'
+      };
+    } catch (e) {
+      return { ok: false, error: '读取标签页失败：' + String((e && e.message) || e).slice(0, 160) };
+    }
+  }
+  if (action === 'dom_snapshot') {
+    const limit = Math.max(20, Math.min(300, parseInt(args.limit, 10) || 120));
+    const script = `(function(){
+      function selOf(el){
+        if (!el || el.nodeType !== 1) return '';
+        if (el.id) {
+          try { if (document.querySelectorAll('#' + CSS.escape(el.id)).length === 1) return '#' + CSS.escape(el.id); } catch (e) {}
+        }
+        var parts = [];
+        var cur = el;
+        while (cur && cur.nodeType === 1 && cur !== document.documentElement && parts.length < 6) {
+          var tag = cur.tagName.toLowerCase();
+          var p = cur.parentElement;
+          if (!p) break;
+          var idx = 1;
+          var sib = p.children;
+          for (var i = 0; i < sib.length; i++) { if (sib[i] === cur) break; if (sib[i].tagName === cur.tagName) idx++; }
+          parts.unshift(tag + ':nth-of-type(' + idx + ')');
+          cur = p;
+        }
+        return parts.join(' > ');
+      }
+      var nodes = document.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[contenteditable=""],[contenteditable="true"],[onclick]');
+      var out = [];
+      var limit = ${limit};
+      for (var i = 0; i < nodes.length && out.length < limit; i++) {
+        var el = nodes[i];
+        var r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) continue;
+        var st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+        var item = { tag: el.tagName.toLowerCase(), selector: selOf(el) };
+        var tx = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+        if (tx) item.text = tx;
+        if (el.tagName === 'A') item.href = String(el.getAttribute('href') || '').slice(0, 300);
+        if (el.tagName === 'INPUT') {
+          item.type = el.type || 'text';
+          if (el.name) item.name = String(el.name).slice(0, 60);
+          if (el.placeholder) item.placeholder = String(el.placeholder).slice(0, 80);
+          if (el.type === 'checkbox' || el.type === 'radio') item.checked = !!el.checked;
+          else if (el.type === 'password') item.value = '(password)';
+          else item.value = String(el.value || '').slice(0, 120);
+        }
+        if (el.tagName === 'TEXTAREA') {
+          if (el.placeholder) item.placeholder = String(el.placeholder).slice(0, 80);
+          item.value = String(el.value || '').slice(0, 120);
+        }
+        if (el.tagName === 'SELECT') {
+          item.value = String(el.value || '');
+          item.options = Array.prototype.slice.call(el.options, 0, 20).map(function (o) {
+            return { value: String(o.value || '').slice(0, 60), label: String(o.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60) };
+          });
+        }
+        if (el.getAttribute && el.getAttribute('aria-label')) item.aria = String(el.getAttribute('aria-label')).slice(0, 80);
+        if (el.disabled) item.disabled = true;
+        item.rect = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+        item.inViewport = r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth;
+        out.push(item);
+      }
+      var heads = [];
+      var hs = document.querySelectorAll('h1,h2,h3');
+      for (var j = 0; j < hs.length && heads.length < 30; j++) {
+        var ht = String(hs[j].innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 100);
+        if (ht) heads.push({ tag: hs[j].tagName.toLowerCase(), text: ht });
+      }
+      return {
+        title: document.title || '',
+        url: location.href,
+        viewport: { w: window.innerWidth, h: window.innerHeight, scrollY: Math.round(window.scrollY), scrollHeight: document.documentElement.scrollHeight },
+        headings: heads,
+        elements: out,
+        totalCandidates: nodes.length,
+        truncated: nodes.length > out.length
+      };
+    })()`;
+    try {
+      const raw = await wv.executeJavaScript(script);
+      const r = raw && typeof raw === 'object' ? raw : {};
+      return Object.assign({ ok: true, note: '已获取页面结构快照：' + ((r.elements && r.elements.length) || 0) + ' 个可交互元素' }, r);
+    } catch (e) {
+      return { ok: false, error: '获取页面快照失败：' + String((e && e.message) || e).slice(0, 160) };
+    }
+  }
+  if (action === 'network_log') {
+    const filter = String(args.filter || '').trim().toLowerCase();
+    const limit = Math.max(1, Math.min(100, parseInt(args.limit, 10) || 30));
+    const script = '(function(){' +
+      'var list = performance.getEntriesByType("resource") || [];' +
+      'var out = [];' +
+      'for (var i = Math.max(0, list.length - 400); i < list.length; i++) {' +
+      '  var e = list[i];' +
+      '  out.push({url:String(e.name||"").slice(0,500), type:e.initiatorType||"", durationMs:Math.round(e.duration||0),' +
+      '    size:(e.transferSize!=null?e.transferSize:(e.encodedBodySize||0)), startMs:Math.round(e.startTime||0),' +
+      '    status:(typeof e.responseStatus==="number"?e.responseStatus:null)});' +
+      '}' +
+      'return out;})()';
+    try {
+      const raw = await wv.executeJavaScript(script);
+      let list = Array.isArray(raw) ? raw : [];
+      const total = list.length;
+      if (filter) list = list.filter((e) => String(e.url || '').toLowerCase().includes(filter));
+      const entries = list.slice(-limit);
+      return {
+        ok: true,
+        total,
+        matched: list.length,
+        entries,
+        note: '共记录 ' + total + ' 条资源请求' + (filter ? '，匹配「' + args.filter + '」' + list.length + ' 条' : '') + '，返回最近 ' + entries.length + ' 条'
+      };
+    } catch (e) {
+      return { ok: false, error: '读取网络请求失败：' + String((e && e.message) || e).slice(0, 160) };
+    }
+  }
+  if (action === 'screenshot_tab' || action === 'screenshot_element') {
+    if (typeof wv.capturePage !== 'function') return { ok: false, error: '当前环境不支持页面截图' };
+    let rect = null;
+    if (action === 'screenshot_element') {
+      const selector = String(args.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const script = `(function(){
+        var el;
+        try { el = document.querySelector(${JSON.stringify(selector)}); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        try { el.scrollIntoView({block:'center', inline:'center'}); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        var x = Math.max(0, r.left), y = Math.max(0, r.top);
+        var w = Math.min(window.innerWidth - x, r.width), h = Math.min(window.innerHeight - y, r.height);
+        if (w < 1 || h < 1) return {ok:false,error:'元素不在可视区域内'};
+        return {ok:true, rect:{x:Math.round(x), y:Math.round(y), width:Math.max(1,Math.round(w)), height:Math.max(1,Math.round(h))}};
+      })()`;
+      let probe = null;
+      try { probe = await wv.executeJavaScript(script); } catch (e) {
+        return { ok: false, error: '定位元素失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
+      if (!probe || !probe.ok) return { ok: false, error: (probe && probe.error) || '定位元素失败' };
+      rect = probe.rect;
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    try {
+      const img = rect ? await wv.capturePage(rect) : await wv.capturePage();
+      if (!img || (typeof img.isEmpty === 'function' && img.isEmpty())) return { ok: false, error: '截图结果为空（页面可能尚未渲染）' };
+      const size = img.getSize();
+      const dataUrl = img.toDataURL();
+      return {
+        ok: true,
+        dataUrl,
+        width: size.width,
+        height: size.height,
+        title: String(tab && tab.title || '').slice(0, 200),
+        url: String(tab && tab.url || '').slice(0, 500)
+      };
+    } catch (e) {
+      return { ok: false, error: '页面截图失败：' + String((e && e.message) || e).slice(0, 160) };
+    }
+  }
+
   // ---- 网页交互（web_interact）：点击元素 / 任意 JS（完全取消限制模式） ----
   // 用户选择完全取消限制：不做域名白名单复核、不弹确认、不遮蔽任何全局。
   // 模型生成的 JS 在当前页面上下文原样执行（含 fetch / 存储 / 导航 / 点击）。
@@ -7944,6 +8161,203 @@ async function mbDocCommand(args, ownerTab) {
       let value = r.value;
       try { value = JSON.parse(r.value); } catch (_) { /* 保留字符串 */ }
       return { ok: true, action: 'js', value, note: '脚本已执行' };
+    }
+    if (ia === 'type' || ia === 'fill') {
+      const selector = String(interact.selector || '').trim();
+      const text = String(interact.text == null ? '' : interact.text);
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const replace = ia === 'fill';
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var text = ${JSON.stringify(text)};
+        var replace = ${replace ? 'true' : 'false'};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        try { el.scrollIntoView({block:'center'}); } catch (e) {}
+        try { el.focus(); } catch (e) {}
+        var tag = (el.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea') {
+          var proto = tag === 'input' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+          var desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          var cur = String(el.value || '');
+          var next = replace ? text : (cur + text);
+          if (desc && desc.set) desc.set.call(el, next); else el.value = next;
+          try { el.dispatchEvent(new Event('input', {bubbles:true})); } catch (e) {}
+          try { el.dispatchEvent(new Event('change', {bubbles:true})); } catch (e) {}
+          var shown = (el.type === 'password') ? '(password)' : String(el.value || '').slice(0, 120);
+          return {ok:true, tag:tag, value:shown, length:String(el.value || '').length};
+        }
+        if (el.isContentEditable) {
+          if (replace) el.textContent = text; else el.textContent = String(el.textContent || '') + text;
+          try { el.dispatchEvent(new InputEvent('input', {bubbles:true, inputType:'insertText', data:text})); }
+          catch (e) { try { el.dispatchEvent(new Event('input', {bubbles:true})); } catch (e2) {} }
+          return {ok:true, tag:tag, value:String(el.textContent || '').slice(0, 120)};
+        }
+        return {ok:false, error:'元素不是可输入控件（' + tag + '）'};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '写入失败' };
+        return {
+          ok: true, action: ia, selector, tag: r.tag, value: r.value, length: r.length,
+          note: (replace ? '已填写 ' : '已追加文字到 ') + (r.tag || '输入框') + '（当前 ' + (r.length || String(r.value || '').length) + ' 字）'
+        };
+      } catch (e) {
+        return { ok: false, error: '写入失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
+    }
+    if (ia === 'select') {
+      const selector = String(interact.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const value = interact.value !== undefined && interact.value !== null ? String(interact.value) : '';
+      const label = interact.label !== undefined && interact.label !== null ? String(interact.label) : '';
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var wantValue = ${JSON.stringify(value)};
+        var wantLabel = ${JSON.stringify(label)};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        if ((el.tagName || '').toLowerCase() !== 'select') return {ok:false,error:'元素不是 select 下拉框'};
+        var opt = null;
+        for (var i = 0; i < el.options.length; i++) {
+          var o = el.options[i];
+          if (wantValue && o.value === wantValue) { opt = o; break; }
+          if (!wantValue && wantLabel && String(o.textContent || '').trim() === wantLabel) { opt = o; break; }
+        }
+        if (!opt && wantLabel && !wantValue) {
+          for (var j = 0; j < el.options.length; j++) {
+            if (String(el.options[j].textContent || '').trim().indexOf(wantLabel) >= 0) { opt = el.options[j]; break; }
+          }
+        }
+        if (!opt) {
+          return {ok:false, error:'没有找到匹配的选项', options:Array.prototype.slice.call(el.options, 0, 30).map(function (o) { return { value:String(o.value || ''), label:String(o.textContent || '').trim().slice(0, 60) }; })};
+        }
+        el.value = opt.value;
+        try { el.dispatchEvent(new Event('input', {bubbles:true})); } catch (e) {}
+        try { el.dispatchEvent(new Event('change', {bubbles:true})); } catch (e) {}
+        return {ok:true, value:String(opt.value || ''), label:String(opt.textContent || '').trim().slice(0, 80)};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) {
+          return { ok: false, error: (r.error || '选择失败') + (Array.isArray(r.options) ? '；可选：' + JSON.stringify(r.options) : '') };
+        }
+        return { ok: true, action: 'select', selector, value: r.value, label: r.label, note: '已选择「' + r.label + '」（value=' + r.value + '）' };
+      } catch (e) {
+        return { ok: false, error: '选择失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
+    }
+    if (ia === 'hover') {
+      const selector = String(interact.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        try { el.scrollIntoView({block:'center'}); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        var init = {bubbles:true, cancelable:true, clientX:r.left + r.width / 2, clientY:r.top + r.height / 2, view:window};
+        try { el.dispatchEvent(new MouseEvent('mouseover', init)); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mouseenter', {bubbles:false, clientX:init.clientX, clientY:init.clientY})); } catch (e) {}
+        try { el.dispatchEvent(new MouseEvent('mousemove', init)); } catch (e) {}
+        return {ok:true, tag:(el.tagName || '').toLowerCase(), text:String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100)};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '悬停失败' };
+        return { ok: true, action: 'hover', selector, tag: r.tag, text: r.text, note: '已悬停在 ' + r.tag + '「' + (r.text || '') + '」' };
+      } catch (e) {
+        return { ok: false, error: '悬停失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
+    }
+    if (ia === 'scroll_into_view') {
+      const selector = String(interact.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false,error:'没有匹配到元素'};
+        try { el.scrollIntoView({block:'center', inline:'center'}); } catch (e) {}
+        var r = el.getBoundingClientRect();
+        return {ok:true, tag:(el.tagName || '').toLowerCase(), rect:{x:Math.round(r.left), y:Math.round(r.top), w:Math.round(r.width), h:Math.round(r.height)}, text:String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100)};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '滚动失败' };
+        return { ok: true, action: 'scroll_into_view', selector, tag: r.tag, rect: r.rect, text: r.text, note: '已滚动到元素 ' + r.tag + '「' + (r.text || '') + '」' };
+      } catch (e) {
+        return { ok: false, error: '滚动失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
+    }
+    if (ia === 'wait_for_selector') {
+      const selector = String(interact.selector || '').trim();
+      if (!selector || selector.length > 300) return { ok: false, error: 'selector 为空或过长' };
+      const timeout = Math.max(500, Math.min(30000, parseInt(interact.timeoutMs, 10) || 5000));
+      const deadline = Date.now() + timeout;
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var el;
+        try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+        if (!el) return {ok:false, missing:true};
+        var r = el.getBoundingClientRect();
+        var st = window.getComputedStyle(el);
+        var visible = r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+        return {ok:true, visible:visible, tag:(el.tagName || '').toLowerCase(), text:String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 100)};
+      })()`;
+      let lastErr = '';
+      while (Date.now() < deadline) {
+        try {
+          const raw = await wv.executeJavaScript(script);
+          const r = raw && typeof raw === 'object' ? raw : {};
+          if (r.error) return { ok: false, error: r.error };
+          if (r.ok && r.visible) {
+            return { ok: true, action: 'wait_for_selector', selector, tag: r.tag, text: r.text, note: '元素已出现：' + r.tag + '「' + (r.text || '') + '」' };
+          }
+        } catch (e) {
+          lastErr = String((e && e.message) || e).slice(0, 120);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return { ok: false, error: '等待超时（' + timeout + 'ms）：没有等到可见元素 ' + selector + (lastErr ? '（最后错误：' + lastErr + '）' : '') };
+    }
+    if (ia === 'press_key') {
+      const selector = String(interact.selector || '').trim();
+      const key = String(interact.key || '').trim();
+      if (!key || key.length > 40) return { ok: false, error: 'key 为空或过长' };
+      const script = `(function(){
+        var sel = ${JSON.stringify(selector)};
+        var key = ${JSON.stringify(key)};
+        var el = document.activeElement || document.body;
+        if (sel) {
+          try { el = document.querySelector(sel); } catch (e) { return {ok:false,error:'选择器不合法：'+e.message}; }
+          if (!el) return {ok:false,error:'没有匹配到元素'};
+          try { el.focus(); } catch (e) {}
+        }
+        var code = key.length === 1 ? key.charCodeAt(0) : 0;
+        var init = {key:key, code:key, keyCode:code, which:code, bubbles:true, cancelable:true};
+        var ev;
+        try { ev = new KeyboardEvent('keydown', init); } catch (e) { return {ok:false,error:'无法构造按键事件：'+e.message}; }
+        var prevented = !el.dispatchEvent(ev);
+        try { el.dispatchEvent(new KeyboardEvent('keypress', init)); } catch (e) {}
+        try { el.dispatchEvent(new KeyboardEvent('keyup', init)); } catch (e) {}
+        return {ok:true, key:key, target:(el.tagName || '').toLowerCase(), prevented:prevented};
+      })()`;
+      try {
+        const raw = await wv.executeJavaScript(script);
+        const r = raw && typeof raw === 'object' ? raw : {};
+        if (!r.ok) return { ok: false, error: r.error || '发送按键失败' };
+        return { ok: true, action: 'press_key', key: r.key, tag: r.target, note: '已向 ' + r.target + ' 发送按键 ' + r.key + '（合成事件只触发 JS 监听器，不执行浏览器默认动作）' };
+      } catch (e) {
+        return { ok: false, error: '发送按键失败：' + String((e && e.message) || e).slice(0, 160) };
+      }
     }
     return { ok: false, error: '未知的交互动作：' + (ia || '(空)') };
   }
@@ -8369,9 +8783,22 @@ window.mbAgentHost = {
   },
   openTab: (url) => {
     const safe = String(url || '');
-    if (!/^https?:\/\//i.test(safe)) return null;
+    if (!/^(https?:|file:|mb-view:\/\/pdf\/)/i.test(safe)) return null;
+    const localTarget = /^(file:|mb-view:)/i.test(safe);
+    const pageOf = (u) => {
+      const m = /#page=(\d+)/i.exec(String(u || ''));
+      return m ? m[1] : '';
+    };
     // 同一个地址已经开着：切过去，不再重复开一个。
-    const exist = tabs.find((t) => samePageUrl(t.url, safe));
+    // 本地 PDF 带 #page=N 时按「文档 + 页码」判断：同文档不同页码视为不同位置，
+    // 用户要求在新标签页打开某页时不能复用旧标签把请求吞掉。
+    const exist = tabs.find((t) => {
+      if (!samePageUrl(t.url, safe)) return false;
+      if (!localTarget) return true;
+      const wantPage = pageOf(safe);
+      if (!wantPage) return true;
+      return pageOf(t.url) === wantPage;
+    });
     if (exist) {
       setActiveTab(exist.id);
       return { action: 'switch', tabId: exist.id, url: safe };

@@ -148,6 +148,11 @@ function getPublicConfig() {
     // 网页交互：开关与域名白名单下发渲染层，供执行前二次校验（fail-closed）。
     webInteractEnabled: !!cfg.webInteractEnabled,
     webInteractDomains: Array.isArray(cfg.webInteractDomains) ? cfg.webInteractDomains : [],
+    webInteractMode: cfg.webInteractMode === 'allowlist' ? 'allowlist' : 'open',
+    permissionMode: cfg.permissionMode || 'ask',
+    allowedTools: Array.isArray(cfg.allowedTools) ? cfg.allowedTools : [],
+    vision: cfg.vision || 'auto',
+    contextBudgetTokens: Number(cfg.contextBudgetTokens) || 24000,
     presets: P.PRESETS
   };
 }
@@ -587,16 +592,189 @@ function repairToolPairing(messages) {
   return out;
 }
 
-function toLlmMessage(m) {
+function toLlmMessage(m, includeReasoning) {
   if (m.role === 'assistant') {
-    const out = { role: 'assistant', content: m.content || '' };
-    if (Array.isArray(m.toolCalls) && m.toolCalls.length) out.tool_calls = m.toolCalls;
+    const out = { role: 'assistant', content: m.content == null ? '' : m.content };
+    if (Array.isArray(m.toolCalls) && m.toolCalls.length) {
+      out.tool_calls = m.toolCalls;
+      // 推理模型（DeepSeek Reasoner 等）带工具调用时要求把上一轮 reasoning_content 回传。
+      if (includeReasoning && m.reasoning) out.reasoning_content = String(m.reasoning);
+    }
     return out;
   }
   if (m.role === 'tool') {
-    return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content || '' };
+    return { role: 'tool', tool_call_id: m.tool_call_id, content: m.content == null ? '' : m.content };
   }
-  return { role: m.role === 'user' ? 'user' : 'assistant', content: m.content || '' };
+  return { role: m.role === 'user' ? 'user' : 'assistant', content: m.content == null ? '' : m.content };
+}
+
+/** 当前模型/配置是否应回传 reasoning_content（避免非推理端点拒收未知字段）。 */
+function shouldPassReasoning(cfg) {
+  if (!cfg) return false;
+  if (cfg.reasoningPassBack === true) return true;
+  if (cfg.reasoningPassBack === false) return false;
+  return /(reasoner|deepseek-r1|thinking)/i.test(String(cfg.model || ''));
+}
+
+// ---------- P0/P1：上下文预算、压缩、审计 ----------
+
+const MAX_TOOL_RESULT_CHARS = 24000;
+const MAX_IMAGES_PER_ROUND = 2;
+const COMPACT_KEEP_TAIL = 8;
+
+/** 把工具参数裁剪成适合写审计日志的摘要（长文本只留长度）。 */
+function auditArgsSummary(args) {
+  const out = {};
+  const a = args && typeof args === 'object' ? args : {};
+  for (const k of Object.keys(a).slice(0, 20)) {
+    const v = a[k];
+    if (typeof v === 'string') {
+      out[k] = v.length > 200 ? (v.slice(0, 120) + '…(' + v.length + '字)') : v;
+    } else if (typeof v === 'number' || typeof v === 'boolean' || v == null) {
+      out[k] = v;
+    } else if (Array.isArray(v)) {
+      out[k] = '[' + v.length + ' 项]';
+    } else if (typeof v === 'object') {
+      out[k] = '{…}';
+    }
+  }
+  return out;
+}
+
+/** 追加一行工具执行审计日志（<userData>/logs/agent-audit.jsonl，2MB 轮转）。 */
+function appendAudit(sessionId, name, args, result) {
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'agent-audit.jsonl');
+    try { if (fs.statSync(file).size > 2 * 1024 * 1024) fs.writeFileSync(file, '', 'utf8'); } catch (_) { /* 首次 */ }
+    const ok = !!(result && result.ok);
+    const rec = {
+      at: new Date().toISOString(),
+      sessionId: String(sessionId || ''),
+      name: String(name || ''),
+      args: auditArgsSummary(args),
+      ok,
+      error: ok ? '' : String((result && result.error) || '').slice(0, 300)
+    };
+    fs.appendFileSync(file, JSON.stringify(rec) + '\n', 'utf8');
+  } catch (_) { /* 审计失败不影响主流程 */ }
+}
+
+/** 把会话消息渲染成给模型做上下文压缩的文本记录。 */
+function transcriptOf(messages) {
+  const lines = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m) continue;
+    if (m.role === 'user') {
+      lines.push('用户：' + String(m.displayText || m.content || '').slice(0, 800));
+    } else if (m.role === 'assistant') {
+      const text = String(m.content || '').slice(0, 800);
+      const calls = Array.isArray(m.toolCalls) && m.toolCalls.length
+        ? '（调用工具：' + m.toolCalls.map((c) => (c.function && c.function.name) || '').join('、') + '）'
+        : '';
+      if (text || calls) lines.push('助手：' + text + calls);
+    } else if (m.role === 'tool') {
+      lines.push('工具 ' + String(m.name || '') + '：' + String(m.content || '').slice(0, 500));
+    }
+  }
+  return lines.join('\n');
+}
+
+/** 选择上下文压缩的切口：保留尾部若干条，切口尽量落在 user 消息上（不拆散 tool 配对）。 */
+function chooseCompactionCut(messages, start) {
+  const len = Array.isArray(messages) ? messages.length : 0;
+  let cut = Math.max(start, len - COMPACT_KEEP_TAIL);
+  while (cut < len && messages[cut] && messages[cut].role !== 'user') cut++;
+  if (cut <= start || cut >= len) cut = Math.max(start, len - 4);
+  return cut;
+}
+
+/** 让模型把旧消息压成摘要；只带文本、无工具、带超时与取消联动。 */
+async function summarizeForContext(cfg, existingSummary, transcript, ctrl) {
+  const subCtrl = { aborted: false, req: null, timer: null };
+  if (ctrl && ctrl.abortHooks) {
+    const onAbort = () => abortController(subCtrl);
+    ctrl.abortHooks.add(onAbort);
+    try {
+      return await callModel(cfg,
+        [{ role: 'user', content: P.buildCompactionPrompt(existingSummary, transcript) }],
+        subCtrl, () => {}, { noTools: true, maxTokens: 800, noRetry: true });
+    } finally {
+      ctrl.abortHooks.delete(onAbort);
+      clearTimeout(subCtrl.timer);
+    }
+  }
+  try {
+    return await callModel(cfg,
+      [{ role: 'user', content: P.buildCompactionPrompt(existingSummary, transcript) }],
+      subCtrl, () => {}, { noTools: true, maxTokens: 800, noRetry: true });
+  } finally {
+    clearTimeout(subCtrl.timer);
+  }
+}
+
+/**
+ * 构造发给模型的完整消息列表（含上下文预算控制）：
+ *  - 从 compactedUpTo 之后取消息，按条数 40 裁剪并修复 tool 配对；
+ *  - 估算 token 超过 contextBudgetTokens 时，把更早的部分交给模型摘要并落盘，
+ *    摘要失败则按比例硬裁，保证请求可用；
+ *  - 摘要作为附加说明拼进 system prompt，不改动落盘的完整历史。
+ */
+async function prepareLlmMessages(cfg, session, ctrl, systemPrompt, includeReasoning, extraMessages) {
+  const budget = Number(cfg.contextBudgetTokens) || 24000;
+  const messages = Array.isArray(session.messages) ? session.messages : [];
+  const build = (rawSlice) => {
+    const repaired = repairToolPairing(rawSlice);
+    let sys = systemPrompt;
+    if (session.contextSummary) {
+      sys += '\n\n【此前对话摘要（由系统自动压缩，供衔接上下文）】\n' + String(session.contextSummary).slice(0, 4000);
+    }
+    const out = [{ role: 'system', content: sys }]
+      .concat(repaired.map((m) => toLlmMessage(m, includeReasoning)));
+    if (Array.isArray(extraMessages) && extraMessages.length) out.push(...extraMessages);
+    return out;
+  };
+
+  let start = Math.max(0, Math.min(messages.length, Number(session.compactedUpTo) || 0));
+  let slice = trimMessagesForModel(messages.slice(start));
+  let out = build(slice);
+  let est = P.estimateMessagesTokens(out);
+  if (est <= budget) return out;
+
+  // 超预算：尝试压缩更早的对话（每轮最多一次模型摘要调用）。
+  try {
+    const cut = chooseCompactionCut(messages, start);
+    if (cut > start) {
+      const r = await summarizeForContext(cfg, session.contextSummary, transcriptOf(messages.slice(start, cut)), ctrl);
+      const summary = String((r && r.content) || '').trim();
+      if (summary) {
+        session.contextSummary = summary;
+        session.compactedUpTo = cut;
+        saveSession(session);
+        start = cut;
+        slice = trimMessagesForModel(messages.slice(start));
+        out = build(slice);
+        est = P.estimateMessagesTokens(out);
+      }
+    }
+  } catch (e) {
+    if (e && e.code === 'ABORTED') throw e;
+    // 摘要失败（网络/余额等）：退回硬裁剪，不阻断本轮对话。
+  }
+
+  // 仍超预算：从当前切片头部丢弃整轮（切口落在 user 边界），
+  // 只影响本次请求，不改 compactedUpTo（避免把未摘要内容永久丢掉）。
+  let guard = 0;
+  while (est > budget && guard++ < 20 && slice.length > 2) {
+    let drop = Math.max(1, Math.ceil(slice.length * 0.4));
+    while (drop < slice.length && slice[drop] && slice[drop].role !== 'user') drop++;
+    if (drop >= slice.length) drop = Math.max(1, slice.length - 2);
+    slice = slice.slice(drop);
+    out = build(slice);
+    est = P.estimateMessagesTokens(out);
+  }
+  return out;
 }
 
 // ---------- 主进程 → 渲染层 ----------
@@ -855,6 +1033,61 @@ function requestApproval(ctrl, request, requestId) {
     ctrl.abortHooks.add(onAbort);
     timer = setTimeout(() => finish({ approved: false, reason: 'timeout' }), P.TOOL_APPROVAL_TIMEOUT_MS);
     emit(ctrl, Object.assign({}, request, { requestId }));
+  });
+}
+
+/**
+ * 这次工具调用是否还需要弹确认。
+ * 统一授权：用户在本任务里允许过一次之后，本次任务后续需要确认的工具调用
+ * 直接放行，连续执行，不再逐次打断。拒绝/超时/取消不会设置该标记。
+ * write_file 同一文件的复用键作为兜底：即使没有 blanket 标记，同一文件
+ * 分块写入也只需确认一次。
+ */
+function toolCallNeedsApproval(ctrl, name, args) {
+  if (!P.toolNeedsApproval(name)) return false;
+  if (ctrl && ctrl.taskApproved) return false;
+  const key = P.reusableApprovalKey(name, args);
+  if (key && ctrl && ctrl.approvedToolKeys && ctrl.approvedToolKeys.has(key)) return false;
+  return true;
+}
+
+/** 记录本次任务已获用户允许：后续工具调用统一放行，并记录可复用的具体键。 */
+function rememberApprovedToolCall(ctrl, name, args) {
+  if (!ctrl) return;
+  ctrl.taskApproved = true;
+  const key = P.reusableApprovalKey(name, args);
+  if (!key) return;
+  if (!ctrl.approvedToolKeys) ctrl.approvedToolKeys = new Set();
+  ctrl.approvedToolKeys.add(key);
+}
+
+/** MCP 工具是否声明了只读注解（readOnlyHint:true）→ 视为安全工具免确认。 */
+function mcpToolReadOnly(name) {
+  const info = M.parseMcpToolName(name);
+  if (!info) return false;
+  try {
+    const client = getMcpClient();
+    const srv = client && client.servers ? client.servers.get(info.serverId) : null;
+    const tools = srv && Array.isArray(srv.tools) ? srv.tools : [];
+    const t = tools.find((x) => x && x.name === info.toolName);
+    return !!(t && t.annotations && t.annotations.readOnlyHint === true);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 统一权限决策（P1）：结合权限模式、始终允许工具、任务级授权、
+ * 已允许键与 MCP 只读注解，返回 'allow' / 'ask' / 'deny'。
+ */
+function toolDecision(ctrl, cfg, name, args) {
+  const c = cfg || {};
+  return P.approvalDecision(name, args, {
+    permissionMode: c.permissionMode,
+    allowedTools: c.allowedTools,
+    taskApproved: !!(ctrl && ctrl.taskApproved),
+    approvedKeys: ctrl && ctrl.approvedToolKeys ? Array.from(ctrl.approvedToolKeys) : [],
+    mcpReadOnly: mcpToolReadOnly(name)
   });
 }
 
@@ -1192,11 +1425,17 @@ async function handleWebTurn(win, payload) {
     // 审批等待用的是 Set（requestApproval 里是 .add / .delete）：
     // 建成 Map 会在第一次弹确认卡片时直接抛「ctrl.approvals.add is not a function」。
     approvals: new Set(),
-    abortHooks: new Set()
+    abortHooks: new Set(),
+    approvedToolKeys: new Set(),
+    // 网页端一轮工具调用对应一次 webTurn；渲染层在整段任务里记住是否已统一授权，
+    // 下一次 webTurn 把 taskApproved 传回来，保证连续执行不重复确认。
+    taskApproved: !!p.taskApproved
   };
   // 登记到 activeRequests：点「停止」或退出时才能把正在等待的确认立刻取消，
   // 否则会一直挂到审批超时。
   activeRequests.set(requestId, ctrl);
+  ctrl.requestId = requestId;
+  const cfg = loadConfig();
   const results = [];
   try {
     for (const call of calls) {
@@ -1207,41 +1446,59 @@ async function handleWebTurn(win, payload) {
         toolResult = { ok: false, error: checked.error };
       } else {
         let approval = { approved: true };
-        if (P.toolNeedsApproval(call.name)) {
-          const request = P.makeApprovalRequest(requestId, 'web_' + Date.now().toString(36), call.name, checked.args);
-          approval = await requestApproval(ctrl, request, requestId);
-          emit(ctrl, {
-            type: 'approval-result', requestId, token: request.token,
-            approved: !!approval.approved, reason: approval.reason || ''
-          });
-        }
-        if (!approval.approved) {
-          const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
-            : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
-          toolResult = { ok: false, error: why };
+        const decision = toolDecision(ctrl, cfg, call.name, checked.args);
+        if (decision === 'deny') {
+          toolResult = { ok: false, error: '当前为只读权限模式，已禁止执行有副作用的工具：' + call.name };
         } else {
-          try {
-            toolResult = await executeTool(call.name, checked.args, ctrl);
-          } catch (e) {
-            toolResult = { ok: false, error: (e && e.message) || String(e) };
+          if (decision === 'ask') {
+            const request = P.makeApprovalRequest(requestId, 'web_' + Date.now().toString(36), call.name, checked.args);
+            approval = await requestApproval(ctrl, request, requestId);
+            emit(ctrl, {
+              type: 'approval-result', requestId, token: request.token,
+              approved: !!approval.approved, reason: approval.reason || ''
+            });
+            if (approval.approved) rememberApprovedToolCall(ctrl, call.name, checked.args);
+          }
+          if (!approval.approved) {
+            const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
+              : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
+            toolResult = { ok: false, error: why };
+          } else {
+            try {
+              toolResult = await executeTool(call.name, checked.args, ctrl);
+            } catch (e) {
+              toolResult = { ok: false, error: (e && e.message) || String(e) };
+            }
           }
         }
+      }
+      // 图片数据不随结果回传网页端（网页端无法看图，且 base64 会撑爆文本协议）。
+      if (toolResult && Array.isArray(toolResult.images)) delete toolResult.images;
+      if (checked.ok) appendAudit(requestId, call.name, checked.args, toolResult);
+      if (call.name === 'todo_write' && toolResult && toolResult.ok) {
+        emit(ctrl, { type: 'todos', requestId, todos: toolResult.todos || [] });
       }
       const detail = toolResult.ok
         ? (call.name === 'read_current_page'
           ? P.truncateText(toolResult.pageText || toolResult.selection || '', 60)
           : '已执行')
         : (toolResult.error || '执行失败');
+      const action = checked.ok ? P.describeToolAction(call.name, checked.args) : null;
       emit(ctrl, {
         type: 'tool', requestId, name: call.name, ok: !!toolResult.ok, detail,
+        fullDetail: toolEventFullDetail(call.name, toolResult),
+        actionTitle: action ? action.title : '',
+        actionDetail: action ? action.detail : '',
         artifact: artifactPathOf(call.name, toolResult)
       });
-      results.push({ name: call.name, ok: !!toolResult.ok, content: toolResult });
+      const capped = P.capToolResultForModel(toolResult, MAX_TOOL_RESULT_CHARS);
+      results.push({ name: call.name, ok: !!toolResult.ok, content: capped.text });
     }
     return {
       ok: true,
       final: false,
       aborted: !!ctrl.aborted,
+      taskApproved: !!ctrl.taskApproved,
       results,
       text: P.formatWebToolResults(results)
     };
@@ -1300,7 +1557,7 @@ function bookNotReadyText(status) {
 // ---------- 工具白名单执行 ----------
 
 /** 会生成文件的工具：只有它们的成功结果才在对话里列为「可查看产物」。 */
-const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip', 'capture_window']);
+const ARTIFACT_TOOLS = new Set(['write_file', 'edit_file', 'save_text_clip', 'capture_window', 'screenshot_tab', 'screenshot_element']);
 
 /** 从工具结果里取产物路径（与 agent-artifacts.js 的字段口径保持一致）。 */
 function artifactPathOf(name, result) {
@@ -1313,7 +1570,24 @@ function artifactPathOf(name, result) {
   return '';
 }
 
+/**
+ * 工具事件里给「折叠详情」用的完整结果文本（对话行默认只显示一行摘要）。
+ * 控制长度，避免把超大页面正文/文件内容整段推给渲染层。
+ */
+const TOOL_DETAIL_UI_MAX = 4000;
+function toolEventFullDetail(name, result) {
+  if (!result || typeof result !== 'object') return '';
+  if (!result.ok) return String(result.error || '执行失败');
+  const primary = (name === 'read_tab' && typeof result.text === 'string' && result.text) ||
+    result.note || result.opened ||
+    (typeof result.text === 'string' && result.text) ||
+    (name === 'read_current_page' ? (result.pageText || result.selection || '') : '') ||
+    result.path || result.file || result.selection || '';
+  return P.truncateText(String(primary || '已执行'), TOOL_DETAIL_UI_MAX);
+}
+
 async function executeTool(name, args, ctrl) {
+  const cfg = loadConfig();
   if (name === 'read_current_page') {
     const ctx = await requestRendererContext(ctrl.win, ctrl);
     if (ctx.error) return { ok: false, error: ctx.error };
@@ -1487,6 +1761,33 @@ async function executeTool(name, args, ctrl) {
     return requestRendererSearch(ctrl, args.query, args.kind);
   }
   if (name === 'open_tab') {
+    // 本地文件/PDF 目标：在对应平台解析成阅读器/转换页 URL，PDF 可带 #page=N。
+    if (args.localPath) {
+      const filePath = path.resolve(String(args.localPath));
+      let st = null;
+      try { st = fs.statSync(filePath); } catch (_) { /* 不存在走统一错误 */ }
+      if (!st || !st.isFile()) {
+        return { ok: false, error: '文件不存在或不可读：' + filePath };
+      }
+      const resolved = LOCALFILE.resolveLocalPathToTab(filePath);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      let url = resolved.url;
+      const page = Math.max(0, Math.floor(Number(args.page) || 0));
+      if (page > 0) {
+        if (!/\.pdf$/i.test(filePath)) return { ok: false, error: 'page 参数仅支持本地 PDF 文件' };
+        url = String(url).split('#')[0] + '#page=' + page;
+      }
+      const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', {
+        url, mode: 'page', name: resolved.name
+      });
+      return sent
+        ? {
+          ok: true,
+          opened: url,
+          note: '已在新标签页打开：' + resolved.name + (page > 0 ? '（第 ' + page + ' 页）' : '')
+        }
+        : { ok: false, error: '无法打开新标签（窗口已关闭）' };
+    }
     const url = args.url;
     // 同地址已开着则直接切过去，避免重复开标签；mode 保留 page 供旧渲染端兼容。
     const sent = sendToRenderer(ctrl.win, 'mb-agent-open-tab', { url, mode: 'page' });
@@ -1515,8 +1816,27 @@ async function executeTool(name, args, ctrl) {
     return requestRendererDocCommand(ctrl, args);
   }
   if (name === 'web_interact') {
-    // 用户选择完全取消限制：不检查开关/白名单/URL，直接把模型生成的代码下发执行。
-    // requestRendererDocCommand 仍带中止钩子（用户点「停止」能立即返回）。
+    // 域名白名单模式（webInteractMode='allowlist'）时校验当前标签 host；
+    // 默认 open 保持既有行为（用户已选择完全取消限制）。两种情况都写审计。
+    if (cfg.webInteractMode === 'allowlist') {
+      const ctx = await requestRendererContext(ctrl.win, ctrl);
+      if (ctx.error) return { ok: false, error: ctx.error };
+      // allowlist 模式本身即代表启用白名单校验（不再依赖旧的 webInteractEnabled 开关）；
+      // 白名单为空时 isWebInteractHostAllowed 按 fail-closed 返回 false。
+      const allowed = P.isWebInteractHostAllowed(
+        String(ctx.url || ''),
+        Array.isArray(cfg.webInteractDomains) ? cfg.webInteractDomains : [],
+        true
+      );
+      if (!allowed) {
+        return {
+          ok: false,
+          error: '当前网址不在网页交互白名单内（请在高级设置里确认「网页交互」为白名单模式并填写「交互域名」：' +
+            String(ctx.url || '').slice(0, 120) + '）'
+        };
+      }
+    }
+    // requestRendererDocCommand 带中止钩子（用户点「停止」能立即返回）。
     // 单独放宽到 60 秒：逐屏采集脚本常含多次滚动+等待，10 秒会被掐断。
     return requestRendererDocCommand(ctrl, {
       action: 'web_interact',
@@ -1546,21 +1866,129 @@ async function executeTool(name, args, ctrl) {
     // 宿主的 capturePage() 截的是整窗合成画面，<webview> 的网页画面已包含在内。
     const win = ctrl && ctrl.win;
     if (!win) return { ok: false, error: '窗口已关闭，无法截图' };
-    return CAPTURE.captureAppWindow(win, { workspaceRoot: workspaceRoot(loadConfig()) });
+    const r = await CAPTURE.captureAppWindow(win, { workspaceRoot: workspaceRoot(cfg) });
+    if (r.ok && r.file) attachImageFromFile(r, r.file, 'image/png', cfg);
+    return r;
+  }
+  if (name === 'screenshot_tab' || name === 'screenshot_element') {
+    const request = { action: name };
+    if (args.note) request.note = args.note;
+    if (name === 'screenshot_element') request.selector = args.selector;
+    const r = await requestRendererDocCommand(ctrl, request, 15000);
+    if (!r || !r.ok) return r || { ok: false, error: '截图失败' };
+    const checked = dataUrlToPng(r.dataUrl);
+    if (!checked.ok) return checked;
+    const saved = CAPTURE.savePngBuffer(workspaceRoot(cfg), checked.buffer, {});
+    if (!saved.ok) return saved;
+    const out = {
+      ok: true,
+      path: saved.path,
+      file: saved.file,
+      bytes: saved.bytes,
+      width: Number(r.width) || 0,
+      height: Number(r.height) || 0,
+      title: String(r.title || '').slice(0, 200),
+      note: (name === 'screenshot_tab' ? '已截取当前标签页画面' : '已截取元素画面（' + String(args.selector || '').slice(0, 80) + '）') +
+        '，PNG 已保存：' + saved.file
+    };
+    if (P.visionEnabled(cfg)) out.images = [{ mime: 'image/png', base64: checked.base64 }];
+    else out.note += '（当前模型未启用视觉输入，仅返回文件路径）';
+    return out;
+  }
+  if (name === 'view_image') {
+    const r = TOOLS.readImage(workspaceRoot(cfg), args.path);
+    if (!r.ok) return r;
+    const out = {
+      ok: true,
+      path: r.path,
+      bytes: r.bytes,
+      mime: r.mime,
+      note: '已读取图片：' + r.path + '（' + r.mime + '，' + r.bytes + ' 字节）'
+    };
+    if (P.visionEnabled(cfg)) out.images = [{ mime: r.mime, base64: r.base64 }];
+    else out.note = '当前模型未启用视觉输入（仅返回文件信息）：' + r.path;
+    return out;
+  }
+  if (name === 'list_tabs' || name === 'read_tab' || name === 'dom_snapshot' || name === 'network_log') {
+    const request = Object.assign({ action: name }, args || {});
+    const timeout = name === 'read_tab' || name === 'dom_snapshot' ? 15000 : 8000;
+    return requestRendererDocCommand(ctrl, request, timeout);
   }
   if (name === 'save_text_clip') {
     return saveTextClip(args);
   }
+  if (name === 'todo_write') {
+    const todos = Array.isArray(args.todos) ? args.todos : [];
+    const done = todos.filter((t) => t && t.status === 'completed').length;
+    return { ok: true, todos, note: '已更新任务清单：共 ' + todos.length + ' 项，已完成 ' + done + ' 项' };
+  }
+  if (name === 'load_skill') {
+    // 只允许加载当前生效的技能：与 buildSystemPrompt 同一口径
+    // （角色声明了技能就只看角色技能，否则看全局启用项），不能靠猜 id 读未启用技能。
+    const role = (Array.isArray(cfg.roles) ? cfg.roles : []).find((r) => r && r.id === cfg.activeRole);
+    const skillIds = role && Array.isArray(role.skills) && role.skills.length
+      ? role.skills
+      : (Array.isArray(cfg.enabledSkills) ? cfg.enabledSkills : []);
+    const skill = TOOLS.loadSkills(app.getPath('userData'), skillIds).find((s) => s && s.id === args.id);
+    if (!skill) return { ok: false, error: '技能不存在或未启用：' + args.id };
+    return {
+      ok: true,
+      id: skill.id,
+      name: skill.name,
+      description: skill.description || '',
+      text: skill.body,
+      note: '已加载技能说明：' + skill.name
+    };
+  }
   // 三期：本地文件工具（相对工作区路径，写入已由审批链拦过）
-  if (name === 'list_dir') return TOOLS.listDir(workspaceRoot(loadConfig()), args.path);
-  if (name === 'read_file') return TOOLS.readFile(workspaceRoot(loadConfig()), args.path);
-  if (name === 'write_file') return TOOLS.writeFile(workspaceRoot(loadConfig()), args.path, args.content);
+  if (name === 'list_dir') return TOOLS.listDir(workspaceRoot(cfg), args.path);
+  if (name === 'read_file') {
+    return TOOLS.readFile(workspaceRoot(cfg), args.path, { offset: args.offset, limit: args.limit });
+  }
+  if (name === 'write_file') return TOOLS.writeFile(workspaceRoot(cfg), args.path, args.content);
+  if (name === 'edit_file') {
+    return TOOLS.editFile(workspaceRoot(cfg), args.path, args.old_string, args.new_string, !!args.replace_all);
+  }
+  if (name === 'grep_workspace') {
+    return TOOLS.grepWorkspace(workspaceRoot(cfg), {
+      query: args.query, path: args.path, regex: !!args.regex, limit: args.limit
+    });
+  }
   // 三期：MCP 动态工具（工具名 mcp__<server>__<tool>）
   const mcpInfo = M.parseMcpToolName(name);
   if (mcpInfo) {
     return getMcpClient().callTool(mcpInfo.serverId, mcpInfo.toolName, args);
   }
   return { ok: false, error: '未实现的工具：' + name };
+}
+
+/** 给工具结果挂上回传给视觉模型的图片（不影响 JSON 序列化：发送前会剥离 images）。 */
+function attachImageFromFile(result, filePath, mime, cfg) {
+  if (!result || !result.ok) return result;
+  if (!P.visionEnabled(cfg)) {
+    result.note = (result.note ? result.note + '；' : '') + '当前模型未启用视觉输入，仅返回文件路径';
+    return result;
+  }
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size > 5 * 1024 * 1024) return result;
+    result.images = [{ mime: mime || 'image/png', base64: fs.readFileSync(filePath).toString('base64') }];
+  } catch (_) { /* 读图失败只影响看图，不影响工具结果 */ }
+  return result;
+}
+
+/** 校验渲染层回传的 dataUrl 并解出 PNG buffer。 */
+function dataUrlToPng(dataUrl) {
+  const m = /^data:image\/png;base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
+  if (!m) return { ok: false, error: '截图结果不是有效的 PNG dataUrl' };
+  let buffer;
+  try { buffer = Buffer.from(m[1].replace(/\s+/g, ''), 'base64'); } catch (_) {
+    return { ok: false, error: '截图数据解码失败' };
+  }
+  if (!buffer.length || buffer.length > 20 * 1024 * 1024) {
+    return { ok: false, error: '截图数据为空或超过 20MB 上限' };
+  }
+  return { ok: true, buffer, base64: m[1].replace(/\s+/g, '') };
 }
 
 // ---------- 流式模型调用 ----------
@@ -1571,54 +1999,78 @@ function abortError() {
   return e;
 }
 
+/** 合并多段/多次调用返回的 usage（OpenAI 兼容字段名）。 */
+function mergeUsage(acc, u) {
+  const a = acc || { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  if (!u || typeof u !== 'object') return a;
+  const p = Number(u.prompt_tokens) || 0;
+  const c = Number(u.completion_tokens) || 0;
+  const t = Number(u.total_tokens) || (p + c);
+  return {
+    promptTokens: a.promptTokens + p,
+    completionTokens: a.completionTokens + c,
+    totalTokens: a.totalTokens + t
+  };
+}
+
 /**
- * @param opts 可选：{ tools, model, systemPrompt }。
+ * @param opts 可选：{ tools, model, systemPrompt, noTools, noRetry, onReasoning, onRetry }。
  *   delegate 子调用会用不同 systemPrompt 与空 tools，避免子智能体再嵌套工具循环。
+ *
+ * P0 增强：
+ *  - 429/5xx/网络错误/未收到数据即超时：指数退避重试（最多 3 次），已收到部分流后不重试；
+ *  - 透传 reasoning_content（推理模型）；
+ *  - 统计 usage 返回给调用方（会话级累计展示）。
  */
 function callModel(cfg, messages, ctrl, onDelta, opts) {
-  return new Promise((resolve, reject) => {
-    const o = opts || {};
-    const url = String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions';
-    const headers = { 'content-type': 'application/json' };
-    if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
-    let body;
-    try {
-      const payload = {
-        model: o.model || cfg.model,
-        messages: o.systemPrompt
-          ? [{ role: 'system', content: o.systemPrompt }].concat(messages)
-          : messages,
-        stream: true,
-        temperature: cfg.temperature,
-        // 调用方可传 o.maxTokens 收紧单次上限（翻译/摘要按内容长度定），缺省用全局配置。
-        // 旧实现忽略 o.maxTokens：划词翻译/书籍摘要的 intended 上限全部失效，
-        // 实际按全局 maxTokens 走——成本与延迟失控，全局配得过小时还会意外截断。
-        max_tokens: o.maxTokens || cfg.maxTokens
-      };
-      // 划词翻译等轻量单次调用传 noTools:true，完全不带 tools 字段
-      // （部分 OpenAI 兼容端点不接受 tools: []），也不注入默认工具集。
-      if (!o.noTools) {
-        payload.tools = o.tools || P.TOOL_DEFINITIONS;
-        payload.tool_choice = 'auto';
-      }
-      body = JSON.stringify(payload);
-    } catch (e) {
-      reject(e);
-      return;
+  const o = opts || {};
+  const url = String(cfg.baseUrl).replace(/\/+$/, '') + '/chat/completions';
+  const headers = { 'content-type': 'application/json' };
+  if (cfg.apiKey) headers.authorization = 'Bearer ' + cfg.apiKey;
+  let body;
+  try {
+    const payload = {
+      model: o.model || cfg.model,
+      messages: o.systemPrompt
+        ? [{ role: 'system', content: o.systemPrompt }].concat(messages)
+        : messages,
+      stream: true,
+      temperature: cfg.temperature,
+      // 调用方可传 o.maxTokens 收紧单次上限（翻译/摘要按内容长度定），缺省用全局配置。
+      // 旧实现忽略 o.maxTokens：划词翻译/书籍摘要的 intended 上限全部失效，
+      // 实际按全局 maxTokens 走——成本与延迟失控，全局配得过小时还会意外截断。
+      max_tokens: o.maxTokens || cfg.maxTokens
+    };
+    // 划词翻译等轻量单次调用传 noTools:true，完全不带 tools 字段
+    // （部分 OpenAI 兼容端点不接受 tools: []），也不注入默认工具集。
+    if (!o.noTools) {
+      payload.tools = o.tools || P.TOOL_DEFINITIONS;
+      payload.tool_choice = 'auto';
     }
+    body = JSON.stringify(payload);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  const maxAttempts = o.noRetry ? 1 : 3;
 
+  const attemptOnce = () => new Promise((resolve, reject) => {
     let req;
     try {
       req = net.request({ url, method: 'POST', headers });
     } catch (e) {
-      reject(new Error('请求构造失败：' + ((e && e.message) || String(e))));
+      const err = new Error('请求构造失败：' + ((e && e.message) || String(e)));
+      err.retryable = true;
+      reject(err);
       return;
     }
     ctrl.req = req;
     let settled = false;
     let buffer = '';
     let content = '';
+    let reasoning = '';
     let toolAcc = {};
+    let usage = null;
+    let gotAnyData = false;
     const fail = (e) => {
       if (settled) return;
       settled = true;
@@ -1629,27 +2081,42 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
       if (settled) return;
       settled = true;
       clearTimeout(ctrl.timer);
-      resolve({ content, toolCalls: P.finalizeToolCalls(toolAcc) });
+      resolve({ content, reasoning, toolCalls: P.finalizeToolCalls(toolAcc), usage });
     };
     const armTimer = () => {
       clearTimeout(ctrl.timer);
       ctrl.timer = setTimeout(() => {
         if (ctrl.aborted) return;
+        const err = new Error('模型响应超时（' + (STREAM_TIMEOUT_MS / 1000) + ' 秒无新数据）');
+        err.retryable = !gotAnyData;
+        fail(err);
         try { req.abort(); } catch (_) { /* ignore */ }
-        fail(new Error('模型响应超时（' + (STREAM_TIMEOUT_MS / 1000) + ' 秒无新数据）'));
       }, STREAM_TIMEOUT_MS);
     };
     armTimer();
 
     req.on('response', (res) => {
-      if (res.statusCode < 200 || res.statusCode >= 300) {
+      const status = res.statusCode;
+      if (status < 200 || status >= 300) {
         let err = '';
         res.on('data', (c) => {
           err += c.toString('utf8');
           if (err.length > 4000) err = err.slice(0, 4000);
         });
-        res.on('end', () => fail(new Error('接口返回 HTTP ' + res.statusCode + '：' + err.slice(0, 500))));
-        res.on('error', fail);
+        res.on('end', () => {
+          const e = new Error('接口返回 HTTP ' + status + '：' + err.slice(0, 500));
+          e.statusCode = status;
+          e.retryable = P.isRetryableHttpStatus(status);
+          try {
+            e.retryAfter = res.headers && (res.headers['retry-after'] || res.headers['Retry-After']);
+          } catch (_) { /* ignore */ }
+          fail(e);
+        });
+        res.on('error', (e2) => {
+          const e = new Error('读取响应失败：' + ((e2 && e2.message) || String(e2)));
+          e.retryable = !gotAnyData;
+          fail(e);
+        });
         return;
       }
       res.on('data', (chunk) => {
@@ -1659,6 +2126,14 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
         for (const ev of parsed.events) {
           const d = P.eventToDelta(ev);
           if (!d) continue;
+          gotAnyData = true;
+          if (d.usage) usage = mergeUsage(usage, d.usage);
+          if (d.reasoning) {
+            reasoning += d.reasoning;
+            if (typeof o.onReasoning === 'function') {
+              try { o.onReasoning(d.reasoning); } catch (_) { /* ignore */ }
+            }
+          }
           if (d.done) {
             finish();
             return;
@@ -1671,13 +2146,44 @@ function callModel(cfg, messages, ctrl, onDelta, opts) {
         }
       });
       res.on('end', () => finish());
-      res.on('error', (e) => fail(new Error('读取响应失败：' + ((e && e.message) || String(e)))));
+      res.on('error', (e) => {
+        const err = new Error('读取响应失败：' + ((e && e.message) || String(e)));
+        err.retryable = !gotAnyData;
+        fail(err);
+      });
     });
-    req.on('error', (e) => fail(new Error('网络请求失败：' + ((e && e.message) || String(e)))));
-    req.on('abort', () => fail(abortError()));
+    req.on('error', (e) => {
+      const err = new Error('网络请求失败：' + ((e && e.message) || String(e)));
+      err.retryable = !gotAnyData;
+      fail(err);
+    });
+    req.on('abort', () => {
+      if (ctrl.aborted) { fail(abortError()); return; }
+      const err = new Error('请求已中断');
+      err.retryable = !gotAnyData;
+      fail(err);
+    });
     req.write(body);
     req.end();
   });
+
+  return (async () => {
+    let attempt = 0;
+    for (;;) {
+      if (ctrl && ctrl.aborted) throw abortError();
+      try {
+        return await attemptOnce();
+      } catch (e) {
+        if (!e || e.code === 'ABORTED' || !e.retryable || attempt >= maxAttempts - 1) throw e;
+        const delay = P.retryDelayMs(attempt, e.retryAfter);
+        attempt++;
+        if (typeof o.onRetry === 'function') {
+          try { o.onRetry(attempt, e, delay); } catch (_) { /* ignore */ }
+        }
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  })();
 }
 
 /**
@@ -1746,9 +2252,16 @@ async function summarizeBookText(text, kind) {
 // 把轻量摘要函数注入 book-summary（函数声明已提升，可安全放在模块顶层）。
 SUMMARY.setDeps({ bookIndex: BOOK, summarize: summarizeBookText });
 
+// 子智能体可用的只读工具子集（不能写文件、不能确认类副作用、不能嵌套委派）。
+const DELEGATE_TOOL_NAMES = new Set([
+  'read_current_page', 'search_book', 'read_book_pages', 'book_outline', 'book_digest', 'book_summary',
+  'search_web', 'list_dir', 'read_file', 'list_tabs', 'read_tab', 'dom_snapshot', 'network_log',
+  'grep_workspace', 'load_skill'
+]);
+
 /**
- * delegate_to_agent：把子任务交给指定角色，用独立 system prompt 跑一次非流式最小调用。
- * 子调用不携带任何工具，且每次 runAgentLoop 最多 MAX_DELEGATE_CALLS 次，防止嵌套爆炸。
+ * delegate_to_agent：把子任务交给指定角色，用独立 system prompt + 只读工具子集
+ * 跑一个小型工具循环（最多 4 轮）。每次 runAgentLoop 最多 MAX_DELEGATE_CALLS 次。
  */
 async function runDelegate(cfg, roleId, task, ctrl, requestId) {
   const role = (Array.isArray(cfg.roles) ? cfg.roles : []).find((r) => r && r.id === roleId);
@@ -1759,67 +2272,156 @@ async function runDelegate(cfg, roleId, task, ctrl, requestId) {
   ctrl.delegateCount = (ctrl.delegateCount || 0) + 1;
   emit(ctrl, { type: 'status', requestId, phase: 'delegate', role: role.name });
   const skills = loadedSkills(cfg).filter((s) => role.skills && role.skills.includes(s.id));
-  const system = '【角色：' + String(role.name || role.id) + '】\n' + role.systemPrompt +
-    SKILL.buildSkillsPrompt(skills) +
-    '\n\n这是主智能体委派的子任务。请直接给出结论，不要调用任何工具，不要重复寒暄。';
-  const subCtrl = { aborted: false, req: null, timer: null };
+  // 子智能体没有渐进加载的上下文，直接把角色技能的完整正文附上。
+  const skillsText = skills.length
+    ? '\n\n' + skills.map((s) => '【技能：' + String(s.name || s.id) + '】\n' + s.body).join('\n\n---\n\n')
+    : '';
+  const system = '【角色：' + String(role.name || role.id) + '】\n' + role.systemPrompt + skillsText +
+    '\n\n这是主智能体委派的子任务。你可以调用只读工具（读页面/读文件/搜索/查标签等）获取信息，' +
+    '但不能修改文件、不能操作网页交互或再委派。拿到足够信息后直接给出结论，不要重复寒暄。';
+  const tools = P.TOOL_DEFINITIONS.filter((t) => t && t.function && DELEGATE_TOOL_NAMES.has(t.function.name));
+  const subCtrl = {
+    win: ctrl && ctrl.win, aborted: false, req: null, timer: null,
+    approvals: new Set(), abortHooks: new Set(), approvedToolKeys: new Set()
+  };
   // 主请求取消时，子调用也要中断（复用 abort 钩子集）。
   if (!ctrl.abortHooks) ctrl.abortHooks = new Set();
   const onAbort = () => abortController(subCtrl);
   ctrl.abortHooks.add(onAbort);
-  // 子调用自带超时上限：超时就中断这次子请求并如实报错，不让整轮对话挂死。
-  let timeoutTimer = null;
-  const timeout = new Promise((resolve) => {
-    timeoutTimer = setTimeout(() => {
-      abortController(subCtrl);
-      resolve({
-        ok: false,
-        error: '子智能体调用超时（' + Math.round(DELEGATE_TIMEOUT_MS / 1000) + ' 秒）'
-      });
-    }, DELEGATE_TIMEOUT_MS);
-  });
+  // 子调用整体超时上限：到点中断子请求并如实报错，不让整轮对话挂死。
+  let timedOut = false;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    abortController(subCtrl);
+  }, DELEGATE_TIMEOUT_MS);
   try {
-    const r = await Promise.race([
-      callModel(cfg, [{ role: 'user', content: String(task).slice(0, 20000) }],
-        subCtrl, () => {}, { tools: [], systemPrompt: system }),
-      timeout
-    ]);
-    if (!r || r.ok === false) {
-      return { ok: false, error: (r && r.error) || '子智能体调用失败' };
+    const messages = [{ role: 'user', content: String(task).slice(0, 20000) }];
+    let lastText = '';
+    for (let round = 0; round < 4; round++) {
+      if (subCtrl.aborted) throw abortError();
+      const r = await callModel(cfg, messages, subCtrl, () => {}, { tools, systemPrompt: system });
+      lastText = String((r && r.content) || '');
+      if (!r || !r.toolCalls || !r.toolCalls.length) {
+        return { ok: true, role: String(role.name || role.id), text: lastText };
+      }
+      const assistantMsg = {
+        role: 'assistant', content: r.content || '', tool_calls: r.toolCalls
+      };
+      if (r.reasoning) assistantMsg.reasoning_content = r.reasoning;
+      messages.push(assistantMsg);
+      for (const call of r.toolCalls) {
+        const name = call && call.function && call.function.name;
+        const checked = P.parseToolArguments(name, call && call.function ? call.function.arguments : '{}');
+        let tr;
+        if (!checked.ok) {
+          tr = { ok: false, error: checked.error };
+        } else if (!DELEGATE_TOOL_NAMES.has(name)) {
+          tr = { ok: false, error: '子智能体只能调用只读工具：' + name };
+        } else {
+          try {
+            tr = await executeTool(name, checked.args, subCtrl);
+          } catch (e) {
+            tr = { ok: false, error: (e && e.message) || String(e) };
+          }
+        }
+        if (tr && Array.isArray(tr.images)) delete tr.images;
+        const capped = P.capToolResultForModel(tr, MAX_TOOL_RESULT_CHARS);
+        messages.push({ role: 'tool', tool_call_id: call.id, content: capped.text });
+      }
     }
-    return { ok: true, role: String(role.name || role.id), text: r.content || '' };
+    // 4 轮内没收敛：要求模型基于已有信息给出结论（不再带工具）。
+    const final = await callModel(cfg, messages.concat([
+      { role: 'user', content: '请基于已获取的信息直接给出结论，不要再调用工具。' }
+    ]), subCtrl, () => {}, { noTools: true, systemPrompt: system });
+    return { ok: true, role: String(role.name || role.id), text: String((final && final.content) || lastText) };
   } catch (e) {
+    if (timedOut) {
+      return { ok: false, error: '子智能体调用超时（' + Math.round(DELEGATE_TIMEOUT_MS / 1000) + ' 秒）' };
+    }
+    if (e && e.code === 'ABORTED') return { ok: false, error: '子智能体调用已取消' };
     return { ok: false, error: '子智能体调用失败：' + ((e && e.message) || String(e)) };
   } finally {
     ctrl.abortHooks.delete(onAbort);
     clearTimeout(subCtrl.timer);
     clearTimeout(timeoutTimer);
+    abortController(subCtrl);
   }
 }
+
+// 同一轮多个工具调用可并行执行的只读工具集合（互不依赖、无副作用、不改页面状态）。
+const PARALLEL_SAFE_TOOLS = new Set([
+  'read_current_page', 'search_book', 'read_book_pages', 'book_outline', 'book_digest', 'book_summary',
+  'search_web', 'list_dir', 'read_file', 'list_tabs', 'read_tab', 'dom_snapshot', 'network_log',
+  'view_image', 'grep_workspace', 'load_skill'
+]);
 
 async function runAgentLoop(cfg, session, ctrl, requestId) {
   // 技能正文挂在这份副本上，不要写回 cfg —— cfg 就是 loadConfig() 的缓存对象，
   // 写回去会被 saveConfig 一起落盘（配置文件会越滚越大）。
   const promptCfg = Object.assign({}, cfg, { loadedSkills: loadedSkills(cfg) });
   const systemPrompt = P.buildSystemPrompt(promptCfg);
-  // repairToolPairing：发送前自愈——上一次「停止」/崩溃留下的悬空
-  // assistant(tool_calls)、裁剪产生的孤儿 tool 消息都会让 OpenAI 兼容接口
-  // 整请求 400，且不修的话该会话之后每次提问都失败（只能删会话）。
-  // 只在发给模型时裁剪副本，落盘历史保持完整（超长会话 UI 侧按需加载更早消息）。
-  const llmMessages = [{ role: 'system', content: systemPrompt }]
-    .concat(repairToolPairing(trimMessagesForModel(session.messages)).map(toLlmMessage));
   const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
+  const includeReasoning = shouldPassReasoning(cfg);
   ctrl.delegateCount = 0;
+  ctrl.requestId = requestId;
+  ctrl.usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, calls: 0 };
+  let pendingImages = [];
+
+  const addUsage = (u) => {
+    if (!u) return;
+    const cur = ctrl.usage;
+    ctrl.usage = {
+      promptTokens: cur.promptTokens + (Number(u.promptTokens) || 0),
+      completionTokens: cur.completionTokens + (Number(u.completionTokens) || 0),
+      totalTokens: cur.totalTokens + (Number(u.totalTokens) || 0),
+      calls: cur.calls + 1
+    };
+    const prev = (session.usage && typeof session.usage === 'object')
+      ? session.usage
+      : { promptTokens: 0, completionTokens: 0, totalTokens: 0, calls: 0 };
+    session.usage = {
+      promptTokens: (Number(prev.promptTokens) || 0) + (Number(u.promptTokens) || 0),
+      completionTokens: (Number(prev.completionTokens) || 0) + (Number(u.completionTokens) || 0),
+      totalTokens: (Number(prev.totalTokens) || 0) + (Number(u.totalTokens) || 0),
+      calls: (Number(prev.calls) || 0) + 1
+    };
+    emit(ctrl, { type: 'usage', requestId, usage: session.usage, round: ctrl.usage });
+  };
 
   for (let round = 0; round < P.MAX_TOOL_ROUNDS; round++) {
     if (ctrl.aborted) throw abortError();
+    // 上一轮工具产生的图片：作为额外的 user 图片消息带给视觉模型（不落盘到会话历史）。
+    const extra = [];
+    if (pendingImages.length && P.visionEnabled(cfg)) {
+      const parts = [{ type: 'text', text: '以下是上一步工具返回的图片，请结合图片内容继续：' }];
+      for (const img of pendingImages.slice(0, MAX_IMAGES_PER_ROUND)) {
+        if (!img || !img.base64) continue;
+        parts.push({ type: 'image_url', image_url: { url: 'data:' + (img.mime || 'image/png') + ';base64,' + img.base64 } });
+      }
+      extra.push({ role: 'user', content: parts });
+    }
+    pendingImages = [];
+
+    const llmMessages = await prepareLlmMessages(cfg, session, ctrl, systemPrompt, includeReasoning, extra);
     const result = await callModel(cfg, llmMessages, ctrl, (delta) => {
       emit(ctrl, { type: 'delta', requestId, text: delta });
-    }, { tools });
+    }, {
+      tools,
+      onReasoning: (text) => emit(ctrl, { type: 'reasoning', requestId, text }),
+      onRetry: (attempt, err, delay) => emit(ctrl, {
+        type: 'status', requestId, phase: 'retry', attempt,
+        message: '模型请求失败（' + ((err && err.message) || String(err)).slice(0, 120) + '），' +
+          Math.max(1, Math.round(delay / 1000)) + ' 秒后第 ' + attempt + ' 次重试…'
+      })
+    });
+    addUsage(result.usage);
 
     if (!result.toolCalls.length) {
       const finalText = result.content || '';
-      session.messages.push({ role: 'assistant', content: finalText, at: Date.now() });
+      const finalMsg = { role: 'assistant', content: finalText, at: Date.now() };
+      if (result.reasoning) finalMsg.reasoning = result.reasoning;
+      session.messages.push(finalMsg);
+      saveSession(session);
       return finalText;
     }
 
@@ -1829,48 +2431,101 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
       toolCalls: result.toolCalls,
       at: Date.now()
     };
+    if (result.reasoning) assistantMsg.reasoning = result.reasoning;
     session.messages.push(assistantMsg);
-    llmMessages.push(toLlmMessage(assistantMsg));
 
-    for (const call of result.toolCalls) {
-      if (ctrl.aborted) throw abortError();
-      const name = call.function.name;
-      const checked = P.parseToolArguments(name, call.function.arguments);
-      let toolResult;
-      if (!checked.ok) {
-        toolResult = { ok: false, error: checked.error };
-      } else {
-        // 有副作用的工具先等用户确认；拒绝/超时/取消都不执行工具本体。
-        let approval = { approved: true };
-        if (P.toolNeedsApproval(name)) {
-          const request = P.makeApprovalRequest(requestId, call.id || '', name, checked.args);
-          approval = await requestApproval(ctrl, request, requestId);
-          emit(ctrl, {
-            type: 'approval-result', requestId, token: request.token,
-            approved: !!approval.approved, reason: approval.reason || ''
-          });
-          if (ctrl.aborted) throw abortError();
+    const parsedList = result.toolCalls.map((call) => ({
+      call,
+      name: call.function.name,
+      checked: P.parseToolArguments(call.function.name, call.function.arguments)
+    }));
+
+    // 同一轮多个只读工具 → 并行执行，缩短等待；有确认/副作用/委派时保持串行。
+    const canParallel = parsedList.length > 1 && parsedList.every((p) =>
+      p.checked.ok && PARALLEL_SAFE_TOOLS.has(p.name) &&
+      toolDecision(ctrl, cfg, p.name, p.checked.args) === 'allow'
+    );
+    let results = [];
+    if (canParallel) {
+      results = await Promise.all(parsedList.map(async (p) => {
+        try {
+          return await executeTool(p.name, p.checked.args, ctrl);
+        } catch (e) {
+          return { ok: false, error: (e && e.message) || String(e) };
         }
-        if (!approval.approved) {
-          const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
-            : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
-          toolResult = { ok: false, error: why };
+      }));
+    } else {
+      for (const p of parsedList) {
+        if (ctrl.aborted) throw abortError();
+        const name = p.name;
+        const checked = p.checked;
+        let toolResult;
+        if (!checked.ok) {
+          toolResult = { ok: false, error: checked.error };
         } else {
-          try {
-            if (name === 'delegate_to_agent') {
-              if (!cfg.allowDelegation) {
-                toolResult = { ok: false, error: '多智能体未启用，请在设置里打开「允许委派子任务」' };
-              } else {
-                toolResult = await runDelegate(cfg, checked.args.roleId, checked.args.task, ctrl, requestId);
-              }
-            } else {
-              toolResult = await executeTool(name, checked.args, ctrl);
+          // 有副作用的工具先按权限决策等待用户确认；拒绝/超时/取消都不执行工具本体。
+          const decision = toolDecision(ctrl, cfg, name, checked.args);
+          if (decision === 'deny') {
+            toolResult = { ok: false, error: '当前为只读权限模式，已禁止执行有副作用的工具：' + name };
+          } else {
+            let approval = { approved: true };
+            if (decision === 'ask') {
+              const request = P.makeApprovalRequest(requestId, p.call.id || '', name, checked.args);
+              approval = await requestApproval(ctrl, request, requestId);
+              emit(ctrl, {
+                type: 'approval-result', requestId, token: request.token,
+                approved: !!approval.approved, reason: approval.reason || ''
+              });
+              if (approval.approved) rememberApprovedToolCall(ctrl, name, checked.args);
+              if (ctrl.aborted) throw abortError();
             }
-          } catch (e) {
-            toolResult = { ok: false, error: (e && e.message) || String(e) };
+            if (!approval.approved) {
+              const why = approval.reason === 'timeout' ? '等待用户确认超时，未执行'
+                : approval.reason === 'cancelled' ? '用户已取消，未执行' : '用户已拒绝执行该工具';
+              toolResult = { ok: false, error: why };
+            } else {
+              try {
+                if (name === 'delegate_to_agent') {
+                  if (!cfg.allowDelegation) {
+                    toolResult = { ok: false, error: '多智能体未启用，请在设置里打开「允许委派子任务」' };
+                  } else {
+                    toolResult = await runDelegate(cfg, checked.args.roleId, checked.args.task, ctrl, requestId);
+                  }
+                } else {
+                  toolResult = await executeTool(name, checked.args, ctrl);
+                }
+              } catch (e) {
+                toolResult = { ok: false, error: (e && e.message) || String(e) };
+              }
+            }
           }
         }
+        results.push(toolResult);
       }
+    }
+
+    for (let i = 0; i < parsedList.length; i++) {
+      const p = parsedList[i];
+      const { call, name, checked } = p;
+      const toolResult = results[i] && typeof results[i] === 'object'
+        ? results[i] : { ok: false, error: '工具无返回' };
+      // 图片只用于回传视觉模型；从 JSON/落盘结果里剥离，避免 base64 撑爆上下文与历史。
+      const images = Array.isArray(toolResult.images) ? toolResult.images.slice(0, MAX_IMAGES_PER_ROUND) : [];
+      if (Array.isArray(toolResult.images)) delete toolResult.images;
+      if (checked.ok) appendAudit(session.id || requestId, name, checked.args, toolResult);
+
+      if (name === 'todo_write' && toolResult.ok) {
+        session.todos = Array.isArray(toolResult.todos) ? toolResult.todos : [];
+        emit(ctrl, { type: 'todos', requestId, todos: session.todos });
+      }
+      if (images.length) {
+        for (const img of images) {
+          if (img && img.base64) pendingImages.push(img);
+        }
+        pendingImages = pendingImages.slice(0, MAX_IMAGES_PER_ROUND);
+      }
+
+      const action = checked.ok ? P.describeToolAction(name, checked.args) : null;
       emit(ctrl, {
         type: 'tool',
         requestId,
@@ -1878,6 +2533,10 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
         ok: !!toolResult.ok,
         // 渲染层据此在对话里列出「产物」入口；相对路径按当前工作区解析。
         artifact: artifactPathOf(name, toolResult),
+        // 列表行显示短摘要；点击折叠卡片展开时显示 fullDetail 与动作信息。
+        fullDetail: toolEventFullDetail(name, toolResult),
+        actionTitle: action ? action.title : '',
+        actionDetail: action ? action.detail : '',
         detail: toolResult.ok
           ? (toolResult.note || toolResult.opened ||
             P.truncateText(toolResult.text || toolResult.path || '', 80) ||
@@ -1886,15 +2545,15 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
               : '已执行'))
           : (toolResult.error || '执行失败')
       });
+      const capped = P.capToolResultForModel(toolResult, MAX_TOOL_RESULT_CHARS);
       const toolMsg = {
         role: 'tool',
         tool_call_id: call.id,
         name,
-        content: JSON.stringify(toolResult),
+        content: capped.text,
         at: Date.now()
       };
       session.messages.push(toolMsg);
-      llmMessages.push(toLlmMessage(toolMsg));
       saveSession(session);
     }
   }
@@ -1903,7 +2562,9 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
   // 完全不知道前面采集到哪一步）。改为再调一次模型、不带工具，让它基于
   // 已完成的工具结果汇报进度并列出可选下一步；失败/取消才回退到硬编码文案。
   const fallback = '工具调用已达 ' + P.MAX_TOOL_ROUNDS + ' 轮上限，已停止，避免无休止循环。';
-  const summaryMessages = llmMessages.concat([
+  // 重新从 session 构造（含最后一轮工具结果），再追加收尾指令。
+  const baseMessages = await prepareLlmMessages(cfg, session, ctrl, systemPrompt, includeReasoning, []);
+  const summaryMessages = baseMessages.concat([
     { role: 'user', content: P.buildRoundLimitWrapPrompt(P.MAX_TOOL_ROUNDS) }
   ]);
   let finalText = fallback;
@@ -1912,6 +2573,7 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
     const summary = await callModel(cfg, summaryMessages, ctrl, (delta) => {
       emit(ctrl, { type: 'delta', requestId, text: delta });
     }, { noTools: true });
+    addUsage(summary && summary.usage);
     const text = String((summary && summary.content) || '').trim();
     if (text) finalText = text;
   } catch (e) {
@@ -1919,6 +2581,7 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
     if (e && e.code === 'ABORTED') throw e;
   }
   session.messages.push({ role: 'assistant', content: finalText, at: Date.now() });
+  saveSession(session);
   return finalText;
 }
 
@@ -2010,14 +2673,23 @@ async function startChat(payload, win) {
   // 历史完整落盘，不再在此裁剪；裁剪只发生在发给模型时（trimMessagesForModel）。
   saveSession(session);
 
-  const ctrl = { win, aborted: false, req: null, timer: null };
+  const ctrl = {
+    win, aborted: false, req: null, timer: null, approvedToolKeys: new Set(), taskApproved: false,
+    requestId, approvals: new Set(), abortHooks: new Set(), delegateCount: 0
+  };
   activeRequests.set(requestId, ctrl);
   emit(ctrl, { type: 'status', requestId, phase: 'thinking' });
+  if (Array.isArray(session.todos) && session.todos.length) {
+    emit(ctrl, { type: 'todos', requestId, todos: session.todos });
+  }
 
   runAgentLoop(cfg, session, ctrl, requestId)
     .then((finalText) => {
       saveSession(session);
-      emit(ctrl, { type: 'done', requestId, sessionId: session.id, text: finalText });
+      emit(ctrl, {
+        type: 'done', requestId, sessionId: session.id, text: finalText,
+        usage: session.usage || null
+      });
       const needsTitle = !session.title || session.title === '新对话' || session.titleSource === 'question';
       if (needsTitle && String(finalText || '').trim()) {
         // 不阻塞回答：模型总结失败时会用页面标题/回答首句做本地兜底。

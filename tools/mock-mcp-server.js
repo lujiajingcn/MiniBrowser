@@ -27,14 +27,26 @@ process.stdin.on('data', (chunk) => {
     } else if (msg.method === 'notifications/initialized') {
       // 通知，无响应
     } else if (msg.method === 'tools/list') {
-      send({ jsonrpc: '2.0', id: msg.id, result: { tools: [
-        { name: 'echo', description: '回显输入文本', inputSchema: {
-          type: 'object', properties: { text: { type: 'string' } }, required: ['text']
-        } },
-        { name: 'add', description: '两数相加', inputSchema: {
-          type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b']
-        } }
-      ] } });
+      // 分页返回：第一页给 echo + nextCursor，第二页给 add，供需游标拉取的客户端测试。
+      const cursor = msg.params && msg.params.cursor;
+      if (!cursor) {
+        send({ jsonrpc: '2.0', id: msg.id, result: {
+          tools: [
+            { name: 'echo', description: '回显输入文本',
+              annotations: { readOnlyHint: true },
+              inputSchema: {
+                type: 'object', properties: { text: { type: 'string' } }, required: ['text']
+              } }
+          ],
+          nextCursor: 'page-2'
+        } });
+      } else {
+        send({ jsonrpc: '2.0', id: msg.id, result: { tools: [
+          { name: 'add', description: '两数相加', inputSchema: {
+            type: 'object', properties: { a: { type: 'number' }, b: { type: 'number' } }, required: ['a', 'b']
+          } }
+        ] } });
+      }
     } else if (msg.method === 'tools/call') {
       const args = (msg.params && msg.params.arguments) || {};
       const name = String((msg.params && msg.params.name) || '');

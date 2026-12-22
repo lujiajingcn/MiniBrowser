@@ -104,9 +104,12 @@ test('normalizeSkill：校验 id 与空正文', () => {
   assert.equal(n.skill.name, '测试');
 });
 
-test('buildSkillsPrompt：只注入传入技能', () => {
-  const a = SKILL.buildSkillsPrompt([{ id: 'a', name: '甲', body: '指令甲' }]);
-  assert.ok(a.indexOf('指令甲') !== -1);
+test('buildSkillsPrompt：只列索引（渐进披露），正文由 load_skill 按需加载', () => {
+  const a = SKILL.buildSkillsPrompt([{ id: 'a', name: '甲', description: '测试用', body: '指令甲' }]);
+  assert.ok(a.indexOf('a') !== -1);
+  assert.ok(a.indexOf('甲') !== -1);
+  assert.ok(a.indexOf('load_skill') !== -1);
+  assert.ok(a.indexOf('指令甲') === -1, '不应把技能正文整段注入 system prompt');
   assert.equal(SKILL.buildSkillsPrompt([]), '');
 });
 

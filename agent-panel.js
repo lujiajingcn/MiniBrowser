@@ -27,6 +27,8 @@
   let composing = false;
   let lastCompositionEnd = 0;
   let answerEl = null;
+  let reasoningWrap = null; // 当前回合的「思考过程」折叠块（流式 reasoning_content）
+  let reasoningBody = null;
   const pendingApprovalCards = new Map(); // token -> 卡片状态，用于主进程回传/取消时同步 UI
 
   // 历史对话交互状态：多选模式、选中集合、重命名中的项、弹出的操作菜单
@@ -50,7 +52,7 @@
   let historyCollapsed = false;
 
   // 网页端模式的工具调用轮数上限（与 API 模式的工具轮次上限对齐）。
-  const WEB_MAX_ROUNDS = 5;
+  const WEB_MAX_ROUNDS = 25;
 
   // 常用提问：双击输入框弹出；支持在列表里删除、把当前输入加入列表。
   // 用户增删后存 localStorage，下次启动保持（没有存过时用默认两条）。
@@ -317,7 +319,7 @@
     const roleDelBtn = h('button', 'ag-btn-mini danger', '删除所选');
     roleBtns.append(roleAddBtn, roleDelBtn);
 
-    const skillHead = h('div', 'ag-subhead', '技能（勾选后在对话中注入指令）');
+    const skillHead = h('div', 'ag-subhead', '技能（勾选后启用；系统提示只列索引，模型需要时调用 load_skill 加载正文）');
     const skillList = h('div', 'ag-skill-list');
 
     const delegateRow = h('label', 'ag-check');
@@ -326,10 +328,46 @@
     delegateRow.append(delegateChk,
       h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
 
-    // 网页交互：用户选择完全取消限制，模型生成的代码在当前页面直接执行。
-    // 这里只留说明，不再有开关/白名单（那些限制已移除）。
+    // P1：权限模式 / 始终允许工具 / 视觉输入 / 网页交互白名单模式
+    const permRow = h('div', 'ag-row');
+    permRow.append(h('span', 'ag-label', '权限模式'));
+    const permSel = h('select', 'ag-input');
+    permSel.title = '副作用工具的确认策略';
+    [['ask', '询问（副作用工具逐个确认）'], ['auto', '自动（全部直接执行）'], ['readonly', '只读（禁止副作用工具）']]
+      .forEach(([v, label]) => permSel.appendChild(new Option(label, v)));
+    permRow.appendChild(permSel);
+
+    const allowedRow = h('div', 'ag-row');
+    allowedRow.append(h('span', 'ag-label', '始终允许'));
+    const allowedInput = h('input', 'ag-input');
+    allowedInput.placeholder = '免确认的工具名，逗号分隔：write_file,capture_window';
+    allowedRow.appendChild(allowedInput);
+
+    const visionRow = h('div', 'ag-row');
+    visionRow.append(h('span', 'ag-label', '视觉输入'));
+    const visionSel = h('select', 'ag-input');
+    visionSel.title = '是否把截图/图片回传给模型';
+    [['auto', '自动（按模型名判断）'], ['on', '开启（模型支持看图）'], ['off', '关闭（只返回图片路径）']]
+      .forEach(([v, label]) => visionSel.appendChild(new Option(label, v)));
+    visionRow.appendChild(visionSel);
+
+    const webModeRow = h('div', 'ag-row');
+    webModeRow.append(h('span', 'ag-label', '网页交互'));
+    const webModeSel = h('select', 'ag-input');
+    webModeSel.title = 'web_interact 的域名策略';
+    [['open', '开放（不校验域名）'], ['allowlist', '白名单（仅允许配置的域名）']]
+      .forEach(([v, label]) => webModeSel.appendChild(new Option(label, v)));
+    webModeRow.appendChild(webModeSel);
+
+    const webDomainsRow = h('div', 'ag-row');
+    webDomainsRow.append(h('span', 'ag-label', '交互域名'));
+    const webDomainsInput = h('input', 'ag-input');
+    webDomainsInput.placeholder = 'allowlist 模式生效：weibo.com, *.weibo.com';
+    webDomainsRow.appendChild(webDomainsInput);
+
     const webInteractNote = h('div', 'ag-subhead',
-      '网页交互：已启用 unrestricted 模式——智能体生成的代码会在当前网页直接执行（含 fetch / 点击 / 存储），无确认、无域名限制。');
+      '网页交互：默认 open 模式——智能体生成的代码会在当前网页直接执行（含 fetch / 点击 / 存储），无确认；' +
+      '切成 allowlist 后需命中下方「交互域名」白名单才允许执行。');
 
     const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存高级设置」自动重连，已配置的 env/cwd 会保留）');
     const mcpInput = h('textarea', 'ag-input ag-code');
@@ -354,7 +392,8 @@
     promptSettings.append(roleRow, roleNameRow, rolePromptInput, roleBtns,
       skillHead, skillList, delegateRow);
 
-    advanced.append(advancedScopeNote, promptSettings, webInteractNote,
+    advanced.append(advancedScopeNote, promptSettings,
+      permRow, allowedRow, visionRow, webModeRow, webDomainsRow, webInteractNote,
       mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
       workspaceHead, workspacePath, advancedActions, advancedStatus);
 
@@ -399,6 +438,12 @@
     const contextClear = h('button', 'ag-btn-mini', '清除');
     context.append(contextText, contextClear);
     root.appendChild(context);
+
+    // P1：任务清单（todo_write 工具驱动）与 token 用量展示。
+    const todoPanel = h('div', 'ag-todo hidden');
+    root.appendChild(todoPanel);
+    const usageLine = h('div', 'ag-usage hidden', '');
+    root.appendChild(usageLine);
 
     const messages = h('div', 'ag-messages');
     root.appendChild(messages);
@@ -462,10 +507,64 @@
       promptSettings,
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
+      permSel, allowedInput, visionSel, webModeSel, webDomainsInput,
+      todoPanel, usageLine,
       context, contextText, contextClear,
       messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn,
       selMenu, selCopy, selAdd, selToast
     });
+  }
+
+  /** 渲染任务清单（todo_write 工具）：完成/进行中/待办三种状态 + 计数。 */
+  function renderTodos(list) {
+    if (!el.todoPanel) return;
+    const items = Array.isArray(list) ? list : [];
+    el.todoPanel.innerHTML = '';
+    if (!items.length) {
+      el.todoPanel.classList.add('hidden');
+      return;
+    }
+    const done = items.filter((t) => t && t.status === 'completed').length;
+    el.todoPanel.appendChild(h('div', 'ag-todo-head', '任务清单 · ' + done + '/' + items.length));
+    for (const t of items) {
+      const status = t && (t.status === 'completed' || t.status === 'in_progress') ? t.status : 'pending';
+      const row = h('div', 'ag-todo-item ' + status);
+      const mark = status === 'completed' ? '✓' : (status === 'in_progress' ? '◐' : '○');
+      row.append(h('span', 'ag-todo-mark', mark), h('span', 'ag-todo-text', String((t && t.content) || '')));
+      el.todoPanel.appendChild(row);
+    }
+    el.todoPanel.classList.remove('hidden');
+  }
+
+  /** 展示会话累计 token 用量（来自主进程 usage 事件 / 会话落盘）。 */
+  function renderUsage(u) {
+    if (!el.usageLine) return;
+    if (!u || typeof u !== 'object' || !(Number(u.totalTokens) > 0)) {
+      el.usageLine.classList.add('hidden');
+      el.usageLine.textContent = '';
+      return;
+    }
+    const fmt = (n) => Number(n || 0).toLocaleString('en-US');
+    el.usageLine.textContent = '本会话累计 tokens：输入 ' + fmt(u.promptTokens) +
+      ' / 输出 ' + fmt(u.completionTokens) + ' / 合计 ' + fmt(u.totalTokens) +
+      (u.calls ? '（' + u.calls + ' 次调用）' : '');
+    el.usageLine.classList.remove('hidden');
+  }
+
+  function appendReasoning(text) {
+    const chunk = String(text || '');
+    if (!chunk) return;
+    if (!reasoningWrap) {
+      reasoningWrap = h('details', 'ag-reasoning');
+      const sum = h('summary', 'ag-reasoning-sum', '思考过程');
+      reasoningBody = h('pre', 'ag-reasoning-body', '');
+      reasoningWrap.append(sum, reasoningBody);
+      const ansWrap = answerEl && answerEl.closest ? answerEl.closest('.ag-msg') : null;
+      if (ansWrap && ansWrap.parentNode) ansWrap.parentNode.insertBefore(reasoningWrap, ansWrap);
+      else el.messages.appendChild(reasoningWrap);
+    }
+    reasoningBody.textContent += chunk;
+    el.messages.scrollTop = el.messages.scrollHeight;
   }
 
   function note(text, kind, container) {
@@ -478,7 +577,7 @@
 
   // ---------- 对话里的产物入口 ----------
   // 只有「会生成文件」的工具结果才在对话里列为产物；口径与主进程 agent-core.js 一致。
-  const ARTIFACT_TOOLS = new Set(['write_file', 'save_text_clip', 'capture_window']);
+  const ARTIFACT_TOOLS = new Set(['write_file', 'edit_file', 'save_text_clip', 'capture_window', 'screenshot_tab', 'screenshot_element']);
   const ARTIFACT_PATH_KEYS = ['path', 'file', 'filePath', 'outputPath', 'savedPath'];
 
   function artifactPathOf(name, content) {
@@ -498,26 +597,128 @@
     return s.slice(s.lastIndexOf('/') + 1) || s;
   }
 
-  /** 对话里的一条产物：图标 + 文件名，点击在右侧产物面板打开预览。 */
-  function artifactRow(rawPath, toolName, container) {
+  function openArtifact(rawPath) {
+    const ui = window.mbAgentArtifactsUI;
+    if (ui && typeof ui.showArtifact === 'function') ui.showArtifact(rawPath);
+    else note('产物面板尚未就绪，无法打开：' + rawPath, 'muted');
+  }
+
+  function shortSummary(text) {
+    return String(text || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  /** 实时 tool 事件 → 折叠卡片数据。 */
+  function toolInfoFromEvent(ev) {
+    const ok = !!ev.ok;
+    const detail = String(ev.detail || '').replace(/\s+/g, ' ').trim();
+    return {
+      name: String(ev.name || ''),
+      ok,
+      summary: detail || (ok ? '已执行' : '执行失败'),
+      full: String(ev.fullDetail || ev.detail || '').trim() || (ok ? '已执行' : '执行失败'),
+      actionTitle: String(ev.actionTitle || ''),
+      actionDetail: String(ev.actionDetail || ''),
+      artifact: ok && ev.artifact ? String(ev.artifact) : ''
+    };
+  }
+
+  /** 历史会话里的 tool 消息 → 折叠卡片数据（解析落盘的完整结果）。 */
+  function toolInfoFromMessage(m) {
+    const name = String(m.name || '');
+    const content = String(m.content || '');
+    let result = null;
+    try { result = JSON.parse(content); } catch (_) { /* 非 JSON：原样展示 */ }
+    let ok = true;
+    let full = '';
+    let actionTitle = '';
+    let actionDetail = '';
+    if (result && typeof result === 'object') {
+      ok = result.ok !== false;
+      if (!ok) {
+        full = String(result.error || '执行失败');
+      } else {
+        const cand = result.note || result.opened ||
+          (typeof result.text === 'string' ? result.text : '') ||
+          (name === 'read_current_page' ? (result.pageText || result.selection || '') : '') ||
+          result.path || result.file || result.selection || '';
+        full = String(cand || '已执行');
+      }
+      actionTitle = String(result.actionTitle || '');
+      actionDetail = String(result.actionDetail || '');
+    } else {
+      full = content || '已执行';
+    }
+    full = full.slice(0, 4000);
+    return {
+      name,
+      ok,
+      summary: shortSummary(full) || (ok ? '已执行' : '执行失败'),
+      full,
+      actionTitle,
+      actionDetail,
+      artifact: artifactPathOf(name, content)
+    };
+  }
+
+  /**
+   * 对话里的一条工具调用/执行结果：默认只显示一行摘要，点击展开查看
+   * 调用动作与完整结果；产物工具保留右侧一键打开入口。
+   */
+  function toolItem(info, container) {
     const target = container || el.messages;
-    const row = h('div', 'ag-artifact-row');
-    const btn = h('button', 'ag-artifact-link');
-    btn.type = 'button';
-    btn.title = (toolName ? toolName + ' · ' : '') + rawPath + '\n点击在右侧产物面板查看';
-    btn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
-      '<use href="#i-artifacts"></use></svg><span></span>';
-    const label = btn.querySelector('span');
-    if (label) label.textContent = baseNameOf(rawPath) || '未命名产物';
-    btn.addEventListener('click', () => {
-      const ui = window.mbAgentArtifactsUI;
-      if (ui && typeof ui.showArtifact === 'function') ui.showArtifact(rawPath);
-      else note('产物面板尚未就绪，无法打开：' + rawPath, 'muted');
-    });
-    row.appendChild(btn);
-    target.appendChild(row);
+    const item = h('div', 'ag-tool-item' + (info.ok ? '' : ' failed'));
+    item.dataset.tool = info.name || '';
+    const line = h('div', 'ag-tool-line');
+    const head = h('button', 'ag-tool-head ag-note');
+    head.type = 'button';
+    head.setAttribute('aria-expanded', 'false');
+    head.title = '点击展开/折叠工具详情';
+    const chevron = h('span', 'ag-tool-chevron');
+    chevron.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+      '<use href="#i-chevron-down"></use></svg>';
+    const status = h('span', 'ag-tool-status');
+    const nameEl = h('span', 'ag-tool-name', info.name || '工具');
+    const summaryEl = h('span', 'ag-tool-summary', info.summary || (info.ok ? '已执行' : '执行失败'));
+    head.append(chevron, status, nameEl, summaryEl);
+    line.appendChild(head);
+    if (info.artifact) {
+      const artBtn = h('button', 'ag-artifact-link ag-tool-artifact');
+      artBtn.type = 'button';
+      artBtn.title = (info.name ? info.name + ' · ' : '') + info.artifact +
+        '\n点击在右侧产物面板查看';
+      artBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
+        '<use href="#i-artifacts"></use></svg><span></span>';
+      const label = artBtn.querySelector('span');
+      if (label) label.textContent = baseNameOf(info.artifact) || '未命名产物';
+      artBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openArtifact(info.artifact);
+      });
+      line.appendChild(artBtn);
+    }
+    const detail = h('div', 'ag-tool-detail hidden');
+    detail.appendChild(h('div', 'ag-tool-meta',
+      '工具：' + (info.name || '') + ' · ' + (info.ok ? '执行成功' : '执行失败')));
+    if (info.actionDetail || (info.actionTitle && info.actionTitle.indexOf('执行工具：') !== 0)) {
+      const action = [info.actionTitle, info.actionDetail].filter(Boolean).join(' — ');
+      detail.appendChild(h('div', 'ag-tool-meta', '动作：' + action));
+    }
+    if (info.artifact) {
+      detail.appendChild(h('div', 'ag-tool-meta', '产物：' + info.artifact));
+    }
+    detail.appendChild(h('div', 'ag-tool-detail-label', '执行结果'));
+    detail.appendChild(h('pre', 'ag-tool-result', info.full || info.summary || ''));
+    const setExpanded = (expanded) => {
+      head.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      item.classList.toggle('expanded', expanded);
+      detail.classList.toggle('hidden', !expanded);
+      if (expanded && target === el.messages) target.scrollTop = target.scrollHeight;
+    };
+    head.addEventListener('click', () => setExpanded(detail.classList.contains('hidden')));
+    item.append(line, detail);
+    target.appendChild(item);
     if (target === el.messages) target.scrollTop = target.scrollHeight;
-    return row;
+    return item;
   }
 
   /** 危险工具确认卡片：显示要执行的动作，提供允许/拒绝两个按钮。 */
@@ -526,12 +727,14 @@
     const title = h('div', 'ag-approval-title', '需要确认：' + (ev.title || ev.name || '工具调用'));
     const detail = h('div', 'ag-approval-detail', String(ev.detail || ev.name || ''));
     const actions = h('div', 'ag-approval-actions');
-    const allowBtn = h('button', 'ag-btn primary', '允许');
+    const allowBtn = h('button', 'ag-btn primary', '允许本次任务');
     const denyBtn = h('button', 'ag-btn', '拒绝');
     allowBtn.type = 'button';
     denyBtn.type = 'button';
     actions.append(allowBtn, denyBtn);
-    wrap.append(title, detail, actions);
+    const hint = h('div', 'ag-approval-hint',
+      '允许后，本次任务后续的工具调用会直接连续执行，不再逐次确认；可随时点「停止」中断。');
+    wrap.append(title, detail, hint, actions);
     el.messages.appendChild(wrap);
     el.messages.scrollTop = el.messages.scrollHeight;
 
@@ -848,6 +1051,46 @@
     return content;
   }
 
+  // 流式回答按「轮次」分气泡：模型先说一段话、调用工具、再接着说下一段，
+  // 每段文字和新出现的工具结果/确认卡片必须按发生顺序交替排列，而不是把
+  // 整轮所有文字塞进同一个气泡、再把所有工具行堆在下面。
+  // 工具/确认事件到来时收尾当前气泡并置空，下一段 delta 会新建气泡接着排。
+  const STREAM_PLACEHOLDERS = ['思考中…', '正在通过网页端思考…'];
+
+  function isPlaceholderText(text) {
+    return STREAM_PLACEHOLDERS.indexOf(String(text || '').trim()) >= 0;
+  }
+
+  function ensureAnswerBubble(placeholder) {
+    if (!answerEl) answerEl = bubble('assistant', placeholder || '');
+    return answerEl;
+  }
+
+  /** 收尾当前流式助手气泡：有正文就渲染 Markdown，只有占位符就移除空气泡。 */
+  function closeAnswerBubble() {
+    const target = answerEl;
+    answerEl = null;
+    if (!target) return;
+    const raw = String(target.textContent || '');
+    if (!raw.trim() || isPlaceholderText(raw)) {
+      const wrap = target.closest ? target.closest('.ag-msg') : null;
+      if (wrap && wrap.parentNode) wrap.parentNode.removeChild(wrap);
+      return;
+    }
+    // Markdown 渲染是异步的：失败时保留纯文本，不影响后续气泡顺序。
+    htmlOf(raw).then((html) => { if (html) target.innerHTML = html; }).catch(() => {});
+  }
+
+  /** 在当前流式气泡末尾追加文本；上一段已被收尾时另起气泡。 */
+  function appendAnswerDelta(text) {
+    const chunk = String(text || '');
+    if (!chunk) return;
+    const target = ensureAnswerBubble('');
+    if (isPlaceholderText(target.textContent)) target.textContent = '';
+    target.textContent += chunk;
+    el.messages.scrollTop = el.messages.scrollHeight;
+  }
+
   async function loadChat(id) {
     if (!api.agentSessionLoad || !id) {
       currentId = '';
@@ -858,6 +1101,8 @@
       const s = await api.agentSessionLoad(id);
       if (!s) return;
       currentId = s.id;
+      renderTodos(Array.isArray(s.todos) ? s.todos : []);
+      renderUsage(s.usage || null);
       // 网页端模式的对话也接上：继续提问时沿用同一份内容。
       // tool 消息必须一起带上：网页端会话落盘时用它，丢掉的话下次保存会把
       // 「执行产物」面板依赖的工具记录抹掉，历史产物就再也扫不到了。
@@ -884,12 +1129,15 @@
       const renderOne = async (m, container) => {
         if (m.role === 'user') bubble('user', m.displayText || m.content || '', false, container);
         else if (m.role === 'assistant') {
-          const html = m.content ? await htmlOf(m.content) : null;
-          bubble('assistant', html || m.content || '(工具调用)', !!html, container);
+          const text = String(m.content || '');
+          const hasToolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length > 0;
+          // 只调用工具的中间轮次没有正文：跳过空占位气泡，紧跟其后的工具行
+          // 已经表达这一步，避免历史里又出现文字/工具分组错位。
+          if (!text.trim() && hasToolCalls) return;
+          const html = text ? await htmlOf(text) : null;
+          bubble('assistant', html || text || '(空回答)', !!html, container);
         } else if (m.role === 'tool') {
-          const artifactPath = artifactPathOf(m.name, m.content);
-          if (artifactPath) artifactRow(artifactPath, m.name, container);
-          else note('工具 ' + (m.name || '') + '：' + String(m.content || '').slice(0, 80), 'muted', container);
+          toolItem(toolInfoFromMessage(m), container);
         }
       };
       let countTip = null;
@@ -933,6 +1181,8 @@
   function finishStream() {
     streamingId = '';
     answerEl = null;
+    reasoningWrap = null;
+    reasoningBody = null;
     // 一轮结束：还没结论的确认卡片统一收尾，避免按钮留在可点击状态误导用户。
     // 已批准但没等到工具结果的不能写「未执行」——工具可能已经跑完了。
     for (const card of pendingApprovalCards.values()) {
@@ -1183,16 +1433,34 @@
     // 标题可能在回答完成后才总结出来，不绑定 requestId；收到就刷新历史列表。
     if (ev && ev.type === 'title') { refreshSessions(); return; }
     if (!ev || !ev.requestId || ev.requestId !== streamingId) return;
-    const target = answerEl;
+    if (ev.type === 'todos') {
+      renderTodos(ev.todos);
+      return;
+    }
+    if (ev.type === 'usage') {
+      renderUsage(ev.usage);
+      return;
+    }
+    if (ev.type === 'reasoning') {
+      appendReasoning(ev.text);
+      return;
+    }
     if (ev.type === 'status') {
-      if (target) target.textContent = '思考中…';
-    } else if (ev.type === 'delta') {
-      if (target) {
-        if (target.textContent === '思考中…') target.textContent = '';
-        target.textContent += ev.text || '';
+      // 只在当前气泡还没正文时显示占位；已有正文（例如委派子任务时）不能被覆盖。
+      if (!answerEl) ensureAnswerBubble('思考中…');
+      else if (isPlaceholderText(answerEl.textContent) || !String(answerEl.textContent || '').trim()) {
+        if (ev.phase === 'retry') answerEl.textContent = ev.message || '模型请求失败，准备重试…';
+        else if (ev.phase === 'delegate' && ev.role) answerEl.textContent = '委派给「' + ev.role + '」思考中…';
+        else answerEl.textContent = '思考中…';
       }
-      el.messages.scrollTop = el.messages.scrollHeight;
+    } else if (ev.type === 'delta') {
+      // 上一段文字若已随工具/确认事件收尾，这里会新建气泡按顺序接在后面。
+      appendAnswerDelta(ev.text);
     } else if (ev.type === 'approval') {
+      // 确认卡片是执行过程的一环：先把前面的说明文字收尾，卡片才会排在它后面。
+      closeAnswerBubble();
+      reasoningWrap = null;
+      reasoningBody = null;
       approvalCard(ev);
     } else if (ev.type === 'approval-result') {
       const card = pendingApprovalCards.get(ev.token);
@@ -1208,12 +1476,12 @@
         }
       }
     } else if (ev.type === 'tool') {
-      // 写文件类工具：直接把产物列进对话，点击在右侧面板预览；其它工具仍用一行日志。
-      if (ev.ok && ev.artifact) artifactRow(ev.artifact, ev.name);
-      else {
-        note((ev.ok ? '工具 ' : '工具失败 ') + (ev.name || '') + '：' +
-          String(ev.detail || '').replace(/\s+/g, ' ').slice(0, 80), 'muted');
-      }
+      // 工具调用/结果紧跟在请求它的那段文字之后，然后另起气泡接下一轮回答。
+      closeAnswerBubble();
+      reasoningWrap = null;
+      reasoningBody = null;
+      // 工具信息默认折叠成一行摘要，点击展开查看动作与完整结果。
+      toolItem(toolInfoFromEvent(ev));
       // 工具结果到了：把还在等结果的那张确认卡片收尾。tool 事件不带 token，
       // 但审批与工具执行是串行的，优先按工具名认领，退而取最早的一张。
       let waiting = null;
@@ -1224,8 +1492,11 @@
       }
       if (waiting) waiting.settle(ev.ok ? '已执行' : '执行失败', true);
     } else if (ev.type === 'done') {
+      if (ev.usage) renderUsage(ev.usage);
       const text = ev.text || '';
       htmlOf(text).then((html) => {
+        // 最终回答沿用最后一段流式气泡；没有就先建一个，保证它排在最后一步之后。
+        const target = answerEl || (text || html ? ensureAnswerBubble('') : null);
         if (target) {
           if (html) target.innerHTML = html;
           else target.textContent = text || '(空回答)';
@@ -1234,9 +1505,8 @@
         refreshSessions();
       });
     } else if (ev.type === 'error' || ev.type === 'cancelled') {
-      if (target) {
-        target.textContent = (ev.type === 'cancelled' ? '已取消。' : '错误：') + (ev.message || '');
-      }
+      const target = ensureAnswerBubble('');
+      target.textContent = (ev.type === 'cancelled' ? '已取消。' : '错误：') + (ev.message || '');
       finishStream();
     }
   }
@@ -1303,6 +1573,15 @@
     const roles = (cfg && cfg.roles) || [];
     patch.activeRole = roleId;
     patch.allowDelegation = el.delegateChk.checked;
+    if (el.permSel) patch.permissionMode = el.permSel.value || 'ask';
+    if (el.allowedInput) {
+      patch.allowedTools = el.allowedInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    }
+    if (el.visionSel) patch.vision = el.visionSel.value || 'auto';
+    if (el.webModeSel) patch.webInteractMode = el.webModeSel.value || 'open';
+    if (el.webDomainsInput) {
+      patch.webInteractDomains = el.webDomainsInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    }
     // 只有技能列表确实渲染出来了才回写勾选结果；否则保留配置文件里的原值。
     if (skillsListed) {
       patch.enabledSkills = Array.from(el.skillList.querySelectorAll('input[data-skill-id]'))
@@ -1337,6 +1616,11 @@
     el.titleChk.checked = c.autoTitle !== false;
     // 三期字段（旧版本配置没有这些字段时给出安全默认）
     el.delegateChk.checked = !!c.allowDelegation;
+    if (el.permSel) el.permSel.value = c.permissionMode || 'ask';
+    if (el.allowedInput) el.allowedInput.value = (c.allowedTools || []).join(', ');
+    if (el.visionSel) el.visionSel.value = c.vision || 'auto';
+    if (el.webModeSel) el.webModeSel.value = c.webInteractMode === 'allowlist' ? 'allowlist' : 'open';
+    if (el.webDomainsInput) el.webDomainsInput.value = (c.webInteractDomains || []).join(', ');
     el.workspacePath.textContent = c.workspaceRoot || '（未设置）';
     el.mcpInput.value = JSON.stringify(c.mcpServers || [], null, 2);
     fillRoles(c.roles || [], c.activeRole || 'default');
@@ -1478,9 +1762,11 @@
     const body = String(text || '');
     webMessages.push({ role: 'assistant', content: body, webEnd: webEndReason || '' });
     htmlOf(body).then((html) => {
-      if (answerEl) {
-        if (html) answerEl.innerHTML = html;
-        else answerEl.textContent = body || (timedOut ? '(网页端超时，没有拿到回答)' : '(空回答)');
+      // 最终回答沿用最后一段流式气泡；没有（例如上一轮工具收尾后没收到 delta）就新建。
+      const target = answerEl || (body ? ensureAnswerBubble('') : null);
+      if (target) {
+        if (html) target.innerHTML = html;
+        else target.textContent = body || (timedOut ? '(网页端超时，没有拿到回答)' : '(空回答)');
       }
       finishStream();
       saveWebSession();
@@ -1574,6 +1860,9 @@
     const wantsFile = /保存|存为|存成|写入|导出/.test(text) &&
       /文件|文档|表格|json|markdown|\.md\b|\.txt\b|\.csv\b|excel|ppt|word/i.test(text);
     let wroteFile = false;
+    // 本次任务是否已统一授权：网页端每轮工具调用会新开一次 webTurn，
+    // 把授权状态带过去，后续需要确认的工具调用直接连续执行。
+    let taskApproved = false;
     // 本轮被「停止」打断过：webChat.send 被中止时返回空串，必须立即收场——
     // 空回复若继续走 agentWebTurn 会被判为 final，命中纠正分支后 continue，
     // 下一轮 webChatSend 会把 sess.aborted 复位并重新发给网页端（循环停不下来）。
@@ -1587,23 +1876,23 @@
         reply = await host.webChat.send(providerId, payload, {
           onDelta: (d, fullText) => {
             // 整段覆盖而不是追加：网页端回答可能是整体重写，追加会叠出重复文本。
+            // 上一轮工具已收尾气泡时这里新建，保证过程按顺序分气泡排列。
             full = typeof fullText === 'string' ? fullText : (full + d);
-            if (answerEl) {
-              if (answerEl.textContent === '正在通过网页端思考…') answerEl.textContent = '';
-              answerEl.textContent = full;
-              el.messages.scrollTop = el.messages.scrollHeight;
-            }
+            const target = ensureAnswerBubble('');
+            if (isPlaceholderText(target.textContent)) target.textContent = '';
+            target.textContent = full;
+            el.messages.scrollTop = el.messages.scrollHeight;
           },
           onAborted: () => {
             turnAborted = true;
-            if (answerEl) answerEl.textContent = '已取消。';
+            ensureAnswerBubble('').textContent = '已取消。';
             finishStream();
           },
           onEnd: (reason) => { webEndReason = reason || ''; },
           onRaw: (raw) => { webRaw = String(raw || ''); }
         });
       } catch (e) {
-        if (answerEl) answerEl.textContent = '网页端对话失败：' + ((e && e.message) || String(e));
+        ensureAnswerBubble('').textContent = '网页端对话失败：' + ((e && e.message) || String(e));
         finishStream();
         return;
       }
@@ -1618,18 +1907,19 @@
       // 与 API Key 模式共用同一套工具实现，所以网页端也能读当前页 / 搜索 / 开标签 / 存收藏。
       let turn = null;
       try {
-        turn = await api.agentWebTurn({ requestId, text: reply, raw: webRaw });
+        turn = await api.agentWebTurn({ requestId, text: reply, raw: webRaw, taskApproved });
       } catch (e) {
         turn = { ok: false, error: (e && e.message) || String(e) };
       }
       if (!turn || !turn.ok) {
-        if (answerEl) answerEl.textContent = '网页端对话失败：' + ((turn && turn.error) || '未知错误');
+        ensureAnswerBubble('').textContent = '网页端对话失败：' + ((turn && turn.error) || '未知错误');
         finishStream();
         return;
       }
+      if (turn.taskApproved) taskApproved = true;
       // 用户点了「停止」：主进程把正在等待的确认按取消处理，这一轮直接收场。
       if (turn.aborted) {
-        if (answerEl) answerEl.textContent = '已取消。';
+        ensureAnswerBubble('').textContent = '已取消。';
         finishStream();
         return;
       }
@@ -1638,6 +1928,7 @@
         // 那既不是最终答案也没调用我们的工具 —— 纠正一次，让它按协议输出工具块。
         if (round < WEB_TOOL_CORRECT_LIMIT && looksLikeWebAction(reply)) {
           question = text + '\n\n' + WEB_TOOL_CORRECTION;
+          closeAnswerBubble();
           note('网页端模型改用了网页自带的功能，已让它改用本机工具', 'muted');
           continue;
         }
@@ -1650,6 +1941,7 @@
         // 如果因此跳过纠正，就只剩一句红字提醒，用户的任务实际没有执行。
         if (wantsFile && !wroteFile && round < WEB_TOOL_CORRECT_LIMIT) {
           question = text + '\n\n' + WEB_FILE_CORRECTION;
+          closeAnswerBubble();
           note(claimsSaved
             ? '模型没有调用写入工具，文件并未保存，已让它改用 write_file'
             : '模型没有调用写入工具（只追问、未执行保存），已要求它直接调用 write_file', 'muted');
@@ -1661,27 +1953,29 @@
         finishWebAnswer(reply);
         return;
       }
-      // 有工具调用：主进程已通过事件发出工具记录与确认卡片；
-      // 这里把工具结果回填给网页端，进入下一轮。
+      // 有工具调用：主进程已通过事件发出工具记录与确认卡片（工具事件已收尾
+      // 上一段文字气泡）；这里把工具结果回填给网页端，进入下一轮。
       for (const r of (turn.results || [])) {
         if (!r || !r.name) continue;
-        if (r.ok && (r.name === 'write_file' || r.name === 'save_text_clip')) wroteFile = true;
+        if (r.ok && (r.name === 'write_file' || r.name === 'edit_file' || r.name === 'save_text_clip')) wroteFile = true;
         // 网页端会话原本只存 user/assistant，导致「执行产物」面板扫不到网页端
         // 生成的文件（对话里点了会提示未找到）。工具结果与 API 模式一样入库。
         webMessages.push({
           role: 'tool',
           name: r.name,
-          content: JSON.stringify(r.content == null ? {} : r.content),
+          content: typeof r.content === 'string'
+            ? r.content
+            : JSON.stringify(r.content == null ? {} : r.content),
           at: Date.now()
         });
       }
       // 立即落盘一次：产物面板扫描的是磁盘上的会话文件，不落盘还看不到刚写的文件。
       await saveWebSession();
-      if (answerEl) answerEl.textContent = '';
+      closeAnswerBubble();
       question = String(turn.text || '');
       note('已回传工具结果，等待网页端继续回答…', 'muted');
     }
-    if (answerEl) answerEl.textContent = '网页端工具调用轮次用尽。';
+    ensureAnswerBubble('').textContent = '网页端工具调用轮次用尽。';
     finishStream();
   }
 
@@ -1721,6 +2015,8 @@
     el.newBtn.addEventListener('click', () => {
       currentId = '';
       webMessages = [];
+      renderTodos([]);
+      renderUsage(null);
       renderSessions();
       renderWelcome();
     });

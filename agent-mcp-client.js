@@ -102,25 +102,45 @@ class McpClient {
       return init;
     }
     this._notify(entry, 'notifications/initialized');
-    const listed = await this._request(entry, 'tools/list', undefined, START_TIMEOUT_MS);
-    if (!listed.ok) {
-      this.stop(id);
-      return listed;
+    // tools/list 支持分页（nextCursor）：逐页拉取，最多 20 页防止异常 server 死循环。
+    let tools = [];
+    let cursor = '';
+    for (let page = 0; page < 20; page++) {
+      const listed = await this._request(entry, 'tools/list', cursor ? { cursor } : undefined, START_TIMEOUT_MS);
+      if (!listed.ok) {
+        this.stop(id);
+        return listed;
+      }
+      const res = listed.result || {};
+      const pageTools = Array.isArray(res.tools) ? res.tools : [];
+      tools = tools.concat(pageTools);
+      cursor = typeof res.nextCursor === 'string' ? res.nextCursor : '';
+      if (!cursor || !pageTools.length) break;
     }
-    const tools = listed.result && Array.isArray(listed.result.tools) ? listed.result.tools : [];
     entry.tools = tools.map((t) => ({
       name: String(t && t.name || ''),
       description: String(t && t.description || ''),
-      inputSchema: t && t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : null
+      inputSchema: t && t.inputSchema && typeof t.inputSchema === 'object' ? t.inputSchema : null,
+      // 保留 MCP 工具注解（readOnlyHint 等）：只读工具可免确认，写工具仍需确认。
+      annotations: t && t.annotations && typeof t.annotations === 'object' ? t.annotations : null
     })).filter((t) => t.name);
     entry.ready = true;
     this.onEvent({ type: 'ready', serverId: id, tools: entry.tools.map((t) => t.name) });
     return { ok: true, tools: entry.tools.slice() };
   }
 
-  /** 调用工具；返回 MCP 纯文本结果。 */
+  /** 调用工具；返回 MCP 纯文本结果。server 已退出时尝试按原配置自动重启一次。 */
   async callTool(serverId, toolName, args) {
-    const entry = this.servers.get(String(serverId || ''));
+    const id = String(serverId || '');
+    let entry = this.servers.get(id);
+    if (!entry || !entry.ready) {
+      const cfg = entry && entry.cfg;
+      if (cfg) {
+        const restarted = await this.start(cfg);
+        if (!restarted.ok) return { ok: false, error: 'MCP server 重连失败：' + (restarted.error || id) };
+        entry = this.servers.get(id);
+      }
+    }
     if (!entry || !entry.ready) return { ok: false, error: 'MCP server 未就绪：' + serverId };
     const r = await this._request(entry, 'tools/call', { name: toolName, arguments: args || {} }, REQUEST_TIMEOUT_MS);
     if (!r.ok) return r;

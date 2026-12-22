@@ -49,7 +49,7 @@
     "diag:video-kernel-proxy": "electron --disable-gpu --no-sandbox diag-video-kernel-proxy.js",
     "test:local-file": "node test-local-file.js",
     "test:content": "node test-content-convert.js",
-    "test:agent": "node test-agent-protocol.js && node test-agent-phase3.js",
+    "test:agent": "node test-agent-protocol.js && node test-agent-phase3.js && node test-agent-tools.js",
     "test:agent-web": "node test-agent-web-providers.js",
     "test:agent-search": "node test-agent-search.js",
     "diag:agent-phase3": "electron --disable-gpu --no-sandbox diag-agent-phase3.js",

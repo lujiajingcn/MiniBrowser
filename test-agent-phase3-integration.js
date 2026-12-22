@@ -80,6 +80,21 @@ async function main() {
     assert.equal(r.ok, true, r.error);
     const names = r.tools.map((t) => t.name);
     assert.deepEqual(names.sort(), ['add', 'echo']);
+    // 分页拉取的注解应保留（readOnlyHint 供权限层判定只读工具）
+    const echo = r.tools.find((t) => t.name === 'echo');
+    assert.ok(echo.annotations && echo.annotations.readOnlyHint === true);
+    const dyn = client.dynamicTools();
+    assert.ok(dyn[0].tools.some((t) => t.name === 'echo' && t.annotations && t.annotations.readOnlyHint === true));
+  });
+
+  await test('MCP：进程退出后调用工具会自动重连', async () => {
+    const entry = client.servers.get('mock');
+    assert.ok(entry && entry.ready);
+    entry.proc.kill();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const r = await client.callTool('mock', 'echo', { text: '重连成功' });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.text, '重连成功');
   });
 
   await test('MCP：tools/call echo 与 add', async () => {

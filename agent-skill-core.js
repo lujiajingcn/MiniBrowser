@@ -63,17 +63,21 @@ function normalizeSkill(id, source) {
   return { ok: true, skill: { id: String(id), name, description, body } };
 }
 
-/** 生成给模型的技能提示：只注入被选中的技能，避免污染默认行为。 */
+/**
+ * 生成给模型的技能索引：只列出已启用技能的名称/简介/id，正文由模型按需通过
+ * load_skill 工具加载（渐进式披露，避免 20 个技能 × 12k 字整段灌进 system prompt）。
+ */
 function buildSkillsPrompt(skills) {
-  const list = Array.isArray(skills) ? skills.filter((s) => s && s.body) : [];
+  const list = Array.isArray(skills) ? skills.filter((s) => s && s.id) : [];
   if (!list.length) return '';
   const parts = list.map((s) => {
-    const head = '【技能：' + String(s.name || s.id).slice(0, MAX_NAME_CHARS) + '】';
-    const desc = s.description ? '\n用途：' + String(s.description).slice(0, MAX_DESC_CHARS) : '';
-    return head + desc + '\n请遵循以下工作方式：\n' + s.body.slice(0, MAX_SKILL_CHARS);
+    const name = String(s.name || s.id).slice(0, MAX_NAME_CHARS);
+    const desc = s.description ? ' — ' + String(s.description).slice(0, MAX_DESC_CHARS) : '';
+    return '- ' + String(s.id) + '：' + name + desc;
   });
-  return '\n\n以下是用户为本轮对话启用的技能，回答时须遵循（技能只是文本指令，不含可执行代码）：\n' +
-    parts.join('\n\n---\n\n');
+  return '\n\n【可用技能】\n以下是用户为本轮对话启用的技能（只列索引，技能正文不含可执行代码）。' +
+    '需要按某个技能的方式完成任务时，先调用 load_skill 工具（传对应 id）读取完整说明，再严格照做：\n' +
+    parts.join('\n');
 }
 
 /** 角色校验：id 与技能 id 同规则，systemPrompt 限长。 */

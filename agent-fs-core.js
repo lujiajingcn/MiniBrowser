@@ -140,6 +140,20 @@ function parseFileToolArguments(name, raw) {
       if (!content.ok) return content;
       result.content = content.text;
     }
+    if (name === 'read_file') {
+      // 分段读取：offset 为起始行（1 起），limit 为最多读取行数（1~2000，默认 400）。
+      // 都为空时保持旧行为（读全文，受 1MB 上限约束）。
+      if (args.offset !== undefined && args.offset !== null && args.offset !== '') {
+        const off = parseInt(args.offset, 10);
+        if (!Number.isFinite(off) || off < 1) return { ok: false, error: 'offset 必须是从 1 开始的行号' };
+        result.offset = off;
+      }
+      if (args.limit !== undefined && args.limit !== null && args.limit !== '') {
+        const lim = parseInt(args.limit, 10);
+        if (!Number.isFinite(lim) || lim < 1) return { ok: false, error: 'limit 必须是正整数' };
+        result.limit = Math.min(2000, lim);
+      }
+    }
     return { ok: true, args: result };
   }
   return { ok: false, error: '未知文件工具：' + name };

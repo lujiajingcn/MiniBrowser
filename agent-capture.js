@@ -135,6 +135,30 @@ async function captureAppWindow(win, options) {
   };
 }
 
+/**
+ * 把一段 PNG buffer（标签页/元素截图）保存到工作区 screenshots 目录。
+ * 与 captureAppWindow 共用命名与去重逻辑；纯 Node，便于单测。
+ */
+function savePngBuffer(workspaceRoot, buffer, opts) {
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return { ok: false, error: '图片数据为空' };
+  const o = opts || {};
+  let file = '';
+  try {
+    const dir = shotDir(workspaceRoot);
+    fs.mkdirSync(dir, { recursive: true });
+    file = uniqueFilePath(dir, o.name || shotName(new Date()));
+    fs.writeFileSync(file, buffer);
+  } catch (e) {
+    return { ok: false, error: '保存截图失败：' + ((e && e.message) || String(e)) };
+  }
+  return {
+    ok: true,
+    path: relativeShotPath(workspaceRoot, file),
+    file: file,
+    bytes: buffer.length
+  };
+}
+
 module.exports = {
   SHOT_SUBDIR,
   MAX_PIXELS,
@@ -142,5 +166,6 @@ module.exports = {
   shotDir,
   relativeShotPath,
   uniqueFilePath,
-  captureAppWindow
+  captureAppWindow,
+  savePngBuffer
 };
