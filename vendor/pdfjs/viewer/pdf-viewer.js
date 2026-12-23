@@ -99,8 +99,10 @@
   }
 
   // 工具栏是 fixed 覆盖层：跳页定位与「当前页」判定都要让出它的高度。
+  // 工具栏屏幕高度恒为 34px，但页面被宿主缩放后 1 CSS px ≠ 1 屏幕 px，
+  // 所以文档 CSS 高度要除以当前缩放倍数。
   function tbPad() {
-    return tbEl && !tbEl.hidden ? 34 : 0;
+    return tbEl && !tbEl.hidden ? 34 / (tbZoomFactor || 1) : 0;
   }
 
   function computePage() {
@@ -153,6 +155,8 @@
   // 总页数与缩放百分比用 data-* + attr()；翻页在阅读器内部完成，
   // 缩放/查找/打开文件经 webview-preload 中继给宿主执行。
   let tbZoomPct = 100;
+  // 宿主推来的应用缩放倍数（Z = tbZoomPct / 100），用于工具栏反向缩放。
+  let tbZoomFactor = 1;
   // 与宿主 renderer.js 的 ZOOM_PERCENT_PRESETS 保持一致，± 按档位走
   const TB_ZOOM_PRESETS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 
@@ -190,6 +194,13 @@
   /** 宿主推送的应用缩放百分比（菜单 / Ctrl+滚轮 / 智能体 zoom 都会推）。 */
   function setToolbarZoom(pct) {
     tbZoomPct = Math.max(30, Math.min(300, Math.round(Number(pct) || 100)));
+    tbZoomFactor = tbZoomPct / 100;
+    // 工具栏反向缩放：页面被 setZoomLevel 整帧放大 Z 倍，工具栏按 1/Z 缩回去。
+    try {
+      const root = document.documentElement.style;
+      root.setProperty('--mb-pdf-zoom', String(tbZoomFactor));
+      root.setProperty('--mb-pdf-zoom-inv', String(1 / tbZoomFactor));
+    } catch (_) { /* ignore */ }
     updateZoomLabel();
   }
 

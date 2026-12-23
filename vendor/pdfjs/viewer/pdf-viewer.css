@@ -14,8 +14,9 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  /* 顶部 52px = 工具栏 34px + 原留白 18px：首页不被固定工具栏盖住 */
-  padding: 52px 0 48px;
+  /* 顶部 52px = 工具栏 34px + 原留白 18px：首页不被固定工具栏盖住。
+     工具栏做了反向缩放（屏幕尺寸恒定），其占用的文档 CSS 高度随页面缩放变化。 */
+  padding: calc(52px * var(--mb-pdf-zoom-inv, 1)) 0 48px;
   gap: 14px;
 }
 
@@ -89,9 +90,15 @@ body {
 .tb {
   position: fixed;
   left: 0;
-  right: 0;
   top: 0;
   z-index: 11;
+  /* 宿主用 webview.setZoomLevel 缩放整个文档（页面级缩放），工具栏会跟着
+     一起放大/缩小。这里按同样的倍数反向缩放：布局宽度补回 100% × Z，
+     再 scale(1/Z)，屏幕上的工具栏与按钮尺寸恒定不变。 */
+  width: calc(100% * var(--mb-pdf-zoom, 1));
+  box-sizing: border-box;
+  transform: scale(var(--mb-pdf-zoom-inv, 1));
+  transform-origin: 0 0;
   height: 34px;
   display: flex;
   align-items: center;
@@ -236,9 +243,9 @@ body {
 .outline-panel {
   position: fixed;
   left: 0;
-  /* 从工具栏（高 34px）下沿开始：工具栏含最左侧目录按钮始终完整可见可点，
-     抽屉展开也不会盖住它（无需再靠 z-index 压过工具栏）。 */
-  top: 34px;
+  /* 从工具栏（屏幕高 34px，换成文档 CSS 高度要除以缩放倍数）下沿开始：
+     工具栏含最左侧目录按钮始终完整可见可点，抽屉展开也不会盖住它。 */
+  top: calc(34px * var(--mb-pdf-zoom-inv, 1));
   bottom: 0;
   width: 300px;
   z-index: 12;
