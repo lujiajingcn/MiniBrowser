@@ -128,11 +128,16 @@
     });
   }
 
+  let pendingPage = 0; // 骨架未建好时先记下目标页，建好后立即应用
+
   function goToPage(n) {
-    const total = pages.length;
-    let page = Math.max(1, Math.min(total || 1, Math.floor(Number(n) || 1)));
+    const wanted = Math.max(1, Math.floor(Number(n) || 1));
+    if (!pages.length) {
+      pendingPage = wanted;
+      return false;
+    }
+    const page = Math.max(1, Math.min(pages.length, wanted));
     const entry = pages[page - 1];
-    // 骨架还没建好时返回 false，让宿主（续读）知道稍后重试；
     // 只看骨架就绪即可，不必等全部页文本层建完（大书可能要数分钟）。
     if (!entry) return false;
     // 让出顶部工具栏高度，目标页标题不被盖住
@@ -916,6 +921,11 @@
       }
       currentPage = Math.min(state.total, Math.max(1, pageFromHash() || 1));
       if (currentPage > 1) goToPage(currentPage);
+      if (pendingPage) {
+        const queued = pendingPage;
+        pendingPage = 0;
+        goToPage(queued);
+      }
       window.addEventListener('scroll', onScroll, { passive: true });
       window.addEventListener('hashchange', () => {
         const n = pageFromHash();

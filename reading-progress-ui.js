@@ -589,16 +589,15 @@
     const savedPage = Number(record.page) || 0;
     if (record.mode === 'page' && savedPage > 1) {
       // 在恢复落地前先挂起该文档的页码轮询，避免打开瞬间第 1 页把历史记录覆盖掉。
-      pendingPageRestore.set(wv, { key, page: savedPage, until: Date.now() + 15000 });
+      pendingPageRestore.set(wv, { key, page: savedPage, until: Date.now() + 30000 });
       if (LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
         // 自建阅读器：不整页重载（会重建全部文本层），骨架就绪后直接跳页。
         gotoPdfPage(wv, savedPage).then((ok) => {
+          if (!ok) return; // 未确认落地则继续挂起，避免后续轮询把历史页码覆盖
           const p = pendingPageRestore.get(wv);
           if (p && p.key === key && p.page === savedPage) pendingPageRestore.delete(wv);
-          if (ok) {
-            if (key === currentDocKey) lastPdfPage = savedPage;
-            say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
-          }
+          if (key === currentDocKey) lastPdfPage = savedPage;
+          say('已续读：第 ' + savedPage + ' 页' + (record.totalPages ? ' / ' + record.totalPages : ''));
         });
         return;
       }
@@ -724,12 +723,14 @@
    */
   async function gotoPdfPage(wv, page) {
     const n = Math.max(1, Math.floor(Number(page) || 1));
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 120; i++) {
       try {
         const ok = await wv.executeJavaScript(
           '(() => { const v = window.__mbPdfViewer;' +
           ' if (!v || typeof v.goToPage !== "function") return false;' +
-          ' return v.goToPage(' + n + ') === true; })()'
+          ' if (v.goToPage(' + n + ') !== true) return false;' +
+          ' const st = typeof v.getState === "function" ? v.getState() : null;' +
+          ' return !!st && Number(st.page) === ' + n + '; })()'
         );
         if (ok) return true;
       } catch (_) { /* 阅读器还没加载好 */ }
