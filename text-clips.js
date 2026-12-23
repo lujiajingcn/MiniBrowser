@@ -27,6 +27,7 @@ const path = require('node:path');
 
 const CLIPS_DIR_NAME = 'TextClips';
 const MAX_TEXT_LEN = 200000; // 单条选中文字上限（字符）
+const SCHEMA_VERSION = 1; // 文字收藏 JSON 格式版本（后续字段迁移按此兼容判断）
 
 /** 文字收藏目录的权威来源。 */
 function getTextClipsDir() {
@@ -88,6 +89,7 @@ function saveTextClip(payload) {
 
   const record = {
     type: 'text-clip',
+    schemaVersion: SCHEMA_VERSION,
     text,
     url,
     title: pageTitle,
@@ -286,5 +288,6 @@ module.exports = {
   safeFilePart,
   clipFileName,
   formatTime,
-  MAX_TEXT_LEN
+  MAX_TEXT_LEN,
+  SCHEMA_VERSION
 };

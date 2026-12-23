@@ -53,6 +53,12 @@ const setClearAllBtn = document.getElementById('set-clear-all');
 const setDlDirLabel = document.getElementById('set-dl-dir');
 const setDlChooseBtn = document.getElementById('set-dl-choose');
 const setAskSaveChk = document.getElementById('set-ask-save');
+const setBackupEnabledChk = document.getElementById('set-backup-enabled');
+const setBackupIntervalSel = document.getElementById('set-backup-interval');
+const setBackupDirLabel = document.getElementById('set-backup-dir');
+const setBackupDirChooseBtn = document.getElementById('set-backup-dir-choose');
+const setBackupNowBtn = document.getElementById('set-backup-now');
+const setBackupLastLabel = document.getElementById('set-backup-last');
 const videoDlBtn = document.getElementById('video-dl');
 const savePageBtn = document.getElementById('save-page');
 const savedPagesBtn = document.getElementById('saved-pages');
@@ -103,6 +109,81 @@ const DEFAULT_BOOKMARKS = [
   { title: 'GitHub', url: 'https://github.com' },
   { title: 'Bing', url: 'https://www.bing.com' }
 ];
+
+// ---------- 用户数据文件存储（书签 / 历史 / 界面设置） ----------
+// 正式窗口通过 preload 同步读写 userData 下的 JSON 文件；诊断窗口（未注册同步 IPC）
+// 或文件通道不可用时退回 localStorage，保持功能可用。
+// 首次从旧版本升级时自动迁移：读到文件为空 → 取 localStorage 旧值 → 写文件成功 → 删旧键。
+function userStoreApi() {
+  try { return window.electronAPI || null; } catch (_) { return null; }
+}
+
+function userStoreReadFile(name) {
+  const api = userStoreApi();
+  if (!api || typeof api.userStoreGetSync !== 'function') return null;
+  try {
+    const r = api.userStoreGetSync(name);
+    if (r && r.ok) return r; // { ok, exists, data }
+  } catch (_) { /* 文件通道不可用 */ }
+  return null;
+}
+
+function userStoreWriteSync(name, data) {
+  const api = userStoreApi();
+  if (!api || typeof api.userStoreSetSync !== 'function') return false;
+  try {
+    const r = api.userStoreSetSync(name, data);
+    return !!(r && r.ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+function userStoreRemoveSync(name) {
+  const api = userStoreApi();
+  if (!api || typeof api.userStoreRemoveSync !== 'function') return false;
+  try {
+    const r = api.userStoreRemoveSync(name);
+    return !!(r && r.ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+function loadUserStoreMigrated(name, legacyKey) {
+  const file = userStoreReadFile(name);
+  if (file && file.exists && file.data != null) return file.data;
+  let legacy = null;
+  try {
+    const raw = localStorage.getItem(legacyKey);
+    if (raw) legacy = JSON.parse(raw);
+  } catch (_) {
+    legacy = null;
+  }
+  if (legacy != null) {
+    // 迁移成功才删旧键；文件写入失败时保留旧数据，避免丢失
+    if (userStoreWriteSync(name, legacy)) {
+      try { localStorage.removeItem(legacyKey); } catch (_) { /* ignore */ }
+    }
+    return legacy;
+  }
+  return null;
+}
+
+function persistUserStore(name, legacyKey, data) {
+  if (userStoreWriteSync(name, data)) {
+    try { localStorage.removeItem(legacyKey); } catch (_) { /* ignore */ }
+    return true;
+  }
+  // 降级：文件通道不可用时仍写 localStorage
+  try { localStorage.setItem(legacyKey, JSON.stringify(data)); } catch (_) { /* ignore */ }
+  return false;
+}
+
+function deleteUserStore(name, legacyKey) {
+  userStoreRemoveSync(name);
+  try { localStorage.removeItem(legacyKey); } catch (_) { /* ignore */ }
+}
 
 let tabSeq = 0;
 let tabs = [];
@@ -2129,7 +2210,7 @@ function wireWebview(tab) {
         // 工具栏刚就绪：把当前缩放百分比推过去，标签不再停留在默认 100%。
         // 必须传本标签的 tab：无参会取「活动标签」的缩放——会话恢复时多个
         // 后台 PDF 陆续上报就绪，会拿到活动页的百分比，首次放大跳度过大。
-        pushZoomToPdfToolbar(wv, currentZoomPercent(tab));
+        pushZoomToPdfToolbar(wv, Math.pow(1.2, tab.zoomLevel || 0) * 100);
         return;
       }
       // 传入按钮所属标签：并排视图里 PDF 工具栏可能来自非活动标签，
@@ -2248,7 +2329,7 @@ function wireWebview(tab) {
     if (typeof e.zoomLevel !== 'number') return;
     tab.zoomLevel = e.zoomLevel;
     // PDF 阅读器工具栏缩放标签同步
-    pushZoomToPdfToolbar(wv, zoomPercent(e.zoomLevel));
+    pushZoomToPdfToolbar(wv, Math.pow(1.2, e.zoomLevel) * 100);
     if (tab.id === activeTabId) updateZoomIndicator();
   });
 
@@ -2824,8 +2905,8 @@ let _bmRoot = null;
 function getBookmarks() {
   if (!_bmRoot) {
     try {
-      const raw = localStorage.getItem('mb_bookmarks');
-      if (raw) _bmRoot = window.BookmarksIO.normalizeRoot(JSON.parse(raw));
+      const data = loadUserStoreMigrated('bookmarks', 'mb_bookmarks');
+      if (data) _bmRoot = window.BookmarksIO.normalizeRoot(data);
     } catch (_) {
       /* ignore */
     }
@@ -2842,12 +2923,12 @@ function getBookmarks() {
 
 function saveBookmarks(root) {
   _bmRoot = root;
-  localStorage.setItem('mb_bookmarks', JSON.stringify(root));
+  persistUserStore('bookmarks', 'mb_bookmarks', root);
 }
 
 function resetBookmarks() {
   _bmRoot = null;
-  localStorage.removeItem('mb_bookmarks');
+  deleteUserStore('bookmarks', 'mb_bookmarks');
 }
 
 // 在树中查找包含 target 节点的父文件夹（target 为根时返回 null）。
@@ -3678,12 +3759,49 @@ document.addEventListener('keydown', (e) => {
 
 
 // ---------- 历史记录 ----------
+// 内存缓存 + 300ms 合并写盘：导航频繁触发 did-navigate/title，逐次同步写文件会卡；
+// beforeunload 时兜底把未落盘的改动同步写入。
+let _historyCache = null;
+let _historySaveTimer = 0;
+
 function getHistory() {
+  if (_historyCache) return _historyCache;
+  let data = null;
   try {
-    return JSON.parse(localStorage.getItem('mb_history') || '[]');
+    data = loadUserStoreMigrated('history', 'mb_history');
   } catch (_) {
-    return [];
+    data = null;
   }
+  _historyCache = Array.isArray(data)
+    ? data.filter((x) => x && typeof x.url === 'string')
+    : [];
+  return _historyCache;
+}
+
+function flushHistorySave() {
+  if (_historySaveTimer) {
+    clearTimeout(_historySaveTimer);
+    _historySaveTimer = 0;
+  }
+  if (_historyCache) persistUserStore('history', 'mb_history', _historyCache);
+}
+
+function saveHistorySoon(h) {
+  _historyCache = h;
+  if (_historySaveTimer) return;
+  _historySaveTimer = setTimeout(() => {
+    _historySaveTimer = 0;
+    persistUserStore('history', 'mb_history', _historyCache || []);
+  }, 300);
+}
+
+function clearHistory() {
+  if (_historySaveTimer) {
+    clearTimeout(_historySaveTimer);
+    _historySaveTimer = 0;
+  }
+  _historyCache = [];
+  deleteUserStore('history', 'mb_history');
 }
 
 function addHistory(url, title) {
@@ -3691,7 +3809,7 @@ function addHistory(url, title) {
   let h = getHistory().filter((x) => x.url !== url);
   h.unshift({ url, title: title || url, time: Date.now() });
   if (h.length > 200) h = h.slice(0, 200);
-  localStorage.setItem('mb_history', JSON.stringify(h));
+  saveHistorySoon(h);
 }
 
 // did-navigate 早于 page-title-updated，写入时只能拿到上一个页面的标题。
@@ -3703,11 +3821,15 @@ function updateHistoryTitle(url, title) {
     const hit = h.find((x) => x.url === url);
     if (!hit || hit.title === title) return;
     hit.title = title;
-    localStorage.setItem('mb_history', JSON.stringify(h));
+    saveHistorySoon(h);
   } catch (_) {
     /* ignore */
   }
 }
+
+window.addEventListener('beforeunload', () => {
+  if (_historySaveTimer) flushHistorySave();
+});
 
 function renderHistory() {
   const h = getHistory();
@@ -3743,7 +3865,7 @@ historyBtn.addEventListener('click', (e) => {
 });
 historyClearBtn.addEventListener('click', (e) => {
   e.stopPropagation();
-  localStorage.removeItem('mb_history');
+  clearHistory();
   renderHistory();
 });
 document.addEventListener('click', (e) => {
@@ -5057,7 +5179,7 @@ document.addEventListener('click', (e) => {
 renderDownloads();
 
 // ---------- 设置 ----------
-// 全部保存在 localStorage('mb_settings')，读取时与默认值合并，避免旧数据缺字段。
+// 保存在 userData/ui-settings.json（旧版为 localStorage('mb_settings')，启动时自动迁移），读取时与默认值合并。
 // 主题取值：system = 跟随系统，light / dark = 强制
 const THEME_MODES = ['system', 'light', 'dark'];
 const DEFAULT_SETTINGS = {
@@ -5077,8 +5199,8 @@ const SEARCH_ENGINES = {
 
 function getSettings() {
   try {
-    const raw = localStorage.getItem('mb_settings');
-    if (raw) return Object.assign({}, DEFAULT_SETTINGS, JSON.parse(raw));
+    const data = loadUserStoreMigrated('uiSettings', 'mb_settings');
+    if (data) return Object.assign({}, DEFAULT_SETTINGS, data);
   } catch (_) {
     /* 数据损坏时回落默认值 */
   }
@@ -5087,7 +5209,7 @@ function getSettings() {
 
 function saveSettings() {
   try {
-    localStorage.setItem('mb_settings', JSON.stringify(settings));
+    persistUserStore('uiSettings', 'mb_settings', settings);
   } catch (_) {
     /* 忽略写入失败 */
   }
@@ -5240,6 +5362,115 @@ setAskSaveChk.addEventListener('change', () => {
   }
 });
 
+// ---------- 自动备份（主进程 auto-backup.js，配置存于 settings.json） ----------
+let backupStatusCache = null;
+let backupStatusSeq = 0;
+
+function formatBackupTime(ms) {
+  const d = new Date(Number(ms) || 0);
+  if (!ms || Number.isNaN(d.getTime())) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+    p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+function applyBackupStatus(s) {
+  if (!s || !s.ok) return;
+  backupStatusCache = s;
+  if (setBackupEnabledChk) setBackupEnabledChk.checked = !!s.enabled;
+  if (setBackupIntervalSel) setBackupIntervalSel.value = String(s.intervalDays || 7);
+  if (setBackupDirLabel) {
+    setBackupDirLabel.textContent = s.dir || '未设置';
+    setBackupDirLabel.title = s.dir || '尚未设置备份目录';
+  }
+  if (setBackupLastLabel) {
+    const t = s.lastAt || s.effectiveLastAt ? formatBackupTime(s.lastAt || s.effectiveLastAt) : '';
+    setBackupLastLabel.textContent = t || '尚未备份';
+    setBackupLastLabel.title = s.lastFile || '';
+  }
+}
+
+async function loadBackupStatus() {
+  if (!window.electronAPI || !window.electronAPI.backupStatus) return;
+  if (backupStatusCache) applyBackupStatus(backupStatusCache);
+  const seq = ++backupStatusSeq;
+  try {
+    const s = await window.electronAPI.backupStatus();
+    if (seq !== backupStatusSeq) return;
+    applyBackupStatus(s);
+  } catch (_) {
+    /* 保留当前显示值 */
+  }
+}
+
+async function saveBackupConfig(patch) {
+  if (!window.electronAPI || !window.electronAPI.backupSet) {
+    toast('当前环境不支持自动备份');
+    return null;
+  }
+  try {
+    const r = await window.electronAPI.backupSet(patch);
+    if (r && r.ok) {
+      applyBackupStatus(r);
+      return r;
+    }
+    toast('保存备份设置失败：' + ((r && r.error) || '未知错误'));
+    return r || null;
+  } catch (e) {
+    toast('保存备份设置失败：' + ((e && e.message) || e));
+    return null;
+  }
+}
+
+if (setBackupEnabledChk) {
+  setBackupEnabledChk.addEventListener('change', async () => {
+    const want = setBackupEnabledChk.checked;
+    const r = await saveBackupConfig({ enabled: want });
+    if (!r || !r.ok) {
+      // 失败回滚复选框，避免界面显示与配置不一致
+      setBackupEnabledChk.checked = !want;
+      if (setBackupIntervalSel && backupStatusCache) {
+        setBackupIntervalSel.value = String(backupStatusCache.intervalDays || 7);
+      }
+    }
+  });
+}
+if (setBackupIntervalSel) {
+  setBackupIntervalSel.addEventListener('change', () => {
+    saveBackupConfig({ intervalDays: Number(setBackupIntervalSel.value) });
+  });
+}
+if (setBackupDirChooseBtn) {
+  setBackupDirChooseBtn.addEventListener('click', async () => {
+    if (!window.electronAPI || !window.electronAPI.backupChooseDir) return;
+    try {
+      const r = await window.electronAPI.backupChooseDir();
+      if (r && r.ok && r.dir) await loadBackupStatus();
+    } catch (e) {
+      toast('选择备份目录失败：' + ((e && e.message) || e));
+    }
+  });
+}
+if (setBackupNowBtn) {
+  setBackupNowBtn.addEventListener('click', async () => {
+    if (!window.electronAPI || !window.electronAPI.backupRun) return;
+    setBackupNowBtn.disabled = true;
+    try {
+      const r = await window.electronAPI.backupRun();
+      if (r && r.ok) {
+        toast('已备份 ' + (r.files || 0) + ' 个文件到：' + r.path);
+      } else {
+        toast('备份失败：' + ((r && r.error) || '未知错误'));
+      }
+      await loadBackupStatus();
+    } catch (e) {
+      toast('备份失败：' + ((e && e.message) || e));
+    } finally {
+      setBackupNowBtn.disabled = false;
+    }
+  });
+}
+
 function openSettingsPanel() {
   applyTheme(); // 同步主题下拉框的显示值
   setHomeInput.value = settings.homeUrl;
@@ -5247,6 +5478,7 @@ function openSettingsPanel() {
   setRestoreChk.checked = !!settings.restoreSession;
   setNewTabChk.checked = !!settings.openLinksInNewTab;
   loadMainSettings(); // 下载目录等主进程设置
+  loadBackupStatus(); // 自动备份状态
   showPanel(settingsPanel);
 }
 
@@ -5273,7 +5505,7 @@ setNewTabChk.addEventListener('change', () => {
   saveSettings();
 });
 setClearHistoryBtn.addEventListener('click', () => {
-  localStorage.removeItem('mb_history');
+  clearHistory();
   if (!historyPanel.classList.contains('hidden')) renderHistory();
 });
 setClearBookmarksBtn.addEventListener('click', () => {
@@ -5282,7 +5514,7 @@ setClearBookmarksBtn.addEventListener('click', () => {
   refreshBookmarkStar();
 });
 setClearAllBtn.addEventListener('click', () => {
-  localStorage.removeItem('mb_history');
+  clearHistory();
   resetBookmarks();
   localStorage.removeItem('mb_tabs');
   renderBookmarks();
@@ -5386,8 +5618,9 @@ function applyZoomToTab(tab) {
   } catch (_) {
     /* 页面尚未就绪时忽略 */
   }
-  // PDF 阅读器工具栏上的缩放标签同步（非 PDF 页面是空操作）
-  pushZoomToPdfToolbar(tab.webview, zoomPercent(tab.zoomLevel || 0));
+  // PDF 阅读器工具栏上的缩放标签同步（非 PDF 页面是空操作）。
+  // 传未取整的百分比：工具栏反向缩放需要精确倍率，「适应宽度」可带小数。
+  pushZoomToPdfToolbar(tab.webview, Math.pow(1.2, tab.zoomLevel || 0) * 100);
   if (tab.id === activeTabId) updateZoomIndicator();
 }
 
@@ -8112,7 +8345,7 @@ async function mbDocPdfState(wv) {
 function pushZoomToPdfToolbar(wv, pct) {
   if (!wv) return;
   try {
-    wv.send('mb-pdf-zoom-push', { percent: Math.round(Number(pct) || 100) });
+    wv.send('mb-pdf-zoom-push', { percent: Math.round((Number(pct) || 100) * 100) / 100 });
   } catch (_) { /* 页面未就绪 */ }
 }
 
@@ -8821,7 +9054,7 @@ async function mbDocCommand(args, ownerTab) {
   }
 
   if (action === 'zoom') {
-    const pct = Math.max(30, Math.min(300, Math.floor(Number(args.percent) || 100)));
+    const pct = Math.max(30, Math.min(300, Math.round((Number(args.percent) || 100) * 100) / 100));
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。
     setZoomPercentFor(ownerTab || tab, pct);
     return { ok: true, percent: pct, note: '已缩放到 ' + pct + '%' };

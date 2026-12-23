@@ -7,14 +7,20 @@
   <link rel="stylesheet" href="styles.css" />
   <script>
     // 在样式首次绘制前套用已保存的主题，避免启动时先闪一下浅色再变深色。
-    // 这里刻意只做「读 localStorage + 打 data-theme」一件事，其它逻辑留在 renderer.js。
+    // 设置已迁到 userData/ui-settings.json：优先同步读文件；旧版本/降级环境再读 localStorage。
     (function () {
       var theme = 'system';
+      var settingsObj = null;
       try {
-        theme = (JSON.parse(localStorage.getItem('mb_settings') || '{}') || {}).theme || 'system';
-      } catch (e) {
-        /* 数据损坏时按跟随系统处理 */
+        if (window.electronAPI && typeof window.electronAPI.userStoreGetSync === 'function') {
+          var r = window.electronAPI.userStoreGetSync('uiSettings');
+          if (r && r.ok && r.exists && r.data) settingsObj = r.data;
+        }
+      } catch (e) { /* 文件不可用时回退 localStorage */ }
+      if (!settingsObj) {
+        try { settingsObj = JSON.parse(localStorage.getItem('mb_settings') || 'null'); } catch (e) { settingsObj = null; }
       }
+      theme = (settingsObj && settingsObj.theme) || 'system';
       var dark =
         theme === 'dark' ||
         (theme === 'system' &&
@@ -490,6 +496,30 @@
           <button id="set-import-bookmarks" type="button">导入…</button>
           <button id="set-export-bookmarks" type="button">导出…</button>
         </div>
+      </div>
+      <label class="settings-row settings-check">
+        <input id="set-backup-enabled" type="checkbox" />
+        <span>自动备份（ZIP：文字收藏、标注、阅读进度、书签、历史、设置）</span>
+      </label>
+      <div class="settings-row">
+        <span>备份周期</span>
+        <select id="set-backup-interval">
+          <option value="1">每天</option>
+          <option value="7">每周</option>
+          <option value="30">每月</option>
+        </select>
+      </div>
+      <div class="settings-row">
+        <span>备份目录</span>
+        <div class="settings-actions">
+          <span id="set-backup-dir" class="dl-dir" title="">未设置</span>
+          <button id="set-backup-dir-choose" type="button">更改…</button>
+          <button id="set-backup-now" type="button">立即备份</button>
+        </div>
+      </div>
+      <div class="settings-row">
+        <span>上次备份</span>
+        <span id="set-backup-last" class="dl-dir" title="">尚未备份</span>
       </div>
       <input id="set-import-file" type="file" accept=".html,.htm,text/html" hidden />
     </div>

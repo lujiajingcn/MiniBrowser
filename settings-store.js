@@ -14,7 +14,13 @@ const path = require('node:path');
 
 const DEFAULTS = {
   downloadDir: '', // 空串表示使用系统默认「下载」目录
-  askWhereToSave: false // 每次下载是否弹出保存位置对话框
+  askWhereToSave: false, // 每次下载是否弹出保存位置对话框
+  // 自动备份（见 auto-backup.js）
+  autoBackupEnabled: false,
+  autoBackupDir: '',
+  autoBackupIntervalDays: 7,
+  autoBackupLastAt: 0,
+  autoBackupLastFile: ''
 };
 
 let cache = null;

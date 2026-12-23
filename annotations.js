@@ -31,6 +31,7 @@ const path = require('node:path');
 const { ipcMain, app, shell } = require('electron');
 
 const ANNOTATIONS_DIR_NAME = 'Annotations';
+const SCHEMA_VERSION = 1; // 标注文件 JSON 格式版本
 const MAX_TEXT_LEN = 200000;
 const MAX_NOTE_LEN = 20000;
 const MAX_ITEMS = 2000;
@@ -104,7 +105,7 @@ function normalizeItem(raw) {
 
 /** 读取某文档的标注文件；不存在返回空结构。 */
 function loadDoc(docKey) {
-  const empty = { type: 'annotations-doc', docKey: String(docKey || ''), title: '', items: [] };
+  const empty = { type: 'annotations-doc', schemaVersion: SCHEMA_VERSION, docKey: String(docKey || ''), title: '', items: [] };
   let file;
   try {
     file = docFilePath(docKey);
@@ -137,6 +138,7 @@ function loadDoc(docKey) {
     file,
     doc: {
       type: 'annotations-doc',
+      schemaVersion: SCHEMA_VERSION,
       docKey: String(docKey || ''),
       title: clampStr(obj.title, MAX_TITLE_LEN),
       items
@@ -147,9 +149,11 @@ function loadDoc(docKey) {
 /** 原子写入：先写临时文件再 rename，避免崩溃留下半个 JSON。 */
 function writeDoc(file, doc) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  // 写入时统一带 schemaVersion（旧版本文件读取后也会升级到当前版本）
+  const out = Object.assign({}, doc, { schemaVersion: SCHEMA_VERSION });
   const tmp = file + '.tmp-' + process.pid + '-' + Date.now();
   try {
-    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2), 'utf8');
     fs.renameSync(tmp, file);
     return { ok: true };
   } catch (e) {
@@ -319,6 +323,7 @@ module.exports = {
   exportAnnotations,
   revealAnnotationsDir,
   TYPES,
+  SCHEMA_VERSION,
   MAX_TEXT_LEN,
   MAX_NOTE_LEN,
   MAX_ITEMS

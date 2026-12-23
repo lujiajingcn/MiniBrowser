@@ -119,6 +119,8 @@ const APP_ICON = app.isPackaged
 const net = require('node:net');
 const { setupDownloads } = require('./downloads');
 const { setupSettingsIpc } = require('./settings-store');
+const { setupUserStoreIpc } = require('./user-store');
+const { setupAutoBackup } = require('./auto-backup');
 const { setupVideoDownloads } = require('./video-download');
 const { setupVideoSniff } = require('./video-sniff');
 const { setupSavePage } = require('./save-page');
@@ -607,6 +609,8 @@ app.whenReady().then(() => {
   contentProtocol.registerHandler(protocol);
   setupDownloads();
   setupSettingsIpc();
+  setupUserStoreIpc();
+  setupAutoBackup();
   setupVideoDownloads();
   // 网络层媒体嗅探：补齐 DOM 扫描抓不到的源（跨域 iframe / DASH / 无扩展名 / 分离音轨）
   setupVideoSniff();

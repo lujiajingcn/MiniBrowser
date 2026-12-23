@@ -108,6 +108,20 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMainSetting: (key, value) => ipcRenderer.invoke('mb-settings-set', key, value),
   // 弹出系统目录选择框，返回所选路径（取消则返回空串）
   chooseDownloadDir: () => ipcRenderer.invoke('mb-choose-download-dir'),
+  // 用户数据文件存储（书签/历史/界面设置）：userData 下 JSON 文件，替代 localStorage
+  // 同步通道仅在正式窗口可用（需主进程已注册同步 IPC，避免诊断窗口永久阻塞）
+  userStoreGetSync: (name) =>
+    SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-get-sync', name) : { ok: false, exists: false, data: null, disabled: true },
+  userStoreSet: (name, data) => ipcRenderer.invoke('mb-user-store-set', name, data),
+  userStoreSetSync: (name, data) =>
+    SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-set-sync', name, data) : { ok: false, disabled: true },
+  userStoreRemoveSync: (name) =>
+    SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-remove-sync', name) : { ok: false, disabled: true },
+  // 自动备份：状态 / 配置 / 选择目录 / 立即备份
+  backupStatus: () => ipcRenderer.invoke('mb-backup-status'),
+  backupSet: (patch) => ipcRenderer.invoke('mb-backup-set', patch),
+  backupChooseDir: () => ipcRenderer.invoke('mb-backup-choose-dir'),
+  backupRun: () => ipcRenderer.invoke('mb-backup-run'),
   // 打开本地文件：可渲染类型返回 {ok:true,mode:'tab',url}，其余返回 {ok:true,mode:'system'}
   openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
   // 旧接口保留为别名（内部已走同一条通用通道）
