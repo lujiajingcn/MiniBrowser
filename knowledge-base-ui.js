@@ -154,11 +154,15 @@
     btn.type = 'button';
     btn.title = '个人知识库（收藏与标注的统一检索）';
     btn.setAttribute('aria-label', '个人知识库');
+    // 三节点知识网络：收藏 / 标注 / 笔记的汇聚关联，与文字收藏的双页书区分
     btn.innerHTML =
       '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v15H6.5A2.5 2.5 0 0 0 4 20.5z"/>' +
-      '<path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H19v-5"/>' +
-      '<path d="M8 7.5h7M8 11h7"/>' +
+      '<circle cx="12" cy="5.8" r="2.2"/>' +
+      '<circle cx="6" cy="17.2" r="2.2"/>' +
+      '<circle cx="18" cy="17.2" r="2.2"/>' +
+      '<path d="M10.8 8.1 7.2 14.9"/>' +
+      '<path d="M13.2 8.1 16.8 14.9"/>' +
+      '<path d="M8.6 17.2h6.8"/>' +
       '</svg>';
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
