@@ -169,6 +169,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-read', filePath),
   revealTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-reveal', filePath),
   deleteTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-delete', filePath),
+  // 个人知识库：统一检索 TextClips + Annotations，支持标签/个人笔记
+  kbList: (params) => ipcRenderer.invoke('mb-kb-list', params),
+  kbGet: (id) => ipcRenderer.invoke('mb-kb-get', id),
+  kbSetMeta: (payload) => ipcRenderer.invoke('mb-kb-set-meta', payload),
+  kbRefresh: () => ipcRenderer.invoke('mb-kb-refresh'),
+  kbReveal: () => ipcRenderer.invoke('mb-kb-reveal'),
   // 文档标注（高亮/下划线/批注/书签）：按 docKey 分文件存于程序同级 Annotations/
   annoList: (docKey) => ipcRenderer.invoke('mb-anno-list', docKey),
   annoSave: (payload) => ipcRenderer.invoke('mb-anno-save', payload),
@@ -497,6 +503,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-session-doc-ui-script';
       s.src = 'session-doc-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 个人知识库 UI 独立注入：工具栏入口 + 检索/标签/笔记面板，不改 index.html / styles.css / renderer.js。
+(function injectKnowledgeBaseUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-knowledge-base-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-knowledge-base-ui-script';
+      s.src = 'knowledge-base-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

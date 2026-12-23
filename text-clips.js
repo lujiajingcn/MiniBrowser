@@ -270,6 +270,8 @@ function setupTextClips() {
   require('./book-summary').setupBookSummary();
   // 划词翻译/词典同理，聚在这里注册。
   require('./dictionary').setupDictionary();
+  // 个人知识库（汇聚文字收藏 + 标注）同理，聚在这里注册。
+  require('./knowledge-base').setupKnowledgeBase();
 }
 
 module.exports = {
