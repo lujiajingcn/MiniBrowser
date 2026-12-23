@@ -2476,7 +2476,10 @@
     window.mbAgentPendingMeta = ctx;
     window.mbAgentPendingSelection = text;
     updateContextChip(text, ctx);
-    el.input.value = '请解释下面这段网页文字：\n' + text.slice(0, 4000);
+    const prefix = opts && typeof opts.promptPrefix === 'string' && opts.promptPrefix
+      ? opts.promptPrefix
+      : '请解释下面这段网页文字：\n';
+    el.input.value = prefix + text.slice(0, 4000);
     syncSendState();
     el.input.focus();
     // 默认只预填，让用户能先改问题再发送；文档划词卡片传 autoSend 时直接发送。

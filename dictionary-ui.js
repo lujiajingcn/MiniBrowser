@@ -44,6 +44,7 @@
       '#mb-dict-card .mb-dict-tags{margin-left:auto;color:#8250df;font-size:11px}',
       '#mb-dict-card .mb-dict-entry{margin:6px 0}',
       '#mb-dict-card .mb-dict-def{white-space:pre-wrap;word-break:break-word}',
+      '#mb-dict-card .mb-dict-sentence{white-space:pre-wrap;word-break:break-word;color:#24292f;line-height:1.6;max-height:180px;overflow:auto}',
       '#mb-dict-card .mb-dict-via{color:#8c959f;font-size:11px;margin-top:4px}',
       '#mb-dict-card .mb-dict-sug{color:#57606a;font-size:12px}',
       '#mb-dict-card .mb-dict-sug a{color:#0969da;cursor:pointer;margin-right:8px}',
@@ -83,6 +84,22 @@
     return String(s == null ? '' : s)
       .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  /**
+   * 选区是不是「句子/短语」而不是单个英文单词。
+   *
+   * 离线词库按单词查（stripWord 后不带空格，且 ≤64 字），句子直接送查词只会
+   * 得到「未收录」或「查询词为空或过长」；这类选区应改走 AI 翻译/解释菜单。
+   */
+  const CJK_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff]/;
+  function isSentenceSelection(text) {
+    const s = String(text || '').trim();
+    if (!s) return false;
+    if (s.length > 64) return true;
+    if (/\s/.test(s)) return true;
+    if (CJK_RE.test(s)) return true;
+    return false;
   }
 
   function placeAt(x, anchorY) {
@@ -229,6 +246,41 @@
         if (btn.textContent === '收藏失败') btn.textContent = '收藏单词';
       }, 2000);
     }
+  }
+
+  /** 句子选区：不查词，直接给「在智能体中翻译/解释这句话」两个入口。 */
+  function renderSentenceCard(text, seq) {
+    if (seq !== reqSeq) return;
+    currentResult = null;
+    body.innerHTML = '';
+    const quote = document.createElement('div');
+    quote.className = 'mb-dict-sentence';
+    quote.textContent = text;
+    body.appendChild(quote);
+
+    const actions = document.createElement('div');
+    actions.className = 'mb-dict-actions mb-dict-sentence-actions';
+    const askSentence = (action) => {
+      if (!window.mbAgentAsk) return;
+      const prefix = action === 'translate'
+        ? '请翻译下面这句话：\n'
+        : '请解释下面这句话：\n';
+      window.mbAgentAsk(currentText, { action: action }, { autoSend: true, promptPrefix: prefix });
+    };
+    const translateBtn = document.createElement('button');
+    translateBtn.className = 'mb-dict-sentence-translate';
+    translateBtn.textContent = '在智能体中翻译这句话';
+    translateBtn.addEventListener('click', () => askSentence('translate'));
+    actions.appendChild(translateBtn);
+    const explainBtn = document.createElement('button');
+    explainBtn.className = 'mb-dict-sentence-explain';
+    explainBtn.textContent = '在智能体中解释这句话';
+    explainBtn.addEventListener('click', () => askSentence('explain'));
+    actions.appendChild(explainBtn);
+    body.appendChild(actions);
+
+    card.classList.add('mb-dict-show');
+    placeAt(card._x || 0, card._anchorY || 0);
   }
 
   // 渲染离线查词结果
@@ -429,6 +481,13 @@
     card._anchorY = pt.y;
     // 划词锚点来自 mb-anno-selection（已含 start/end/prefix/suffix/heading）
     setLookupContext(wv, anchor);
+    // 句子不送离线词库（否则会弹「查询词为空或过长」），直接展示 AI 翻译/解释菜单
+    if (isSentenceSelection(text)) {
+      currentText = text;
+      const seq = ++reqSeq;
+      renderSentenceCard(text, seq);
+      return;
+    }
     doLookup(text);
   }
 
