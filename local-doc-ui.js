@@ -85,8 +85,18 @@
     }
   }
 
+  function mbKeyOfUrl(url) {
+    try {
+      const u = new URL(String(url || ''));
+      return u.searchParams.get('mbKey') || '';
+    } catch (_) { return ''; }
+  }
+
   function docKeyOf(url) {
     if (!url) return '';
+    // 文档库副本带 ?mbKey=原 docKey：沿用原文档身份，标注/进度/索引不断链。
+    const libKey = mbKeyOfUrl(url);
+    if (libKey) return libKey;
     // 本地 PDF（自建阅读器）统一回落到 file:// docKey，兼容历史进度/标注/索引。
     if (isPdfViewUrl(url)) return pdfDocKeyOf(url);
     try {

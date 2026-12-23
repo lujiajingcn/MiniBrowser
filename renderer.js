@@ -67,6 +67,13 @@ const savedPagesList = document.getElementById('saved-pages-list');
 const savedPagesRefreshBtn = document.getElementById('saved-pages-refresh');
 const savedPagesDirBtn = document.getElementById('saved-pages-dir');
 const savedPagesDirPath = document.getElementById('saved-pages-dirpath');
+const docLibraryBtn = document.getElementById('doc-library');
+const docLibraryPanel = document.getElementById('doc-library-panel');
+const docLibraryList = document.getElementById('doc-library-list');
+const docLibrarySaveCurrentBtn = document.getElementById('doc-library-save-current');
+const docLibraryRefreshBtn = document.getElementById('doc-library-refresh');
+const docLibraryDirBtn = document.getElementById('doc-library-dir');
+const docLibraryDirPath = document.getElementById('doc-library-dirpath');
 const textClipsBtn = document.getElementById('text-clips');
 const textClipsPanel = document.getElementById('text-clips-panel');
 const textClipsList = document.getElementById('text-clips-list');
@@ -1939,6 +1946,10 @@ function showPageContextMenu(x, y) {
   });
   // 无框模式下工具栏隐藏，右键菜单是打开本地文件的备用入口。
   item('打开本地文件…', () => { openLocalFile(); });
+  // 文档库：把当前本地 PDF / 单文件转换文档复制进 MiniBrowser，原文件删掉也能读。
+  const libTab = activeTab();
+  const libUrl = libTab && libTab.url && String(libTab.url).indexOf('mb-view://') === 0 ? libTab.url : '';
+  if (libUrl) item('保存当前文档到文档库（复制副本）', () => { saveCurrentDocToLibrary(); });
   divider();
   item('开发者工具（应用，查看智能体日志）', () => {
     if (window.electronAPI && window.electronAPI.openHostDevTools) {
@@ -4849,6 +4860,246 @@ savedPagesDirBtn.addEventListener('click', async (e) => {
   }
 });
 
+// ---------- 文档库（本地 PDF / 单文件文档副本） ----------
+function fmtDocBytes(n) {
+  const v = Number(n) || 0;
+  if (v < 1024) return v + ' B';
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1) + ' KB';
+  if (v < 1024 * 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB';
+  return (v / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+function fmtDocTime(iso) {
+  const s = String(iso || '');
+  if (!s) return '';
+  try {
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return s.slice(0, 16).replace('T', ' ');
+    const p = (x) => String(x).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  } catch (_) { return s; }
+}
+
+function docLibraryKindLabel(kind, ext) {
+  if (kind === 'pdf') return 'PDF';
+  return String(ext || kind || '').toUpperCase() || '文档';
+}
+
+function activeDocLibraryUrl() {
+  const t = activeTab();
+  const url = t ? String(t.url || '') : '';
+  return url.indexOf('mb-view://') === 0 ? url : '';
+}
+
+async function saveCurrentDocToLibrary() {
+  const url = activeDocLibraryUrl();
+  if (!url) {
+    toast('当前不是本地 PDF 或单文件转换文档，无法保存到文档库');
+    return false;
+  }
+  if (!window.electronAPI || !window.electronAPI.saveDocToLibrary) {
+    toast('文档库功能不可用');
+    return false;
+  }
+  if (docLibrarySaveCurrentBtn) docLibrarySaveCurrentBtn.disabled = true;
+  try {
+    const r = await window.electronAPI.saveDocToLibrary(url);
+    if (!r || !r.ok) {
+      toast('保存失败：' + ((r && r.error) || '未知错误'));
+      return false;
+    }
+    const name = r.entry && r.entry.name ? r.entry.name : '文档';
+    toast((r.already ? '文档库中已有该文档：' : '已保存副本到文档库：') + name);
+    if (!docLibraryPanel.classList.contains('hidden')) renderDocLibrary();
+    return true;
+  } catch (e) {
+    toast('保存失败：' + ((e && e.message) || e));
+    return false;
+  } finally {
+    if (docLibrarySaveCurrentBtn) docLibrarySaveCurrentBtn.disabled = false;
+  }
+}
+
+function docLibraryPlaceholder(text) {
+  const li = document.createElement('li');
+  li.className = 'saved-page-empty';
+  li.textContent = text;
+  docLibraryList.appendChild(li);
+}
+
+async function renderDocLibrary() {
+  if (!docLibraryList) return;
+  docLibraryList.innerHTML = '';
+  docLibraryPlaceholder('读取中…');
+  if (!window.electronAPI || !window.electronAPI.listDocLibrary) {
+    docLibraryList.innerHTML = '';
+    docLibraryPlaceholder('当前环境不支持文档库');
+    return;
+  }
+  let res;
+  try {
+    res = await window.electronAPI.listDocLibrary();
+  } catch (e) {
+    docLibraryList.innerHTML = '';
+    docLibraryPlaceholder('读取失败：' + ((e && e.message) || e));
+    return;
+  }
+  docLibraryDirPath.textContent = res && res.dir ? res.dir : '';
+  docLibraryDirPath.title = res && res.dir ? res.dir : '';
+  docLibraryList.innerHTML = '';
+  if (!res || !res.ok) {
+    docLibraryPlaceholder('读取失败：' + ((res && res.error) || '未知错误'));
+    return;
+  }
+  const docs = Array.isArray(res.docs) ? res.docs : [];
+  if (!docs.length) {
+    docLibraryPlaceholder('还没有文档。打开本地 PDF / Markdown / EPUB / Word 等文档后，点击上方「保存当前文档」或右键菜单即可保存副本。');
+    return;
+  }
+  docs.forEach((rec) => {
+    const li = document.createElement('li');
+    li.className = 'saved-page-item';
+    li.title = rec.originalPath || rec.name || '';
+
+    const name = document.createElement('div');
+    name.className = 'sp-name';
+    name.textContent = rec.name || '文档';
+    li.appendChild(name);
+
+    const meta = document.createElement('div');
+    meta.className = 'sp-meta';
+    meta.textContent = [
+      docLibraryKindLabel(rec.kind, rec.ext),
+      fmtDocBytes(rec.size),
+      fmtDocTime(rec.createdAt),
+      rec.exists === false ? '副本丢失' : ''
+    ].filter(Boolean).join(' · ');
+    li.appendChild(meta);
+
+    if (rec.originalPath) {
+      const src = document.createElement('div');
+      src.className = 'sp-source';
+      src.textContent = '原路径：' + rec.originalPath;
+      src.title = rec.originalPath;
+      li.appendChild(src);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'sp-actions';
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.textContent = '打开';
+    openBtn.title = '从文档库副本在新标签中打开（原文件删除也能阅读）';
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openDocLibraryEntry(rec);
+    });
+    const locateBtn = document.createElement('button');
+    locateBtn.type = 'button';
+    locateBtn.textContent = '定位';
+    locateBtn.title = '在文件管理器中定位文档库副本';
+    locateBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!window.electronAPI || !window.electronAPI.revealDocLibrary) return;
+      try {
+        const r = await window.electronAPI.revealDocLibrary(rec.id);
+        if (r && r.ok === false) toast('定位失败：' + (r.error || '未知错误'));
+      } catch (err) {
+        toast('定位失败：' + ((err && err.message) || err));
+      }
+    });
+    const deleteBtn = document.createElement('button');
+    deleteBtn.type = 'button';
+    deleteBtn.className = 'sp-delete';
+    deleteBtn.textContent = '删除';
+    deleteBtn.title = '删除文档库副本（移入回收站，可恢复；不影响原文件）';
+    deleteBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!window.electronAPI || !window.electronAPI.deleteDocLibrary) return;
+      if (!window.confirm('从文档库删除「' + (rec.name || '文档') + '」？\n只会把 MiniBrowser 里的副本移入回收站，不影响原文件。')) return;
+      deleteBtn.disabled = true;
+      try {
+        const r = await window.electronAPI.deleteDocLibrary(rec.id);
+        if (r && r.ok) {
+          toast('已从文档库删除：' + (rec.name || '文档'));
+          renderDocLibrary();
+        } else {
+          toast('删除失败：' + ((r && r.error) || '未知错误'));
+          deleteBtn.disabled = false;
+        }
+      } catch (err) {
+        toast('删除失败：' + ((err && err.message) || err));
+        deleteBtn.disabled = false;
+      }
+    });
+    actions.appendChild(openBtn);
+    actions.appendChild(locateBtn);
+    actions.appendChild(deleteBtn);
+    li.appendChild(actions);
+
+    li.addEventListener('click', () => { openDocLibraryEntry(rec); });
+    docLibraryList.appendChild(li);
+  });
+}
+
+async function openDocLibraryEntry(rec) {
+  if (!rec) return;
+  if (!window.electronAPI || !window.electronAPI.openDocLibrary) return;
+  try {
+    const r = await window.electronAPI.openDocLibrary(rec.id);
+    if (!r || !r.ok) {
+      toast('打开失败：' + ((r && r.error) || '未知错误'));
+      return;
+    }
+    createTab(r.url);
+    docLibraryPanel.classList.add('hidden');
+  } catch (e) {
+    toast('打开失败：' + ((e && e.message) || e));
+  }
+}
+
+if (docLibraryBtn) {
+  docLibraryBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    renderDocLibrary();
+    showPanel(docLibraryPanel);
+  });
+}
+if (docLibrarySaveCurrentBtn) {
+  docLibrarySaveCurrentBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    saveCurrentDocToLibrary();
+  });
+}
+if (docLibraryRefreshBtn) {
+  docLibraryRefreshBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    renderDocLibrary();
+  });
+}
+if (docLibraryDirBtn) {
+  docLibraryDirBtn.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    if (!window.electronAPI || !window.electronAPI.openDocLibraryDir) return;
+    try {
+      const r = await window.electronAPI.openDocLibraryDir();
+      if (r && r.ok === false) toast('打开目录失败：' + (r.error || '未知错误'));
+    } catch (err) {
+      toast('打开目录失败：' + ((err && err.message) || err));
+    }
+  });
+}
+document.addEventListener('click', (e) => {
+  if (
+    docLibraryPanel &&
+    !docLibraryPanel.classList.contains('hidden') &&
+    !docLibraryPanel.contains(e.target) &&
+    e.target !== docLibraryBtn
+  ) {
+    docLibraryPanel.classList.add('hidden');
+  }
+});
+
 // ---------- 文字收藏（选中文字的 JSON 存档） ----------
 // 列表只拿预览，正文由 readTextClip 按需读取；点击条目在面板内显示纯文本正文。
 let currentTextClip = null;
@@ -5370,7 +5621,7 @@ function openUrlFromPage(url, referrer = '') {
 
 // 浮层面板互斥：打开一个时收起其它
 function showPanel(panel) {
-  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, textClipsPanel].forEach((p) => {
+  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel].forEach((p) => {
     if (p !== panel) p.classList.add('hidden');
   });
   panel.classList.toggle('hidden');
@@ -5382,7 +5633,7 @@ function showPanel(panel) {
 // mb-page-pointer-down 转发到这里。三个面板共用 showPanel 做互斥，
 // 关闭行为也应一致（都只是加 hidden，不需要额外清理）。
 function closePanelsOnOutsideClick() {
-  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel, textClipsPanel].forEach((p) => {
+  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel].forEach((p) => {
     if (p) p.classList.add('hidden');
   });
 }

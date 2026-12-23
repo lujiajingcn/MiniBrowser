@@ -109,6 +109,10 @@
       <path d="M5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5" />
       <path d="M10 12.5h4" />
     </symbol>
+    <symbol id="i-library" viewBox="0 0 24 24">
+      <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10a2 2 0 0 1 2 2v13a2 2 0 0 0-2-2H5.5A1.5 1.5 0 0 1 4 15.5z" />
+      <path d="M20 5.5A1.5 1.5 0 0 0 18.5 4H14a2 2 0 0 0-2 2v13a2 2 0 0 1 2-2h4.5a1.5 1.5 0 0 0 1.5-1.5z" />
+    </symbol>
     <!-- 智能体「执行产物」入口：立体包裹盒，和「归档」的正面盒子明显区分 -->
     <symbol id="i-artifacts" viewBox="0 0 24 24">
       <path d="M12 2.9 20.2 7.45v9.1L12 21.1 3.8 16.55v-9.1z" />
@@ -282,6 +286,9 @@
       <button id="saved-pages" title="已保存页面（离线存档）" aria-label="已保存页面">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-archive"></use></svg>
       </button>
+      <button id="doc-library" title="文档库（已保存到 MiniBrowser 的本地文档副本）" aria-label="文档库">
+        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
+      </button>
       <button id="text-clips" title="文字收藏（选中文字的 JSON 存档）" aria-label="文字收藏">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-textclip"></use></svg>
       </button>
@@ -413,6 +420,19 @@
     </div>
     <div id="saved-pages-dirpath" class="saved-pages-dirpath" title=""></div>
     <ul id="saved-pages-list" class="saved-pages-list"></ul>
+  </div>
+
+  <div id="doc-library-panel" class="saved-pages-panel hidden">
+    <div class="saved-pages-head">
+      <span>文档库</span>
+      <div class="saved-pages-actions">
+        <button id="doc-library-save-current" type="button" title="把当前本地 PDF / 单文件文档复制保存到文档库">保存当前文档</button>
+        <button id="doc-library-refresh" type="button" title="重新扫描文档库">刷新</button>
+        <button id="doc-library-dir" type="button" title="打开文档库目录">打开目录</button>
+      </div>
+    </div>
+    <div id="doc-library-dirpath" class="saved-pages-dirpath" title=""></div>
+    <ul id="doc-library-list" class="saved-pages-list"></ul>
   </div>
 
   <div id="text-clips-panel" class="text-clips-panel hidden">

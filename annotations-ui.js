@@ -230,6 +230,11 @@
   // ---------------- 工具函数 ----------------
   function normalizeDocKey(url) {
     if (!url) return '';
+    // 统一走 MbLocalDocUI：处理 PDF 回落与文档库副本的 ?mbKey= 原文档身份。
+    if (LD.docKeyOf) {
+      const k = LD.docKeyOf(url);
+      if (k) return k;
+    }
     // 本地 PDF（自建阅读器）的 docKey 统一回落到 file:// URL，历史标注继续命中。
     if (LD.pdfDocKeyOf && LD.isPdfViewUrl && LD.isPdfViewUrl(url)) {
       const key = LD.pdfDocKeyOf(url);

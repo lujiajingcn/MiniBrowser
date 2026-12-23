@@ -53,7 +53,17 @@ function pdfFileUrlOf(url) {
   return p ? pathToFileURL(p).href : '';
 }
 
+function mbKeyFromUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.searchParams.get('mbKey') || '';
+  } catch (_) { return ''; }
+}
+
 function pdfDocKeyOf(url) {
+  // 文档库副本携带原文档 docKey：标注/进度/全文索引继续命中历史数据。
+  const mb = mbKeyFromUrl(url);
+  if (mb) return mb;
   const fu = pdfFileUrlOf(url);
   if (fu) return fu;
   return String(url || '').split('#')[0].split('?')[0];
@@ -126,6 +136,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
   // 旧接口保留为别名（内部已走同一条通用通道）
   openLocalPdf: () => ipcRenderer.invoke('mb-open-local-file'),
+  // 文档库：把当前本地 PDF / 单文件转换文档复制保存到应用目录，原文件删除后仍可打开
+  saveDocToLibrary: (url) => ipcRenderer.invoke('mb-doc-library-save', url),
+  listDocLibrary: () => ipcRenderer.invoke('mb-doc-library-list'),
+  openDocLibrary: (id) => ipcRenderer.invoke('mb-doc-library-open', id),
+  deleteDocLibrary: (id) => ipcRenderer.invoke('mb-doc-library-delete', id),
+  revealDocLibrary: (id) => ipcRenderer.invoke('mb-doc-library-reveal', id),
+  openDocLibraryDir: () => ipcRenderer.invoke('mb-doc-library-dir'),
   // 本地 PDF 阅读器 URL 工具：渲染层统一用它判断 PDF、还原文件路径、
   // 生成历史一致的 docKey（file:// 形式）。
   pdfIsViewUrl: (url) => pdfIsViewUrl(url),

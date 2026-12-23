@@ -125,6 +125,7 @@ const { setupVideoDownloads } = require('./video-download');
 const { setupVideoSniff } = require('./video-sniff');
 const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
+const { setupDocLibrary } = require('./doc-library');
 const { setupTextClips } = require('./text-clips');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
@@ -618,6 +619,7 @@ app.whenReady().then(() => {
   require('./video-fallback').setupVideoFallback();
   setupSavePage();
   setupSavedPages();
+  setupDocLibrary();
   setupTextClips();
   // 侧边栏智能体：配置 / 会话 / 流式模型 / 工具白名单（纯逻辑在 agent-protocol.js）
   setupAgent();
