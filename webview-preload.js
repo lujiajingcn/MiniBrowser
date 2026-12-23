@@ -2561,7 +2561,12 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       if (sel && sel.rangeCount > 0 && !sel.isCollapsed) return;
     } catch (_) { /* ignore */ }
     const hit = pickWordAt(e.clientX, e.clientY);
-    if (!hit) return;                    // 落点不是英文词 → 什么都不做
+    if (!hit) {
+      // 落在空白 / 中文 / 标点上：不猜词，但取消上一个词的选中状态
+      // （点读模式下高亮是「当前选中词」的唯一反馈，点空白仍留着会像卡住）。
+      clearHighlight();
+      return;
+    }
     try { e.preventDefault(); } catch (_) { /* ignore */ }
     // 先算位置锚点再高亮：兜底高亮可能包裹 span 改动 DOM 结构（textContent 不变），
     // 但 Range 指向的文本节点会被 split，提前算好偏移更稳。

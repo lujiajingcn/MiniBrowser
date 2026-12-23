@@ -246,6 +246,18 @@ app.whenReady().then(async () => {
 
       const hl = await guestHighlighted(docGuest);
       check('被点的词在页面上高亮', hl === true, String(hl));
+
+      // ③b 点空白处：取消上一个词的选中高亮
+      await clickAt(docGuest, { x: 640, y: 520 });
+      await sleep(300);
+      const hlBlank = await guestHighlighted(docGuest);
+      check('点读模式点击空白处取消单词选中状态', hlBlank === false, String(hlBlank));
+
+      // 重新点词恢复高亮，供下一步验证「关掉点读清除高亮」
+      await clickAt(docGuest, pt);
+      await sleep(500);
+      const hlAgain = await guestHighlighted(docGuest);
+      check('再次点击单词重新高亮', hlAgain === true, String(hlAgain));
     }
 
     // ④ 关掉点读 → guest 清除高亮（必须在切换激活标签之前做：
