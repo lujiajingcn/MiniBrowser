@@ -2042,6 +2042,15 @@ ipcRenderer.on('mb-pdf-zoom-push', (_e, payload) => {
   } catch (_) { /* ignore */ }
 });
 
+// 宿主下发「适应宽度」保持态（标签/文档记住的状态）→ 转成页面 DOM 事件
+ipcRenderer.on('mb-pdf-fit-push', (_e, payload) => {
+  try {
+    window.dispatchEvent(new CustomEvent('mb-pdf-fit', {
+      detail: { fit: !!(payload && payload.fit) }
+    }));
+  } catch (_) { /* ignore */ }
+});
+
 // 宿主下发整篇文档的标注列表 → 渲染
 let lastAnnoItems = [];
 ipcRenderer.on('mb-anno-apply', (_e, payload) => {

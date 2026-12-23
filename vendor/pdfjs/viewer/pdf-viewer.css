@@ -4,6 +4,12 @@ html, body {
   background: #525659;
 }
 
+/* hidden 属性必须压过 .tb/.tb-btn 等作者的 display:flex；否则 PDF 还在建骨架、
+   尚未拿到宿主缩放百分比时工具栏就提前露出来，会被整页缩放放得很大。 */
+[hidden] {
+  display: none !important;
+}
+
 body {
   min-height: 100%;
   font: 12px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
@@ -198,8 +204,11 @@ body {
 .hud {
   position: fixed;
   left: 50%;
-  bottom: 16px;
-  transform: translateX(-50%);
+  /* 页码浮层和顶部工具栏一样属于阅读器 UI，不能跟着宿主整页放大：
+     按反向倍率缩回，同时把底部留白换算成恒定的屏幕距离。 */
+  bottom: calc(16px * var(--mb-pdf-zoom-inv, 1));
+  transform: translateX(-50%) scale(var(--mb-pdf-zoom-inv, 1));
+  transform-origin: 50% 100%;
   z-index: 10;
   background: rgba(13, 17, 23, 0.82);
   border-radius: 14px;

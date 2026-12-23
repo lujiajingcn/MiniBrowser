@@ -32,10 +32,23 @@
   const tbZoomLabel = document.getElementById('mbTbZoomLabel');
   const tbFindInput = document.getElementById('mbTbFind');
   const tbFitWidthBtn = document.getElementById('mbTbFitWidth');
+  // 按钮两态：适应宽度（左右边缘 + 向外箭头）与真实大小（中间竖线 +
+  // 左右两侧箭头一起指向它）。先保存 HTML 原图标，切回时原样恢复；不插入文本节点。
+  const FIT_WIDTH_ICON_HTML = tbFitWidthBtn ? tbFitWidthBtn.innerHTML : '';
+  const ACTUAL_SIZE_ICON_HTML =
+    '<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false">' +
+    '<path d="M6 2.4v7.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>' +
+    '<path d="M1.4 6h3.2M10.6 6H7.4" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>' +
+    '<path d="M3.4 4.8 4.6 6l-1.2 1.2M8.6 4.8 7.4 6l1.2 1.2" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    '</svg>';
+  let fitBtnUiIsActual = false;
   const lib = window.pdfjsLib;
 
   let pdfDoc = null;
   let pages = [];
+  // baseScale 是打开文档时定下的布局基线；fit 模式下超过宿主缩放上下限时，
+  // scale 会相对它临时放大/缩小页面布局，把多出来的倍率交给页面自身。
+  let baseScale = 1;
   let scale = 1;
   let currentPage = 1;
   let hudTimer = 0;
@@ -159,6 +172,11 @@
   let tbZoomFactor = 1;
   // 与宿主 renderer.js 的 ZOOM_PERCENT_PRESETS 保持一致，± 按档位走
   const TB_ZOOM_PRESETS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+  // 宿主 zoom 按钮与 Electron 页面缩放允许的范围（Electron 实测到 500%）。
+  // 适配宽度优先只改宿主应用缩放，让按钮切换一步到位；只有超过 Electron
+  // 上限的极端窗口才把多出的倍率转成文档布局 scale，避免卡在边界留空隙。
+  const APP_ZOOM_MIN_PCT = 30;
+  const APP_ZOOM_MAX_PCT = 500;
 
   function sendToolbarCmd(action, args) {
     try {
@@ -178,10 +196,11 @@
   /**
    * 标签口径：**文档实际放大倍数** = 布局缩放 scale × 应用缩放 tbZoomPct。
    *
-   * PDF 有两层缩放：布局缩放（打开时按宽度铺满算出的固定比例，为了文本层
-   * 字符偏移稳定不再变）与应用缩放（宿主 setZoomLevel 整帧放大）。屏幕上文档
-   * 的真实大小是两者之积；只显示应用缩放会漏掉布局缩放那一层——阅读区比
-   * 页面窄时标签写着 100%，文档实际只有 67%。所以标签按文档倍数显示。
+   * PDF 有两层缩放：布局缩放（打开时的 baseScale，为了文本层字符偏移稳定
+   * 不重建文本 DOM；适应宽度超过宿主缩放上限时仅等比调整页面几何）与应用
+   * 缩放（宿主 setZoomLevel 整帧放大）。屏幕上文档的真实大小是两者之积；
+   * 只显示应用缩放会漏掉布局缩放那一层——阅读区比页面窄时标签写着 100%，
+   * 文档实际只有 67%。所以标签按文档倍数显示。
    */
   function docZoomPct() {
     return Math.max(1, Math.round((scale || 1) * tbZoomPct));
@@ -193,7 +212,8 @@
 
   /** 宿主推送的应用缩放百分比（菜单 / Ctrl+滚轮 / 智能体 zoom 都会推）。 */
   function setToolbarZoom(pct) {
-    tbZoomPct = Math.max(30, Math.min(300, Math.round(Number(pct) || 100)));
+    tbZoomPct = Math.max(APP_ZOOM_MIN_PCT, Math.min(APP_ZOOM_MAX_PCT,
+      Math.round((Number(pct) || 100) * 100) / 100));
     tbZoomFactor = tbZoomPct / 100;
     // 工具栏反向缩放：页面被 setZoomLevel 整帧放大 Z 倍，工具栏按 1/Z 缩回去。
     try {
@@ -215,26 +235,29 @@
       for (const p of TB_ZOOM_PRESETS) {
         if (p > cur + 0.5) { next = p; break; }
       }
-      if (next == null) next = Math.min(300, cur + 10);
+      if (next == null) next = Math.min(APP_ZOOM_MAX_PCT, cur + 10);
     } else {
       for (let i = TB_ZOOM_PRESETS.length - 1; i >= 0; i--) {
         if (TB_ZOOM_PRESETS[i] < cur - 0.5) { next = TB_ZOOM_PRESETS[i]; break; }
       }
-      if (next == null) next = Math.max(30, cur - 10);
+      if (next == null) next = Math.max(APP_ZOOM_MIN_PCT, cur - 10);
     }
     const appPct = Math.round(next / (scale || 1));
-    return Math.max(30, Math.min(300, appPct));
+    return Math.max(APP_ZOOM_MIN_PCT, Math.min(APP_ZOOM_MAX_PCT, appPct));
   }
 
   /**
    * 「适应宽度」：让页面宽度撑满阅读区宽度。
    *
-   * 实现走**宿主缩放**（webview.setZoomLevel），而不是改阅读器内部 scale
-   * 重建页面：文本层的 --scale-factor 必须与画布 scale 一致，重建文本层在
-   * 书级 PDF 上要几分钟，还会动到标注锚点依赖的字符偏移；浏览器级缩放把
-   * 画布与文本层一起等比放大，两者始终对齐，且是即时的。
+   * 常规范围走**宿主缩放**（webview.setZoomLevel，30%~500%），不改页面布局：
+   * 浏览器级缩放把画布与文本层一起等比放大，两者始终对齐，且是即时的。
+   * 窗口继续变大、所需应用缩放超过宿主上限时，只靠宿主缩放必然停在 500%
+   * 并在页面左右留下空隙。这时把超出的倍率转成 PDF 布局 scale 的增长：
+   * pdf.js 文本层的字号由 --scale-factor 驱动、位置按页宽百分比定位，画布
+   * 由 CSS 100% 拉伸，因此不用重建文本 DOM 或破坏标注字符偏移；视口尺寸
+   * 变化后再按需重绘可见页即可恢复清晰度。
    *
-   * 不能固定派发 100%：布局缩放 scale 只在打开时按当时宽度算一次，之后
+   * 不能固定派发 100%：baseScale 只在打开时按当时宽度算一次，之后
    * 窗口缩放 / 侧边栏开合 / 并排视图都会改变阅读区宽度，此时 100% 既可能
    * 超出阅读区出现横向滚动，也可能留下大片空白。
    *
@@ -242,13 +265,13 @@
    *   Chromium 页面缩放会改变布局视口：clientWidth 与 Z 大致成反比，
    *   所以阅读区在 100% 口径下的宽度 Wd = clientWidth * Z（与缩放无关，只随
    *   宿主给的 webview 宽度变化）；页面元素 CSS 宽 P 在打开后固定不变。
-   *   目标态要求「P = 视口 CSS 宽 - 边距」，对应 100% 口径宽度：
-   *     Z' * (P + TB_FIT_MARGIN) = Wd  →  pct' = pct * clientWidth / (P + 边距)。
-   * 结果按宿主允许的 30%~300% 夹取。
+   *   目标态要求页面与阅读区等宽（不留左右间隙），对应 100% 口径宽度：
+   *     Z' * P = Wd  →  pct' = pct * clientWidth / P。
+   * 对外的 fitWidthPercent() 仍按宿主允许的 30%~500% 返回；真正应用时由
+   * computeFitPlan() 分配「宿主缩放 + 布局缩放」的组合。
    */
-  const TB_FIT_MARGIN = 36;
 
-  async function fitWidthPercent() {
+  function fitWidthRawPercent() {
     const entry = pages[0];
     if (!pdfDoc || !entry || !entry.el) return null;
     // 页面实际 CSS 宽度（.page 元素宽度 = 画布宽度，最贴近渲染值）
@@ -256,8 +279,199 @@
     if (!pageCssWidth) return null;
     const clientW = document.documentElement.clientWidth || 900;
     const pct = tbZoomPct || 100;
-    const next = Math.round(pct * clientW / (pageCssWidth + TB_FIT_MARGIN));
-    return Math.max(30, Math.min(300, next));
+    return pct * clientW / pageCssWidth;
+  }
+
+  async function fitWidthPercent() {
+    const raw = fitWidthRawPercent();
+    if (raw == null) return null;
+    // 保留两位小数并向下取整：1% 一档在 900px 宽页面上约差 9px，
+    // 会出现肉眼可见的左右间隙；向上取整又会超出阅读区出现横向滚动条。
+    const next = Math.floor(raw * 100) / 100;
+    return Math.max(APP_ZOOM_MIN_PCT, Math.min(APP_ZOOM_MAX_PCT, next));
+  }
+
+  // 「适应宽度」保持态：点击后记住，窗口/阅读区尺寸变化（含侧边栏过渡、
+  // 缩放本身引起的布局视口变化）时自动重新适配，避免调整窗口后仍留间隙。
+  // 拖动窗口期间会连续变化，必须等尺寸稳定后再一次性套用；否则每来一个
+  // resize/轮询事件就改一次缩放，用户会看到页面连续跳动多次。
+  const FIT_SETTLE_MS = 160;
+  let fitMode = false;
+  let fitSentPcts = [];
+  let refitTimer = 0;
+  let fitWatchTimer = 0;
+  let fitLastSent = { pct: 0, at: 0 };
+  let fitViewportWidth = 0;
+  let atomicRevealTimer = 0;
+
+  /**
+   * 极端窗口下，一次点击可能既要改布局 scale、又要等宿主应用缩放落地。
+   * 这两步之间若先画出新布局，会看到两次尺寸变化；因此仅在「两者都变」时
+   * 暂隐正文页，等宿主缩放回执到达后在同一个恢复点直接露出最终结果。
+   */
+  function hidePagesUntilZoom() {
+    pagesEl.style.visibility = 'hidden';
+    clearTimeout(atomicRevealTimer);
+    atomicRevealTimer = setTimeout(revealPagesNow, 700);
+  }
+
+  function revealPagesNow() {
+    if (atomicRevealTimer) {
+      clearTimeout(atomicRevealTimer);
+      atomicRevealTimer = 0;
+    }
+    if (pagesEl) pagesEl.style.visibility = '';
+  }
+
+  /** 切换「适应宽度」保持态并通知宿主持久化（恢复时不回传，避免循环）。 */
+  function setFitMode(on, notify) {
+    const next = !!on;
+    const changed = fitMode !== next;
+    fitMode = next;
+    updateFitButtonUi();
+    if (changed && notify !== false) {
+      try { sendToolbarCmd('fit_state', { fit: fitMode }); } catch (_) { /* ignore */ }
+    }
+    fitViewportWidth = document.documentElement.clientWidth;
+    if (fitMode) startFitWatch();
+    else {
+      stopFitWatch();
+      revealPagesNow();
+    }
+  }
+
+  /** 适应宽度激活时，按钮变成「真实大小」动作；退出后恢复「适应宽度」。 */
+  function updateFitButtonUi() {
+    if (!tbFitWidthBtn || fitBtnUiIsActual === fitMode) return;
+    fitBtnUiIsActual = fitMode;
+    const label = fitMode ? '真实大小' : '适应宽度';
+    tbFitWidthBtn.setAttribute('aria-label', label);
+    tbFitWidthBtn.title = label;
+    tbFitWidthBtn.innerHTML = fitMode ? ACTUAL_SIZE_ICON_HTML : FIT_WIDTH_ICON_HTML;
+  }
+
+  /** 只在阅读区宽度真的变化时重置尾随定时器；布局高度变化不触发重算。 */
+  function noteFitViewportChange() {
+    if (!fitMode) return;
+    const width = document.documentElement.clientWidth;
+    if (!width || width === fitViewportWidth) return;
+    fitViewportWidth = width;
+    scheduleRefit();
+  }
+
+  function startFitWatch() {
+    if (fitWatchTimer) return;
+    // 仅靠 resize 事件在拖拽时可能被合并/节流，补一个兜底检查。
+    // 这里只发现变化并重置尾随定时器，不能直接改缩放——否则拖动过程中
+    // 每 200ms 都会跳一次。
+    fitWatchTimer = setInterval(() => {
+      if (!fitMode) { stopFitWatch(); return; }
+      noteFitViewportChange();
+    }, 200);
+  }
+
+  function stopFitWatch() {
+    if (fitWatchTimer) {
+      clearInterval(fitWatchTimer);
+      fitWatchTimer = 0;
+    }
+    clearTimeout(refitTimer);
+    refitTimer = 0;
+  }
+
+  function scheduleRefit(delay) {
+    if (!fitMode) return;
+    clearTimeout(refitTimer);
+    refitTimer = setTimeout(() => { refitTimer = 0; applyFitWidth(); }, delay == null ? FIT_SETTLE_MS : delay);
+  }
+
+  /**
+   * 把「当前应用缩放 + 当前布局 scale」换算成适配宽度所需的组合。
+   * 优先用 baseScale 保持页面布局稳定；若所需应用缩放超出宿主 30%~500%，
+   * 则让 scale 吸收超出部分，把应用缩放固定在最近的边界上。
+   */
+  function computeFitPlan() {
+    const entry = pages[0];
+    const raw = fitWidthRawPercent();
+    if (raw == null || !entry || !entry.baseWidth) return null;
+    const clientW = document.documentElement.clientWidth || 900;
+    const pct = tbZoomPct || 100;
+    // H = 页面撑满宽度时应有的「文档实际缩放百分比」= scale × 应用缩放%。
+    const wantedDocPct = scale * raw;
+    const appAtBase = wantedDocPct / baseScale;
+    let nextScale = baseScale;
+    let appPct = appAtBase;
+    if (appAtBase > APP_ZOOM_MAX_PCT) {
+      appPct = APP_ZOOM_MAX_PCT;
+      // 按「宿主缩放到上限后」的阅读区宽度取整后再设布局 scale，一步贴合；
+      // 若用当前旧宽度反推小数，页面与视口会差 1px，触发第二次微调。
+      const targetCssW = Math.max(1, Math.floor(clientW * pct / APP_ZOOM_MAX_PCT));
+      nextScale = targetCssW / entry.baseWidth;
+    } else if (appAtBase < APP_ZOOM_MIN_PCT) {
+      appPct = APP_ZOOM_MIN_PCT;
+      const targetCssW = Math.max(1, Math.floor(clientW * pct / APP_ZOOM_MIN_PCT));
+      nextScale = targetCssW / entry.baseWidth;
+    } else {
+      appPct = Math.floor(appPct * 100) / 100;
+    }
+    if (!(nextScale > 0) || !Number.isFinite(nextScale)) return null;
+    return { nextScale, appPct };
+  }
+
+  function applyFitWidth() {
+    if (!fitMode) return;
+    const entry = pages[0];
+    // 响应完成的缩放事件和尾随校验只需确认结果：已经与视口贴齐（允许
+    // 1px 取整误差）且当前应用缩放就是拟合目标时，不能再来一次微调。
+    if (entry && entry.el && Math.abs(entry.el.offsetWidth - document.documentElement.clientWidth) <= 1 &&
+        fitSentPcts.some((p) => Math.abs(p - tbZoomPct) <= 0.06)) return;
+    const plan = computeFitPlan();
+    if (!plan) return;
+    const scaleNeeded = Math.abs(plan.nextScale - scale) > 1e-6;
+    const appNeeded = Math.abs(plan.appPct - tbZoomPct) >= 0.06;
+    if (!scaleNeeded && !appNeeded) return;
+    if (appNeeded && Math.abs(plan.appPct - fitLastSent.pct) < 0.06 && Date.now() - fitLastSent.at < 300) return;
+    if (scaleNeeded && appNeeded) hidePagesUntilZoom();
+    if (scaleNeeded) setLayoutScale(plan.nextScale);
+    // 只有布局 scale 需要变化（应用缩放已经到位）：布局调整本身就是一次到位。
+    if (!appNeeded) return;
+    fitLastSent = { pct: plan.appPct, at: Date.now() };
+    fitSentPcts.push(plan.appPct);
+    if (fitSentPcts.length > 8) fitSentPcts.shift();
+    sendToolbarCmd('zoom', { percent: plan.appPct, source: 'fit' });
+  }
+
+  /** 适应宽度状态下再点一次按钮：退出保持态并恢复 PDF 原始大小的 100%。 */
+  function applyActualSize() {
+    if (!pages.length || !(baseScale > 0)) return;
+    setFitMode(false);
+    // 真实大小由「文档实际缩放 = 布局 scale × 应用缩放」为 100% 反推应用缩放。
+    // 优先保持当前布局 scale 不动，只让宿主缩放一步到位；避免先改页面布局
+    // （第一次视觉变化）再等宿主缩放回来（第二次变化）。
+    let targetScale = scale;
+    let actualAppPct = 100 / targetScale;
+    let needLayoutChange = false;
+    if (actualAppPct < APP_ZOOM_MIN_PCT || actualAppPct > APP_ZOOM_MAX_PCT) {
+      // 极端窗口下适配宽度曾把布局 scale 拉得过大/过小，宿主缩放到不了所需
+      // 范围时才退回打开时的布局基线（该回退本身仍比正常两步更少见）。
+      targetScale = baseScale;
+      actualAppPct = 100 / targetScale;
+      needLayoutChange = Math.abs(targetScale - scale) > 1e-6;
+    }
+    actualAppPct = Math.max(APP_ZOOM_MIN_PCT, Math.min(APP_ZOOM_MAX_PCT,
+      Math.round(actualAppPct * 100) / 100));
+    const needZoomChange = Math.abs(actualAppPct - tbZoomPct) >= 0.06;
+    if (needLayoutChange && needZoomChange) hidePagesUntilZoom();
+    if (needLayoutChange) setLayoutScale(targetScale);
+    sendToolbarCmd('zoom', { percent: actualAppPct });
+  }
+
+  window.addEventListener('resize', () => noteFitViewportChange());
+  if (typeof ResizeObserver === 'function') {
+    try {
+      const ro = new ResizeObserver(() => noteFitViewportChange());
+      ro.observe(document.documentElement);
+    } catch (_) { /* ignore */ }
   }
 
   function jumpToInputPage() {
@@ -276,16 +490,21 @@
     onBtn('mbTbLast', () => goToPage(pages.length || state.total || 1));
     onBtn('mbTbPrev', () => goToPage(currentPage - 1));
     onBtn('mbTbNext', () => goToPage(currentPage + 1));
-    onBtn('mbTbZoomOut', () => sendToolbarCmd('zoom', { percent: nextAppPct(-1) }));
-    // 「适应宽度」：算出撑满宽度所需的百分比，交给宿主按该比例缩放。
+    onBtn('mbTbZoomOut', () => { setFitMode(false); sendToolbarCmd('zoom', { percent: nextAppPct(-1) }); });
+    // 「适应宽度」：常规范围交给宿主缩放，超出上下限的倍率由布局缩放吸收。
     if (tbFitWidthBtn) {
-      tbFitWidthBtn.addEventListener('click', async () => {
-        const pct = await fitWidthPercent();
-        if (pct == null) return;
-        sendToolbarCmd('zoom', { percent: pct });
+      tbFitWidthBtn.addEventListener('click', () => {
+        if (fitMode) {
+          applyActualSize();
+          return;
+        }
+        setFitMode(true);
+        fitSentPcts = [];
+        fitLastSent = { pct: 0, at: 0 };
+        applyFitWidth();
       });
     }
-    onBtn('mbTbZoomIn', () => sendToolbarCmd('zoom', { percent: nextAppPct(1) }));
+    onBtn('mbTbZoomIn', () => { setFitMode(false); sendToolbarCmd('zoom', { percent: nextAppPct(1) }); });
     if (tbPageInput) {
       tbPageInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -317,21 +536,105 @@
   }
   window.addEventListener('mb-pdf-zoom', (e) => {
     const pct = e && e.detail ? Number(e.detail.percent) : NaN;
-    if (Number.isFinite(pct)) setToolbarZoom(pct);
+    if (!Number.isFinite(pct)) return;
+    // 非「适应宽度」发起的缩放（菜单、Ctrl+滚轮、±）：退出保持态。
+    // 注意：不能“匹配一次就移除”——宿主 ResizeObserver 与 guest 侧兜底
+    // 可能各自派发过同一个目标百分比，回推会重复到达；只要匹配到本次
+    // 适应宽度期间发过的任意目标就保持态，按手动缩放值才退出。
+    let matchedFit = false;
+    if (fitMode) {
+      matchedFit = fitSentPcts.some((p) => Math.abs(p - pct) <= 0.2);
+      if (!matchedFit) setFitMode(false);
+    }
+    setToolbarZoom(pct);
+    if (fitMode && matchedFit) {
+      // 宿主缩放落地后，以此刻真实的 clientWidth 一步校正布局 scale（不靠
+      // 预测取整）；在同一个事件里完成，避免 160ms 后再补一次可见微调。
+      const plan = computeFitPlan();
+      if (plan && Math.abs(plan.nextScale - scale) > 1e-6) setLayoutScale(plan.nextScale);
+      revealPagesNow();
+    } else if (!fitMode) {
+      revealPagesNow();
+    }
+    // 缩放会改变阅读区 CSS 宽度；作为一次新的尺寸变化走同一个尾随入口。
+    if (fitMode) noteFitViewportChange();
+  });
+  // 宿主在工具栏就绪时按标签记住的状态恢复「适应宽度」。
+  window.addEventListener('mb-pdf-fit', (e) => {
+    const want = !!(e && e.detail && e.detail.fit);
+    setFitMode(want, false);
+    if (want) {
+      fitSentPcts = [];
+      scheduleRefit(20);
+    }
   });
 
+  let canvasRerenderTimer = 0;
+
+  /**
+   * 调整阅读器的布局缩放，并原地更新已有页面/文本层/画布尺寸。
+   *
+   * 不重建文本 DOM：pdf.js 文本 span 的 left/top 是相对页面的百分比，字号
+   * 走 calc(var(--scale-factor) * Npx)，所以同步改页面宽高与 CSS 变量就能
+   * 让正文、选区、标注和搜索高亮一起等比缩放，标注依赖的字符偏移不变。
+   */
+  function setLayoutScale(nextScale) {
+    if (!pages.length || !(nextScale > 0) || !Number.isFinite(nextScale)) return false;
+    if (Math.abs(nextScale - scale) < 1e-7) return false;
+    const anchorPage = Math.min(pages.length, Math.max(1, computePage()));
+    const before = pages[anchorPage - 1];
+    let anchorRel = 0;
+    if (before && before.el.offsetHeight > 0) {
+      anchorRel = (window.scrollY - before.el.offsetTop) / before.el.offsetHeight;
+      anchorRel = Math.max(0, Math.min(1, anchorRel));
+    }
+    scale = nextScale;
+    for (const p of pages) {
+      const w = Math.max(1, Math.round(p.baseWidth * scale));
+      const h = Math.max(1, Math.round(p.baseHeight * scale));
+      p.el.style.width = w + 'px';
+      p.el.style.height = h + 'px';
+      // 旧画布先随页面等比拉伸，等尺寸稳定后再按新 scale 重绘可见页。
+      p.canvas.style.width = '100%';
+      p.canvas.style.height = '100%';
+      p.textLayer.style.setProperty('--scale-factor', String(scale));
+      if (p.rendered && p.renderedScale !== scale) p.rendered = false;
+    }
+    updateZoomLabel();
+    // 保持当前页与页内相对阅读位置，不让调大窗口把目光所在段滚跑。
+    const after = pages[anchorPage - 1];
+    if (after && after.el) {
+      window.scrollTo(0, Math.max(0, after.el.offsetTop + anchorRel * after.el.offsetHeight));
+    }
+    scheduleCanvasRerender(180);
+    return true;
+  }
+
+  function scheduleCanvasRerender(delay) {
+    clearTimeout(canvasRerenderTimer);
+    canvasRerenderTimer = setTimeout(() => {
+      canvasRerenderTimer = 0;
+      for (const p of pages) {
+        if (p.visible && (!p.rendered || p.renderedScale !== scale)) renderCanvas(p);
+      }
+    }, delay == null ? 180 : delay);
+  }
+
   async function renderCanvas(entry) {
-    if (!entry || entry.rendered || entry.rendering || !pdfDoc) return;
+    if (!entry || entry.rendering || !pdfDoc) return;
+    if (entry.rendered && entry.renderedScale === scale) return;
     entry.rendering = true;
+    const renderScale = scale;
+    let ok = false;
     try {
       const page = await pdfDoc.getPage(entry.number);
-      const viewport = page.getViewport({ scale });
+      const viewport = page.getViewport({ scale: renderScale });
       const dpr = Math.min(2.5, window.devicePixelRatio || 1);
       const canvas = entry.canvas;
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
       canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-      canvas.style.width = Math.round(viewport.width) + 'px';
-      canvas.style.height = Math.round(viewport.height) + 'px';
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
       const ctx = canvas.getContext('2d', { alpha: false });
       await page.render({
         canvasContext: ctx,
@@ -339,10 +642,18 @@
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
       }).promise;
       entry.rendered = true;
+      entry.renderedScale = renderScale;
+      ok = true;
     } catch (_) {
       /* 单页渲染失败不影响其它页 */
+      entry.rendered = false;
+      entry.renderedScale = 0;
     }
     entry.rendering = false;
+    if (ok && entry.visible && entry.renderedScale !== scale) {
+      entry.rendered = false;
+      scheduleCanvasRerender(120);
+    }
   }
 
   async function buildTextLayer(entry) {
@@ -352,11 +663,13 @@
     if (entry.textBuilt) return;
     try {
       const page = await pdfDoc.getPage(entry.number);
-      const viewport = page.getViewport({ scale });
       // 文本层与文档查找共用同一份页面文本缓存：同一页只解析一次内容流。
       const rec = await getPageText(entry);
+      // 取 await 后的当前 scale：等待期间窗口可能已经变化并触发过布局缩放。
+      const textScale = scale;
+      const viewport = page.getViewport({ scale: textScale });
       // pdf.js 3.11：textContentSource 是当前参数；--scale-factor 必须与 viewport.scale 一致。
-      entry.textLayer.style.setProperty('--scale-factor', String(scale));
+      entry.textLayer.style.setProperty('--scale-factor', String(textScale));
       const params = { container: entry.textLayer, viewport, textDivs: [], textContentSource: rec.content };
       const task = lib.renderTextLayer(params);
       await (task && task.promise ? task.promise : task);
@@ -599,17 +912,19 @@
     const first = await pdfDoc.getPage(1);
     const base = first.getViewport({ scale: 1 });
     const avail = Math.max(320, (document.documentElement.clientWidth || 900) - 36);
-    // 固定一个布局缩放，不随窗口 resize 重建文本层（字符偏移因此保持稳定）。
+    // 打开时定一个布局基线，后续 resize 不重建文本层（字符偏移因此保持稳定）。
     return Math.min(2.4, Math.max(0.6, avail / base.width));
   }
 
   async function buildSkeleton() {
     state.total = pdfDoc.numPages;
-    scale = await fitScale();
+    baseScale = await fitScale();
+    scale = baseScale;
     // 布局缩放定下来后立刻刷新标签（此时才知道文档实际放大倍数）
     updateZoomLabel();
     for (let i = 0; i < pdfDoc.numPages; i++) {
       const page = await pdfDoc.getPage(i + 1);
+      const baseViewport = page.getViewport({ scale: 1 });
       const viewport = page.getViewport({ scale });
       const el = document.createElement('div');
       el.className = 'page';
@@ -622,20 +937,26 @@
       el.appendChild(canvas);
       el.appendChild(textLayer);
       pagesEl.appendChild(el);
-      pages.push({ number: i + 1, el, canvas, textLayer, rendered: false, rendering: false, textBuilt: false });
+      pages.push({
+        number: i + 1, el, canvas, textLayer,
+        baseWidth: baseViewport.width, baseHeight: baseViewport.height,
+        rendered: false, renderedScale: 0, rendering: false, visible: false,
+        textBuilt: false
+      });
     }
   }
 
   function watchCanvases() {
     if (!('IntersectionObserver' in window)) {
-      pages.forEach((p) => renderCanvas(p));
+      pages.forEach((p) => { p.visible = true; renderCanvas(p); });
       return;
     }
     observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        if (!e.isIntersecting) continue;
         const entry = pages[Number(e.target.dataset.pageIndex)];
-        if (entry) renderCanvas(entry);
+        if (!entry) continue;
+        entry.visible = !!e.isIntersecting;
+        if (entry.visible) renderCanvas(entry);
       }
     }, { rootMargin: '800px 0px' });
     pages.forEach((p, i) => {
@@ -980,6 +1301,14 @@
     }
   })();
 
+  /** 宿主检测到 webview 尺寸变化时直接调用（不依赖 guest 的 resize 事件/定时器）。 */
+  function refitWidth() {
+    if (!pages.length) return false;
+    if (!fitMode) setFitMode(true, false);
+    noteFitViewportChange();
+    return true;
+  }
+
   window.__mbPdfViewer = {
     ready: false,
     getState() {
@@ -987,7 +1316,8 @@
         page: computePage(),
         total: state.total,
         ready: state.ready,
-        filePath: state.filePath
+        filePath: state.filePath,
+        fitWidth: fitMode
       };
     },
     goToPage,
@@ -995,6 +1325,8 @@
     setZoomPercent: setToolbarZoom,
     // 「适应宽度」所需的缩放百分比：只算不改，实际缩放仍由宿主执行。
     fitWidthPercent,
+    // 宿主侧 ResizeObserver 触发的适应宽度重算。
+    refitWidth,
     // 文档内查找：文本层懒加载，未建页面 Chromium 的 findInPage 搜不到，
     // 由阅读器自己扫文档定位命中页并跳转高亮（宿主通过 executeJavaScript 调用）。
     find: findInDocument,

@@ -525,7 +525,7 @@ app.whenReady().then(async () => {
       Math.abs(Number(result.fitWidthPct100) - 100) <= 3 &&
       Math.abs(Number(result.fitWidthPctZoomed) - Number(result.fitWidthPct100)) <= 1 &&
       result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' &&
-      Math.abs(Number(result.fitWidthCmd.percent) - 100) <= 2 &&
+      Math.abs(Number(result.fitWidthCmd.percent) - Number(result.fitWidthPct100)) <= 1 &&
       result.errors.length === 0);
     save();
     console.log('DIAG_PDF_VIEWER ' + JSON.stringify(result));

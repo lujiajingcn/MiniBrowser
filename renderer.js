@@ -404,9 +404,15 @@ function createTab(url, setActive = true, options = {}) {
     favicon: '',
     loading: false,
     zoomLevel: 0,
+    fitWidth: false, // 是否处于「适应宽度」保持态（缩放随窗口宽度自动适配）
     plainText: false, // 是否已开启「纯文本视图」
     webview: null
   };
+  // 恢复「适应宽度」记忆：优先本次会话传入，其次按文档 URL 查设置。
+  if (options && options.fitWidth) tab.fitWidth = true;
+  else if (url && fitWidthKeyOf(url) && settings.fitWidthDocs && settings.fitWidthDocs[fitWidthKeyOf(url)]) {
+    tab.fitWidth = true;
+  }
   const webview = document.createElement('webview');
   webview.className = 'webview';
   webview.setAttribute('allowpopups', '');
@@ -519,6 +525,10 @@ function closeTab(id) {
     if (closedTabs.length > 20) closedTabs.shift();
   }
   try {
+    if (t._fitResizeObserver) t._fitResizeObserver.disconnect();
+    clearTimeout(t._fitResizeTimer);
+  } catch (_) { /* ignore */ }
+  try {
     if (t.webview) t.webview.remove();
   } catch (_) {
     /* ignore */
@@ -542,7 +552,7 @@ function saveTabs() {
   if (!tabs.length) return;
   try {
     const payload = {
-      tabs: tabs.map((t) => ({ url: t.url, title: t.title, favicon: t.favicon })),
+      tabs: tabs.map((t) => ({ url: t.url, title: t.title, favicon: t.favicon, fitWidth: !!t.fitWidth })),
       activeTabId,
       // ID 是自增的，关掉中间标签后会留空洞；恢复时重新编号无法对齐。
       // 存数组下标才可靠。activeTabId 仍保留，兼容旧数据与外部读取。
@@ -560,7 +570,7 @@ function restoreTabs() {
     if (!raw) return false;
     const data = JSON.parse(raw);
     if (!data || !data.tabs || !data.tabs.length) return false;
-    const rebuilt = data.tabs.map((t) => createTab(t.url, false));
+    const rebuilt = data.tabs.map((t) => createTab(t.url, false, { fitWidth: !!t.fitWidth }));
     // 优先用下标定位；旧数据没有 activeIndex 时退回按 ID 找。
     let idx = typeof data.activeIndex === 'number' ? data.activeIndex : -1;
     if (idx < 0 || idx >= rebuilt.length) {
@@ -2106,6 +2116,28 @@ document.addEventListener('contextmenu', (e) => {
 function wireWebview(tab) {
   const wv = tab.webview;
 
+  // 宿主侧监听 webview 尺寸变化：处于「适应宽度」保持态的 PDF 标签，
+  // 拖动窗口/侧边栏/并排分隔线后直接让阅读器重算缩放（不依赖 guest 的 resize 事件）。
+  try {
+    if (typeof ResizeObserver === 'function') {
+      const fitRo = new ResizeObserver(() => {
+        if (!tab.fitWidth || !isAppPdfViewerTab(tab) || !tab.webview) return;
+        clearTimeout(tab._fitResizeTimer);
+        tab._fitResizeTimer = setTimeout(() => {
+          if (!tab.fitWidth || !tab.webview) return;
+          try {
+            const p = tab.webview.executeJavaScript(
+              'window.__mbPdfViewer && window.__mbPdfViewer.refitWidth ? window.__mbPdfViewer.refitWidth() : false'
+            );
+            if (p && p.catch) p.catch(() => { /* 页面未就绪 */ });
+          } catch (_) { /* 页面未就绪 */ }
+        }, 60);
+      });
+      fitRo.observe(wv);
+      tab._fitResizeObserver = fitRo;
+    }
+  } catch (_) { /* ResizeObserver 不可用时退回 guest 侧监听 */ }
+
   wv.addEventListener('did-start-loading', () => {
     tab.loading = true;
     if (tab.id === activeTabId) {
@@ -2127,7 +2159,19 @@ function wireWebview(tab) {
   wv.addEventListener('did-navigate', (e) => {
     // 带 Referer 打开的标签用 about:blank 占位建 guest，这次导航不写地址栏/历史。
     if (/^about:blank$/i.test(e.url)) return;
+    const prevFitKey = fitWidthKeyOf(tab.url);
     tab.url = e.url;
+    // 同一标签切到另一篇文档：适应宽度必须按新文档重新判断，不能把上一篇
+    // 的状态带过去。同文档的初始加载（占位 about:blank 后的真正导航）键相同，
+    // 不会覆盖从会话快照恢复的标签状态。
+    const nextFitKey = fitWidthKeyOf(e.url);
+    if (prevFitKey !== nextFitKey) {
+      const nextFit = !!(nextFitKey && settings.fitWidthDocs && settings.fitWidthDocs[nextFitKey]);
+      if (tab.fitWidth !== nextFit) {
+        tab.fitWidth = nextFit;
+        saveTabs();
+      }
+    }
     restoreZoomFor(tab); // 套用该站点记忆的缩放
     // insertCSS 注入的样式在导航后会被清除，
     // 所有开着的注入类开关都要强制重新注入一次（force=true，
@@ -2211,6 +2255,12 @@ function wireWebview(tab) {
         // 必须传本标签的 tab：无参会取「活动标签」的缩放——会话恢复时多个
         // 后台 PDF 陆续上报就绪，会拿到活动页的百分比，首次放大跳度过大。
         pushZoomToPdfToolbar(wv, Math.pow(1.2, tab.zoomLevel || 0) * 100);
+        // 恢复「适应宽度」状态：由阅读器按当前宽度重新计算缩放。
+        try { wv.send('mb-pdf-fit-push', { fit: !!tab.fitWidth }); } catch (_) { /* 页面未就绪 */ }
+        return;
+      }
+      if (tbArgs.action === 'fit_state') {
+        setTabFitWidth(tab, !!tbArgs.fit);
         return;
       }
       // 传入按钮所属标签：并排视图里 PDF 工具栏可能来自非活动标签，
@@ -2327,6 +2377,8 @@ function wireWebview(tab) {
   // 这里把 webview 报告的实际 level 同步回来，两者就一致了。
   wv.addEventListener('zoom-changed', (e) => {
     if (typeof e.zoomLevel !== 'number') return;
+    // 原生 Ctrl+滚轮/键盘缩放属于用户主动缩放，退出适应宽度保持态。
+    leaveFitModeForManualZoom(tab);
     tab.zoomLevel = e.zoomLevel;
     // PDF 阅读器工具栏缩放标签同步
     pushZoomToPdfToolbar(wv, Math.pow(1.2, e.zoomLevel) * 100);
@@ -2334,6 +2386,10 @@ function wireWebview(tab) {
   });
 
   wv.addEventListener('dom-ready', () => {
+    // PDF 阅读器脚本已在 dom-ready 前执行并注册好监听；此时就先同步一次当前
+    // 应用缩放，让工具栏在骨架建好、真正露面之前拿到反向缩放倍率。否则恢复
+    // 了高倍率的 PDF 会在启动阶段先显示巨大按钮/页码，等 toolbar_ready 才恢复。
+    pushZoomToPdfToolbar(wv, Math.pow(1.2, tab.zoomLevel || 0) * 100);
     // 导航后主进程会清空该 webContents 的嗅探候选并推一次汇总；这里再补一次
     // 本地刷新，避免「清空推送」早于 webview 就绪导致角标残留旧数量。
     if (typeof scheduleVideoBadgeRefresh === 'function') scheduleVideoBadgeRefresh();
@@ -3921,6 +3977,34 @@ function updateFindCount(matches, ordinal) {
   }
 }
 
+/** 「适应宽度」记忆键：本地 PDF 归一化到 file:// docKey，其它文档去掉 hash/query。 */
+function fitWidthKeyOf(url) {
+  const s = String(url || '');
+  if (!s) return '';
+  try {
+    if (window.electronAPI && window.electronAPI.pdfDocKeyOf && isPdfViewerUrl(s)) {
+      const k = window.electronAPI.pdfDocKeyOf(s);
+      if (k) return k;
+    }
+  } catch (_) { /* 退回字符串归一化 */ }
+  return s.split('#')[0].split('?')[0];
+}
+
+/** 更新并持久化某标签的「适应宽度」状态。 */
+function setTabFitWidth(tab, on) {
+  if (!tab) return;
+  const fit = !!on;
+  tab.fitWidth = fit;
+  const key = fitWidthKeyOf(tab.url);
+  if (key) {
+    if (!settings.fitWidthDocs) settings.fitWidthDocs = {};
+    if (fit) settings.fitWidthDocs[key] = true;
+    else delete settings.fitWidthDocs[key];
+    saveSettings();
+  }
+  saveTabs();
+}
+
 /** 自带 pdf.js 阅读器的标签页（mb-view://pdf/…）。 */
 function isAppPdfViewerTab(tab) {
   if (!tab) return false;
@@ -5188,7 +5272,8 @@ const DEFAULT_SETTINGS = {
   restoreSession: true,
   openLinksInNewTab: true,
   theme: 'system',
-  zoomLevels: {} // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
+  zoomLevels: {}, // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
+  fitWidthDocs: {} // 文档 URL（归一化后）-> true，记住「适应宽度」状态
 };
 
 const SEARCH_ENGINES = {
@@ -5589,8 +5674,8 @@ document.addEventListener('click', (e) => {
 
 // ---------- 缩放 ----------
 // Electron 的 setZoomLevel 以「档位」为单位，档位 n 约等于 1.2^n 倍。
-const ZOOM_MIN = -5;
-const ZOOM_MAX = 5;
+const ZOOM_MIN = Math.log(0.3) / Math.log(1.2);
+const ZOOM_MAX = Math.log(5) / Math.log(1.2);
 const ZOOM_STEP = 1;
 
 function zoomPercent(level) {
@@ -5624,6 +5709,15 @@ function applyZoomToTab(tab) {
   if (tab.id === activeTabId) updateZoomIndicator();
 }
 
+/** 用户主动缩放（菜单、快捷键、原生缩放、智能体）时退出适应宽度并通知阅读器。 */
+function leaveFitModeForManualZoom(tab) {
+  if (!tab || !tab.fitWidth) return;
+  setTabFitWidth(tab, false);
+  try {
+    if (tab.webview) tab.webview.send('mb-pdf-fit-push', { fit: false });
+  } catch (_) { /* 页面尚未就绪时忽略 */ }
+}
+
 // 把当前标签的缩放档位记到该站点名下
 function rememberZoom(tab) {
   const host = hostOf(tab.url);
@@ -5645,6 +5739,7 @@ function restoreZoomFor(tab) {
 function changeZoom(delta) {
   const t = activeTab();
   if (!t) return;
+  leaveFitModeForManualZoom(t);
   const cur = t.zoomLevel || 0;
   const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, cur + delta));
   if (next === cur) return;
@@ -5656,6 +5751,7 @@ function changeZoom(delta) {
 function resetZoom() {
   const t = activeTab();
   if (!t) return;
+  leaveFitModeForManualZoom(t);
   t.zoomLevel = 0;
   applyZoomToTab(t);
   rememberZoom(t);
@@ -5698,8 +5794,9 @@ function setZoomPercent(pct) {
  * 不生效——并排视图里点非活动标签的缩放按钮时，缩放必须落到**按钮所属那个
  * 标签**，否则会变成「点了 A 的按钮，B 的页面变了」。
  */
-function setZoomPercentFor(t, pct) {
+function setZoomPercentFor(t, pct, opts) {
   if (!t) return;
+  if (!(opts && opts.fromFit)) leaveFitModeForManualZoom(t);
   t.zoomLevel = levelForPercent(pct);
   applyZoomToTab(t);
   rememberZoom(t);
@@ -9054,9 +9151,16 @@ async function mbDocCommand(args, ownerTab) {
   }
 
   if (action === 'zoom') {
-    const pct = Math.max(30, Math.min(300, Math.round((Number(args.percent) || 100) * 100) / 100));
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。
-    setZoomPercentFor(ownerTab || tab, pct);
+    const targetTab = ownerTab || tab;
+    // 只有阅读器自己为「适应宽度」派发的缩放才保留保持态；菜单/快捷键/
+    // 智能体等主动缩放必须让阅读器退出，不能靠百分比数值猜测来源。
+    const fromFit = !!(ownerTab && args.source === 'fit' && ownerTab.fitWidth);
+    // 适应宽度可以用到 Electron 的真实缩放上限 500%；其它手动/智能体缩放
+    // 仍维持 30%~300%。
+    const maxPct = fromFit ? 500 : 300;
+    const pct = Math.max(30, Math.min(maxPct, Math.round((Number(args.percent) || 100) * 100) / 100));
+    setZoomPercentFor(targetTab, pct, { fromFit });
     return { ok: true, percent: pct, note: '已缩放到 ' + pct + '%' };
   }
   if (action === 'find') {

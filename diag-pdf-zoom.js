@@ -345,7 +345,7 @@ app.whenReady().then(async () => {
     const beforeFit = await measureGuest(guest);
     const appPct = Number(plusCmd && plusCmd.percent) || 100;
     const expectFit = Math.max(30, Math.min(300,
-      Math.round(appPct * (beforeFit.clientWidth || 900) / ((beforeFit.pageCssWidth || 1) + 36))));
+      Math.floor(appPct * (beforeFit.clientWidth || 900) / (beforeFit.pageCssWidth || 1) * 100) / 100));
     const fitCmd = JSON.parse((await guest.executeJavaScript(grabCmd('mbTbFitWidth'))) || 'null');
     result.fitWidthCmd = fitCmd;
     result.fitExpect = {
@@ -356,7 +356,12 @@ app.whenReady().then(async () => {
     };
     console.log('  「适应宽度」派发的命令：' + JSON.stringify(fitCmd) +
       '（期望 ' + expectFit + '% = 应用' + appPct + '% × 视口' + beforeFit.clientWidth +
-      ' / (页宽' + beforeFit.pageCssWidth + ' + 36)）');
+      ' / 页宽' + beforeFit.pageCssWidth + '）');
+    // 本诊断只截获 fit 命令，并未真的让宿主执行并把结果推回阅读器。
+    // 显式推送一个非适配目标（当前应用缩放）退出保持态，避免它的轮询在
+    // 下面的独立 setZoomLevel 屏幕实测期间继续改布局。
+    guest.send('mb-pdf-zoom-push', { percent: appPct });
+    await sleep(150);
 
     // ⑤ 屏幕实测：100% 与 200% 下，PDF 白色页面在屏幕上的像素宽度
     win.showInactive();
@@ -382,7 +387,7 @@ app.whenReady().then(async () => {
     if (result.plusStep) parts.push(result.plusStep.ok ? '± 按文档倍数步进 ✓' : '± 步进异常 ✗');
     if (result.fitWidthCmd) {
       parts.push(result.fitWidthCmd.action === 'zoom' && result.fitExpect &&
-        Number(result.fitWidthCmd.percent) === result.fitExpect.percent
+        Math.abs(Number(result.fitWidthCmd.percent) - result.fitExpect.percent) < 0.011
         ? '「适应宽度」按当前宽度算出 ' + result.fitExpect.percent + '% ✓'
         : '「适应宽度」派发异常 ✗');
     }
@@ -396,7 +401,7 @@ app.whenReady().then(async () => {
     result.pass = !result.errors.length && rows.length > 0 && allOk &&
       !!(result.plusStep && result.plusStep.ok) &&
       !!(result.fitWidthCmd && result.fitWidthCmd.action === 'zoom' && result.fitExpect &&
-        Number(result.fitWidthCmd.percent) === result.fitExpect.percent);
+        Math.abs(Number(result.fitWidthCmd.percent) - result.fitExpect.percent) < 0.011);
     save();
     console.log('详情：' + RESULT_FILE);
     app.exit(process.exitCode || 0);
