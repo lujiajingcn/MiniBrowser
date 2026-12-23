@@ -522,6 +522,128 @@ function setKnowledgeBaseMeta(payload) {
   return { ok: true, id, tags: next.tags, note: next.note };
 }
 
+// ---------------- 智能体（RAG）调用封装 ----------------
+
+const AGENT_SEARCH_DEFAULT_LIMIT = 8;
+const AGENT_SEARCH_MAX_LIMIT = 20;
+const AGENT_READ_MAX_TEXT = 12000;
+
+/**
+ * 给智能体工具 kb_search 用：检索知识库并返回结构化结果 + 可直接展示/阅读的文本摘要。
+ * 参数由 agent-protocol.js 校验过，这里再做一次防御性限幅。
+ */
+function agentSearch(params) {
+  const p = params && typeof params === 'object' ? params : {};
+  const query = clampStr(p.query, MAX_QUERY_LEN).trim();
+  const tag = clampStr(p.tag, MAX_TAG_LEN).trim().replace(/^#+/, '');
+  let type = String(p.type || '').trim().toLowerCase();
+  if (!['all', 'clip', 'annotation', 'highlight', 'underline', 'comment', 'bookmark'].includes(type)) {
+    type = 'all';
+  }
+  let limit = parseInt(p.limit, 10);
+  if (!Number.isFinite(limit)) limit = AGENT_SEARCH_DEFAULT_LIMIT;
+  limit = Math.max(1, Math.min(AGENT_SEARCH_MAX_LIMIT, limit));
+
+  const r = listKnowledgeBase({ query, tag, type, limit });
+  if (!r.ok) return { ok: false, error: r.error || '检索知识库失败' };
+
+  const results = r.entries.map((e) => ({
+    id: e.id,
+    type: e.type,
+    kind: e.kindLabel,
+    title: e.title,
+    ...(e.url ? { url: e.url } : {}),
+    time: e.timeText,
+    tags: e.tags,
+    ...(e.hasNote ? { note: e.note } : {}),
+    snippet: e.snippet,
+    chars: e.chars
+  }));
+
+  if (!r.total) {
+    return {
+      ok: true,
+      query,
+      total: 0,
+      matched: 0,
+      results: [],
+      text: '个人知识库目前是空的：用户还没有收藏文字，也没有文档高亮/批注。请如实告知用户，不要编造知识库内容。'
+    };
+  }
+  if (!results.length) {
+    const hint = [
+      query ? '关键词「' + query + '」' : '',
+      tag ? '标签 #' + tag : '',
+      type !== 'all' ? '类型 ' + type : ''
+    ].filter(Boolean).join('，');
+    return {
+      ok: true,
+      query,
+      total: r.total,
+      matched: 0,
+      results: [],
+      text: '个人知识库共有 ' + r.total + ' 条，但没有命中（' + hint + '）。' +
+        '可尝试更短的关键词、换同义词、去掉标签/类型过滤，或不传 query 列出最近条目。如实告知用户即可，不要编造。'
+    };
+  }
+
+  const lines = [];
+  lines.push('个人知识库检索：' +
+    (query ? '关键词「' + query + '」' : '全部条目') +
+    (tag ? ' · 标签 #' + tag : '') +
+    (type !== 'all' ? ' · 类型 ' + type : '') +
+    ' —— 共 ' + r.total + ' 条，命中 ' + r.matched + ' 条，显示前 ' + results.length + ' 条');
+  results.forEach((e, i) => {
+    const meta = [
+      e.kind,
+      e.title,
+      e.time || '',
+      e.url || '',
+      e.tags && e.tags.length ? '标签：' + e.tags.join('、') : ''
+    ].filter(Boolean).join(' · ');
+    lines.push('[' + (i + 1) + '] id=' + e.id + ' | ' + meta);
+    if (e.snippet) lines.push('    ' + e.snippet);
+    if (e.note) lines.push('    笔记：' + e.note);
+  });
+  lines.push('提示：以上只是命中片段；需要完整正文请调用 kb_read（传 id）。回答必须基于这些条目，并注明标题或来源，不要编造知识库里没有的内容。');
+
+  return {
+    ok: true,
+    query,
+    total: r.total,
+    matched: r.matched,
+    results,
+    text: lines.join('\n')
+  };
+}
+
+/** 给智能体工具 kb_read 用：按 id 读取单条目的完整正文与笔记。 */
+function agentRead(id) {
+  const r = getKnowledgeBaseEntry(id);
+  if (!r.ok) return { ok: false, error: r.error };
+  const e = r.entry;
+  const fullText = String(e.text || '');
+  const truncated = fullText.length > AGENT_READ_MAX_TEXT;
+  const text = truncated
+    ? fullText.slice(0, AGENT_READ_MAX_TEXT) + '\n…（正文过长已截断，原文共 ' + fullText.length + ' 字）'
+    : fullText;
+  return {
+    ok: true,
+    id: e.id,
+    type: e.type,
+    kind: e.kindLabel,
+    title: e.title,
+    ...(e.url ? { url: e.url } : {}),
+    ...(e.docKey ? { docKey: e.docKey } : {}),
+    time: e.timeText,
+    tags: e.tags || [],
+    note: e.note || '',
+    chars: e.chars || fullText.length,
+    truncated,
+    text
+  };
+}
+
 /** 强制重新扫描素材目录并返回统计。 */
 function refreshKnowledgeBase() {
   let idx;
@@ -567,6 +689,8 @@ module.exports = {
   setKnowledgeBaseMeta,
   refreshKnowledgeBase,
   revealKnowledgeBaseDir,
+  agentSearch,
+  agentRead,
   // 暴露给测试
   _internal: { loadMeta, saveMeta, dirSignature, resetCache: () => { cache = null; } }
 };

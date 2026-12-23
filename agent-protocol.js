@@ -83,6 +83,9 @@ const SYSTEM_PROMPT = [
   '用户要视频时传 kind="video"。',
   '若返回 searchError 或 results 为空，说明这次没搜到：换更短的关键词或同义词再搜一次；',
   '仍然搜不到就如实告知用户没有搜到，不要只凭自身记忆下结论，更不要编造来源。',
+  '【个人知识库】kb_search 可在用户的个人知识库（其收藏的文字、文档高亮/批注，以及自己写的标签和笔记）中检索；kb_read 按 id 读取某条目的完整正文。',
+  '当用户说「我收藏过 / 我记过 / 我的知识库 / 之前存的内容」，或问题可能和用户保存的资料相关时，先调用 kb_search（可用 query/tag/type 过滤；不传 query 列出最近条目）；',
+  '需要全文或更多上下文时再用 kb_read。回答必须基于检索到的条目并注明标题或来源；检索为空或知识库为空时如实说明，不要编造知识库内容。save_text_clip 保存的文字会自动进入知识库。',
   '当前页面是本地 PDF 时，read_current_page 与上下文里给出的是阅读器正在显示的那一页文字（会标明页码），',
   '并附带相邻几页的正文（标着页码）；用户问“这一段前后怎么说”时优先看相邻页。',
   '若结果注明正文由 OCR 识别得到，说明该页是扫描版/图片页，可以据此回答，',
@@ -154,6 +157,8 @@ const TOOL_RISK = {
   book_outline: 'safe',
   book_digest: 'safe',
   book_summary: 'safe',
+  kb_search: 'safe',
+  kb_read: 'safe',
   search_web: 'safe',
   list_dir: 'safe',
   read_file: 'safe',
@@ -273,6 +278,38 @@ const TOOL_DEFINITIONS = [
           end: { type: 'number', description: '结束页码（可选）' },
           topic: { type: 'string', description: '主题关键词，在摘要中匹配（可选）' }
         },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_search',
+      description: '在用户的个人知识库（其收藏的文字、文档高亮/批注，以及自己写的标签和笔记）中检索，返回命中条目（id/类型/标题/来源/时间/标签/命中片段）。用户提到「我收藏过/我记过/我的知识库/之前存的内容」或问题可能和保存的资料相关时先用它；不传 query 可列出最近条目。返回的只是片段，需要完整正文时用 kb_read（传 id）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '检索关键词（中英文均可，空格分隔多个词；可省略，省略则列出最近条目）' },
+          tag: { type: 'string', description: '按标签过滤（可选，不带 #）' },
+          type: { type: 'string', description: '按类型过滤（可选）：all / clip（文字收藏）/ annotation（文档标注）/ highlight / underline / comment / bookmark' },
+          limit: { type: 'integer', description: '最多返回几条（1~20，默认 8）' }
+        },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'kb_read',
+      description: '按 id 读取个人知识库中某一条目的完整正文、标签与个人笔记（id 来自 kb_search 返回结果）。正文过长时会截断并提示原文字数。',
+      parameters: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: '条目的 id（来自 kb_search 结果，如 clip:xxx.json 或 anno:xxx.json:itemId）' }
+        },
+        required: ['id'],
         additionalProperties: false
       }
     }
@@ -800,6 +837,16 @@ function describeToolAction(name, args) {
     const why = a.reason ? ' · 理由：' + String(a.reason).replace(/\s+/g, ' ').slice(0, 120) : '';
     return { title: '网页交互：' + act, detail: target + why + '（在当前页面执行）' };
   }
+  if (name === 'kb_search') {
+    const parts = [];
+    if (a.query) parts.push('关键词：' + String(a.query).slice(0, 100));
+    if (a.tag) parts.push('标签 #' + String(a.tag).slice(0, 32));
+    if (a.type && a.type !== 'all') parts.push('类型 ' + String(a.type).slice(0, 20));
+    return { title: '检索个人知识库', detail: (parts.join(' · ') || '列出最近条目') + '（最多 ' + (Number(a.limit) || 8) + ' 条）' };
+  }
+  if (name === 'kb_read') {
+    return { title: '读取知识库条目', detail: String(a.id || '').slice(0, 160) };
+  }
   const mcp = MCP.parseMcpToolName(name);
   if (mcp) return { title: '调用 MCP 工具：' + mcp.toolName, detail: '服务 ' + mcp.serverId + '（外部工具，需确认后执行）' };
   return { title: '执行工具：' + String(name || ''), detail: '' };
@@ -1100,6 +1147,23 @@ function parseToolArguments(name, raw) {
     if (!Number.isFinite(neighbors)) neighbors = 1;
     neighbors = Math.max(0, Math.min(3, neighbors));
     return { ok: true, args: { neighbors } };
+  }
+  if (name === 'kb_search') {
+    const query = String(args.query || '').trim().slice(0, 100);
+    const tag = String(args.tag || '').trim().replace(/^#+/, '').slice(0, 32);
+    let type = String(args.type || '').trim().toLowerCase();
+    if (!['all', 'clip', 'annotation', 'highlight', 'underline', 'comment', 'bookmark'].includes(type)) {
+      type = 'all';
+    }
+    let limit = parseInt(args.limit, 10);
+    if (!Number.isFinite(limit)) limit = 8;
+    limit = Math.max(1, Math.min(20, limit));
+    return { ok: true, args: { query, tag, type, limit } };
+  }
+  if (name === 'kb_read') {
+    const id = String(args.id || '').trim().slice(0, 300);
+    if (!id) return { ok: false, error: '条目 id 不能为空' };
+    return { ok: true, args: { id } };
   }
   if (name === 'search_book') {
     const query = String(args.query || '').trim().slice(0, 100);
@@ -1767,6 +1831,7 @@ function buildWebToolPrompt(toolDefs) {
   lines.push('其他规则：');
   lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就停下，不要重试或换工具绕过。');
   lines.push('- 用户已明确授权直接执行（如「直接发送，不用确认」）时视为已确认，直接调用工具完成，不再重复询问。');
+  lines.push('- 个人知识库：kb_search 检索用户收藏的文字/文档标注/标签/笔记，结果只是片段；需要全文用 kb_read（传 id）。回答基于结果并注明标题或来源，没搜到就如实说，不要编造。');
   lines.push('- 拿到工具结果后给出最终回答，或再调用下一个工具；最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮。');
   lines.push('- 不需要工具时直接给最终回答。');
   return lines.join('\n');

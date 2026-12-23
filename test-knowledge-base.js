@@ -216,4 +216,63 @@ test('空知识库返回 ok 与空列表', () => {
   K._internal.resetCache();
 });
 
+// ---------- 智能体 RAG 封装 ----------
+test('agentSearch 返回结构化结果与可读摘要文本', () => {
+  const r = K.agentSearch({ query: '马六甲', limit: 5 });
+  assert.equal(r.ok, true);
+  assert.equal(r.matched, 1);
+  assert.equal(r.results.length, 1);
+  const e = r.results[0];
+  assert.ok(/^clip:/.test(e.id));
+  assert.equal(e.title, '新加坡与马六甲海峡');
+  assert.equal(e.kind, '文字收藏');
+  assert.ok(e.snippet.includes('马六甲'));
+  assert.ok(e.tags.includes('地缘'));
+  assert.ok(r.text.includes('马六甲'));
+  assert.ok(r.text.includes(e.id));
+  assert.ok(r.text.includes('kb_read'));
+});
+
+test('agentSearch 支持按标签/类型过滤与空结果提示', () => {
+  const byTag = K.agentSearch({ tag: '地缘' });
+  assert.equal(byTag.matched, 1);
+  const byKind = K.agentSearch({ type: 'highlight' });
+  assert.equal(byKind.matched, 1);
+  assert.equal(byKind.results[0].kind, '高亮');
+  const none = K.agentSearch({ query: '完全不存在的关键词xyz' });
+  assert.equal(none.ok, true);
+  assert.equal(none.matched, 0);
+  assert.deepEqual(none.results, []);
+  assert.ok(none.text.includes('没有命中'));
+  // 不传 query 列出最近条目（最多 limit 条）
+  const recent = K.agentSearch({ limit: 2 });
+  assert.equal(recent.ok, true);
+  assert.equal(recent.results.length, 2);
+});
+
+test('agentRead 返回完整正文、标签与笔记，过长时截断', () => {
+  const found = K.agentSearch({ query: '马六甲' });
+  const id = found.results[0].id;
+  const r = K.agentRead(id);
+  assert.equal(r.ok, true);
+  assert.ok(r.text.includes('东盟会议'));
+  assert.ok(r.tags.includes('地缘'));
+  assert.ok(r.note.includes('自己写的笔记'));
+  assert.equal(r.truncated, false);
+  assert.equal(K.agentRead('missing-id').ok, false);
+
+  // 构造超长收藏，验证读取裁剪
+  fs.writeFileSync(path.join(CLIPS, '20260201-000000-0-长文.json'), JSON.stringify({
+    type: 'text-clip', text: '长文开头' + '甲乙丙丁'.repeat(5000) + '长文结尾',
+    url: '', title: '超长收藏', savedAt: '2026-02-01T00:00:00.000Z'
+  }));
+  const longList = K.agentSearch({ query: '长文开头' });
+  assert.equal(longList.matched, 1);
+  const longRead = K.agentRead(longList.results[0].id);
+  assert.equal(longRead.ok, true);
+  assert.equal(longRead.truncated, true);
+  assert.ok(longRead.text.length <= 12100, '截断后长度应受控：' + longRead.text.length);
+  assert.ok(longRead.text.includes('已截断'));
+});
+
 console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));

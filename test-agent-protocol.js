@@ -113,6 +113,32 @@ test('parseToolArguments：search_web 关键词校验', () => {
   assert.equal(P.parseToolArguments('search_web', '{"query":""}').ok, false);
 });
 
+test('parseToolArguments：kb_search / kb_read 参数校验与限幅', () => {
+  let r = P.parseToolArguments('kb_search', '{"query":" 马六甲 ","tag":"#地缘","type":"highlight","limit":99}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.query, '马六甲');
+  assert.equal(r.args.tag, '地缘');
+  assert.equal(r.args.type, 'highlight');
+  assert.equal(r.args.limit, 20);
+  // 不传 query 允许（列出最近条目）；非法 type 回落 all
+  r = P.parseToolArguments('kb_search', '{"type":"nonsense"}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.query, '');
+  assert.equal(r.args.type, 'all');
+  assert.equal(r.args.limit, 8);
+  assert.equal(P.parseToolArguments('kb_read', '{"id":" clip:a.json "}').args.id, 'clip:a.json');
+  assert.equal(P.parseToolArguments('kb_read', '{}').ok, false);
+  assert.equal(P.parseToolArguments('kb_read', '{"id":"  "}').ok, false);
+  // 工具注册 + 只读免确认
+  assert.ok(P.TOOL_DEFINITIONS.some((t) => t.function.name === 'kb_search'));
+  assert.ok(P.TOOL_DEFINITIONS.some((t) => t.function.name === 'kb_read'));
+  assert.equal(P.ALLOWED_TOOLS.has('kb_search'), true);
+  assert.equal(P.toolNeedsApproval('kb_search'), false);
+  assert.equal(P.toolNeedsApproval('kb_read'), false);
+  assert.equal(P.describeToolAction('kb_search', { query: '马六甲', tag: '地缘' }).title, '检索个人知识库');
+  assert.equal(P.describeToolAction('kb_read', { id: 'clip:a.json' }).title, '读取知识库条目');
+});
+
 test('工具风险分级：只读工具免确认，副作用工具需确认', () => {
   assert.equal(P.toolNeedsApproval('read_current_page'), false);
   assert.equal(P.toolNeedsApproval('search_web'), false);

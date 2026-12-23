@@ -28,6 +28,7 @@ const PDF = require('./pdf-text.js');
 const PDFURL = require('./pdf-url.js');
 const BOOK = require('./book-index.js');
 const SUMMARY = require('./book-summary.js');
+const KB = require('./knowledge-base.js');
 const TOOLS = require('./agent-tools-core.js');
 const LOCALFILE = require('./local-file.js');
 const { McpClient } = require('./agent-mcp-client.js');
@@ -1679,6 +1680,13 @@ async function executeTool(name, args, ctrl) {
       note: '命中页给出的是关键词附近的片段；需要完整上下文时用 read_book_pages 读该页及其相邻页。'
     };
   }
+  if (name === 'kb_search') {
+    // 个人知识库（文字收藏 + 文档标注 + 用户标签/笔记）：纯本地只读检索，不需要渲染层参与。
+    return KB.agentSearch(args);
+  }
+  if (name === 'kb_read') {
+    return KB.agentRead(args.id);
+  }
   if (name === 'read_book_pages') {
     const key = await currentBookKey(ctrl);
     if (!key.ok) return { ok: false, error: key.error };
@@ -2255,6 +2263,7 @@ SUMMARY.setDeps({ bookIndex: BOOK, summarize: summarizeBookText });
 // 子智能体可用的只读工具子集（不能写文件、不能确认类副作用、不能嵌套委派）。
 const DELEGATE_TOOL_NAMES = new Set([
   'read_current_page', 'search_book', 'read_book_pages', 'book_outline', 'book_digest', 'book_summary',
+  'kb_search', 'kb_read',
   'search_web', 'list_dir', 'read_file', 'list_tabs', 'read_tab', 'dom_snapshot', 'network_log',
   'grep_workspace', 'load_skill'
 ]);
@@ -2351,6 +2360,7 @@ async function runDelegate(cfg, roleId, task, ctrl, requestId) {
 // 同一轮多个工具调用可并行执行的只读工具集合（互不依赖、无副作用、不改页面状态）。
 const PARALLEL_SAFE_TOOLS = new Set([
   'read_current_page', 'search_book', 'read_book_pages', 'book_outline', 'book_digest', 'book_summary',
+  'kb_search', 'kb_read',
   'search_web', 'list_dir', 'read_file', 'list_tabs', 'read_tab', 'dom_snapshot', 'network_log',
   'view_image', 'grep_workspace', 'load_skill'
 ]);
