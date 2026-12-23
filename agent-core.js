@@ -152,6 +152,7 @@ function getPublicConfig() {
     webInteractMode: cfg.webInteractMode === 'allowlist' ? 'allowlist' : 'open',
     permissionMode: cfg.permissionMode || 'ask',
     allowedTools: Array.isArray(cfg.allowedTools) ? cfg.allowedTools : [],
+    knowledgeBaseEnabled: cfg.knowledgeBaseEnabled !== false,
     vision: cfg.vision || 'auto',
     contextBudgetTokens: Number(cfg.contextBudgetTokens) || 24000,
     presets: P.PRESETS
@@ -1589,6 +1590,10 @@ function toolEventFullDetail(name, result) {
 
 async function executeTool(name, args, ctrl) {
   const cfg = loadConfig();
+  // 隐私开关兜底：即使模型从历史/提示词里复述出工具名，关闭后也拒绝读取个人知识库
+  if (cfg.knowledgeBaseEnabled === false && (name === 'kb_search' || name === 'kb_read')) {
+    return { ok: false, error: '个人知识库访问已在智能体设置中关闭（打开「允许读取个人知识库」后才可使用）' };
+  }
   if (name === 'read_current_page') {
     const ctx = await requestRendererContext(ctrl.win, ctrl);
     if (ctx.error) return { ok: false, error: ctx.error };
@@ -1685,7 +1690,7 @@ async function executeTool(name, args, ctrl) {
     return KB.agentSearch(args);
   }
   if (name === 'kb_read') {
-    return KB.agentRead(args.id);
+    return KB.agentRead(args.id, { chunk: args.chunk });
   }
   if (name === 'read_book_pages') {
     const key = await currentBookKey(ctrl);
@@ -2288,7 +2293,8 @@ async function runDelegate(cfg, roleId, task, ctrl, requestId) {
   const system = '【角色：' + String(role.name || role.id) + '】\n' + role.systemPrompt + skillsText +
     '\n\n这是主智能体委派的子任务。你可以调用只读工具（读页面/读文件/搜索/查标签等）获取信息，' +
     '但不能修改文件、不能操作网页交互或再委派。拿到足够信息后直接给出结论，不要重复寒暄。';
-  const tools = P.TOOL_DEFINITIONS.filter((t) => t && t.function && DELEGATE_TOOL_NAMES.has(t.function.name));
+  const tools = P.filterToolsForConfig(
+    P.TOOL_DEFINITIONS.filter((t) => t && t.function && DELEGATE_TOOL_NAMES.has(t.function.name)), cfg);
   const subCtrl = {
     win: ctrl && ctrl.win, aborted: false, req: null, timer: null,
     approvals: new Set(), abortHooks: new Set(), approvedToolKeys: new Set()
@@ -2370,7 +2376,7 @@ async function runAgentLoop(cfg, session, ctrl, requestId) {
   // 写回去会被 saveConfig 一起落盘（配置文件会越滚越大）。
   const promptCfg = Object.assign({}, cfg, { loadedSkills: loadedSkills(cfg) });
   const systemPrompt = P.buildSystemPrompt(promptCfg);
-  const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
+  const tools = P.filterToolsForConfig(P.allToolDefinitions(getMcpClient().dynamicTools()), cfg);
   const includeReasoning = shouldPassReasoning(cfg);
   ctrl.delegateCount = 0;
   ctrl.requestId = requestId;
@@ -2826,7 +2832,8 @@ function setupAgent() {
   // 网页端模式的工具提示词：网页版聊天没有 system 提示位，只能拼进第一条消息。
   ipcMain.handle('mb-agent-web-prompt', () => {
     try {
-      const tools = P.allToolDefinitions(getMcpClient().dynamicTools());
+      const cfg = loadConfig();
+      const tools = P.filterToolsForConfig(P.allToolDefinitions(getMcpClient().dynamicTools()), cfg);
       return { ok: true, prompt: P.buildWebToolPrompt(tools) };
     } catch (e) {
       return { ok: false, error: (e && e.message) || String(e) };

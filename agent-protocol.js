@@ -47,6 +47,9 @@ const DEFAULT_CONFIG = {
   permissionMode: 'ask',
   // 始终允许的工具白名单（如 ['write_file','capture_window']），命中后免确认。
   allowedTools: [],
+  // 个人知识库隐私开关：默认允许智能体只读调用 kb_search / kb_read；
+  // 关闭后工具不下发给模型、系统提示里也不提知识库，主进程执行层再兜底拒绝。
+  knowledgeBaseEnabled: true,
   // 视觉输入：auto（按模型名判断）/ on（强制回传图片）/ off（只回传路径）。
   vision: 'auto',
   // 发给模型的历史上下文 token 预算（超过后自动压缩更早的对话）。
@@ -85,7 +88,9 @@ const SYSTEM_PROMPT = [
   '仍然搜不到就如实告知用户没有搜到，不要只凭自身记忆下结论，更不要编造来源。',
   '【个人知识库】kb_search 可在用户的个人知识库（其收藏的文字、文档高亮/批注，以及自己写的标签和笔记）中检索；kb_read 按 id 读取某条目的完整正文。',
   '当用户说「我收藏过 / 我记过 / 我的知识库 / 之前存的内容」，或问题可能和用户保存的资料相关时，先调用 kb_search（可用 query/tag/type 过滤；不传 query 列出最近条目）；',
-  '需要全文或更多上下文时再用 kb_read。回答必须基于检索到的条目并注明标题或来源；检索为空或知识库为空时如实说明，不要编造知识库内容。save_text_clip 保存的文字会自动进入知识库。',
+  '需要全文或更多上下文时再用 kb_read（长文会给出块数，可传 chunk=N 读取对应分段）。回答必须基于检索到的条目并注明标题或来源；',
+  '引用知识库条目时请用 Markdown 链接格式 [标题](ref)，ref 必须原样复制自 kb_search / kb_read 结果的 ref 字段（形如 mb-kb://entry/...，不要自己拼或编造），方便用户点击在知识库面板打开该条；',
+  '检索为空或知识库为空时如实说明，不要编造知识库内容。save_text_clip 保存的文字会自动进入知识库。',
   '当前页面是本地 PDF 时，read_current_page 与上下文里给出的是阅读器正在显示的那一页文字（会标明页码），',
   '并附带相邻几页的正文（标着页码）；用户问“这一段前后怎么说”时优先看相邻页。',
   '若结果注明正文由 OCR 识别得到，说明该页是扫描版/图片页，可以据此回答，',
@@ -286,7 +291,7 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'kb_search',
-      description: '在用户的个人知识库（其收藏的文字、文档高亮/批注，以及自己写的标签和笔记）中检索，返回命中条目（id/类型/标题/来源/时间/标签/命中片段）。用户提到「我收藏过/我记过/我的知识库/之前存的内容」或问题可能和保存的资料相关时先用它；不传 query 可列出最近条目。返回的只是片段，需要完整正文时用 kb_read（传 id）。',
+      description: '在用户的个人知识库（其收藏的文字、文档高亮/批注，以及自己写的标签和笔记）中检索，返回命中条目（id/ref/类型/标题/来源/时间/标签/命中片段）。用户提到「我收藏过/我记过/我的知识库/之前存的内容」或问题可能和保存的资料相关时先用它；不传 query 可列出最近条目。返回的只是片段，需要完整正文时用 kb_read（传 id）；回答引用条目时用 Markdown 链接 [标题](ref)，ref 原样取自结果。',
       parameters: {
         type: 'object',
         properties: {
@@ -303,11 +308,12 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'kb_read',
-      description: '按 id 读取个人知识库中某一条目的完整正文、标签与个人笔记（id 来自 kb_search 返回结果）。正文过长时会截断并提示原文字数。',
+      description: '按 id 读取个人知识库中某一条目的正文、标签与个人笔记（id 来自 kb_search 返回结果）。长文会分成若干块：不传 chunk 返回开头（过长截断）并告知总块数，传 chunk（从 1 开始）读取对应分段。',
       parameters: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: '条目的 id（来自 kb_search 结果，如 clip:xxx.json 或 anno:xxx.json:itemId）' }
+          id: { type: 'string', description: '条目的 id（来自 kb_search 结果，如 clip:xxx.json 或 anno:xxx.json:itemId）' },
+          chunk: { type: 'integer', description: '分块读取的块号（从 1 开始，可选）；不传则返回开头或全文' }
         },
         required: ['id'],
         additionalProperties: false
@@ -845,7 +851,10 @@ function describeToolAction(name, args) {
     return { title: '检索个人知识库', detail: (parts.join(' · ') || '列出最近条目') + '（最多 ' + (Number(a.limit) || 8) + ' 条）' };
   }
   if (name === 'kb_read') {
-    return { title: '读取知识库条目', detail: String(a.id || '').slice(0, 160) };
+    return {
+      title: '读取知识库条目',
+      detail: String(a.id || '').slice(0, 160) + (a.chunk ? ' · 第 ' + String(a.chunk).slice(0, 8) + ' 块' : '')
+    };
   }
   const mcp = MCP.parseMcpToolName(name);
   if (mcp) return { title: '调用 MCP 工具：' + mcp.toolName, detail: '服务 ' + mcp.serverId + '（外部工具，需确认后执行）' };
@@ -1163,7 +1172,13 @@ function parseToolArguments(name, raw) {
   if (name === 'kb_read') {
     const id = String(args.id || '').trim().slice(0, 300);
     if (!id) return { ok: false, error: '条目 id 不能为空' };
-    return { ok: true, args: { id } };
+    const out = { id };
+    if (args.chunk !== undefined && args.chunk !== null && args.chunk !== '') {
+      const chunk = parseInt(args.chunk, 10);
+      if (!Number.isFinite(chunk) || chunk < 1) return { ok: false, error: 'chunk 必须是从 1 开始的正整数' };
+      out.chunk = Math.min(9999, chunk);
+    }
+    return { ok: true, args: out };
   }
   if (name === 'search_book') {
     const query = String(args.query || '').trim().slice(0, 100);
@@ -1466,10 +1481,31 @@ function allToolDefinitions(mcpServersTools) {
   return out;
 }
 
+/** 按配置过滤工具：用户关闭个人知识库访问时，不下发 kb_search / kb_read。 */
+function filterToolsForConfig(tools, cfg) {
+  const list = Array.isArray(tools) ? tools : [];
+  if (!cfg || cfg.knowledgeBaseEnabled !== false) return list.slice();
+  return list.filter((t) => {
+    const name = t && t.function && t.function.name;
+    return name !== 'kb_search' && name !== 'kb_read';
+  });
+}
+
+// 系统提示词里的知识库段落（开关关闭时整段移除，避免模型提到不可用的工具）
+const KB_PROMPT_START = '【个人知识库】';
+const KB_PROMPT_END = 'save_text_clip 保存的文字会自动进入知识库。';
+function stripKnowledgeBasePrompt(text) {
+  const s = String(text || '');
+  const i = s.indexOf(KB_PROMPT_START);
+  const j = s.indexOf(KB_PROMPT_END);
+  if (i < 0 || j < i) return s;
+  return s.slice(0, i) + s.slice(j + KB_PROMPT_END.length);
+}
+
 /** 构造最终 system prompt：基础 + 角色 + 技能（技能只在角色未指定时取全局启用项）。 */
 function buildSystemPrompt(cfg) {
   const c = cfg || {};
-  let base = SYSTEM_PROMPT;
+  let base = c.knowledgeBaseEnabled === false ? stripKnowledgeBasePrompt(SYSTEM_PROMPT) : SYSTEM_PROMPT;
   const role = Array.isArray(c.roles)
     ? c.roles.find((r) => r && r.id === c.activeRole)
     : null;
@@ -1535,6 +1571,7 @@ function validateConfigPatch(patch, current) {
     }
     next.permissionMode = pm;
   }
+  if ('knowledgeBaseEnabled' in patch) next.knowledgeBaseEnabled = !!patch.knowledgeBaseEnabled;
   if ('allowedTools' in patch) {
     if (!Array.isArray(patch.allowedTools) || patch.allowedTools.length > 100) {
       return { ok: false, error: '始终允许的工具最多 100 个' };
@@ -1831,7 +1868,13 @@ function buildWebToolPrompt(toolDefs) {
   lines.push('其他规则：');
   lines.push('- 有副作用的工具（打开网页、保存文字收藏、写入文件）会先请用户确认；被拒绝就停下，不要重试或换工具绕过。');
   lines.push('- 用户已明确授权直接执行（如「直接发送，不用确认」）时视为已确认，直接调用工具完成，不再重复询问。');
-  lines.push('- 个人知识库：kb_search 检索用户收藏的文字/文档标注/标签/笔记，结果只是片段；需要全文用 kb_read（传 id）。回答基于结果并注明标题或来源，没搜到就如实说，不要编造。');
+  const hasKbTools = list.some((t) => {
+    const n = t && t.function && t.function.name;
+    return n === 'kb_search' || n === 'kb_read';
+  });
+  if (hasKbTools) {
+    lines.push('- 个人知识库：kb_search 检索用户收藏的文字/文档标注/标签/笔记，结果只是片段；需要全文用 kb_read（传 id；长文可传 chunk=N 读分段）。回答基于结果并注明标题或来源；引用条目时用 Markdown 链接 [标题](ref)（ref 原样取自结果字段），方便用户点击打开。没搜到就如实说，不要编造。');
+  }
   lines.push('- 拿到工具结果后给出最终回答，或再调用下一个工具；最多连续调用 ' + MAX_TOOL_ROUNDS + ' 轮。');
   lines.push('- 不需要工具时直接给最终回答。');
   return lines.join('\n');
@@ -2074,7 +2117,13 @@ function renderMarkdownSafe(source) {
   const renderer = new marked.Renderer();
   renderer.html = () => '';
   renderer.link = (href, title, text) => {
-    const raw = String(href || '');
+    const raw = String(href || '').trim();
+    // 个人知识库条目引用：mb-kb://entry/<id>。只允许这一种内部形式，
+    // 点击由 agent-panel.js 接管（打开知识库面板对应条目），不触发页面导航。
+    if (/^mb-kb:\/\/entry\/[^\s"'<>]+$/i.test(raw)) {
+      const t = title ? ' title="' + escapeHtml(title) + '"' : '';
+      return '<a href="' + escapeHtml(raw) + '" class="mb-kb-ref"' + t + '>' + text + '</a>';
+    }
     let url = safeHttpUrl(raw);
     if (!url && (/^mailto:[^"'\s]+$/i.test(raw) || raw.startsWith('#'))) url = raw;
     if (!url) return escapeHtml(text || '');
@@ -2104,6 +2153,7 @@ module.exports = {
   TOOL_DEFINITIONS,
   ALLOWED_TOOLS,
   allToolDefinitions,
+  filterToolsForConfig,
   buildSystemPrompt,
   extractWebToolCalls,
   scanJsonObjects,

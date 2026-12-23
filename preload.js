@@ -175,6 +175,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   kbSetMeta: (payload) => ipcRenderer.invoke('mb-kb-set-meta', payload),
   kbRefresh: () => ipcRenderer.invoke('mb-kb-refresh'),
   kbReveal: () => ipcRenderer.invoke('mb-kb-reveal'),
+  kbDelete: (payload) => ipcRenderer.invoke('mb-kb-delete', payload),
+  kbExportMarkdown: (payload) => ipcRenderer.invoke('mb-kb-export-markdown', payload),
+  kbExportBackup: (payload) => ipcRenderer.invoke('mb-kb-export-backup', payload),
+  kbImportBackup: () => ipcRenderer.invoke('mb-kb-import-backup'),
   // 文档标注（高亮/下划线/批注/书签）：按 docKey 分文件存于程序同级 Annotations/
   annoList: (docKey) => ipcRenderer.invoke('mb-anno-list', docKey),
   annoSave: (payload) => ipcRenderer.invoke('mb-anno-save', payload),

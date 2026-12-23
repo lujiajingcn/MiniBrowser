@@ -27,6 +27,8 @@ function test(name, fn) {
   try { fn(); passed++; console.log('  ok - ' + name); }
   catch (e) { console.error('  FAIL - ' + name + ': ' + e.stack); process.exitCode = 1; }
 }
+const asyncTests = [];
+function testAsync(name, fn) { asyncTests.push({ name, fn }); }
 
 console.log('knowledge-base.js 单元测试');
 
@@ -199,6 +201,34 @@ test('新增收藏文件后自动重新扫描（目录签名变化）', () => {
   assert.equal(rr.total, 5);
 });
 
+test('索引缓存持久化：签名匹配时直接读缓存，源文件变化后失效重建', () => {
+  const id = 'clip:20260102-000000-0-RAG notes.json';
+  K.listKnowledgeBase({ limit: 100 });
+  const cacheFile = path.join(KB, 'index-cache.json');
+  assert.ok(fs.existsSync(cacheFile), '构建索引后应写出 index-cache.json');
+  const obj = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(obj.version, 1);
+  assert.ok(Array.isArray(obj.entries) && obj.entries.length > 0);
+  const rec = obj.entries.find((e) => e.id === id);
+  const origTitle = rec.title;
+  rec.title = '来自持久化缓存的标题';
+  fs.writeFileSync(cacheFile, JSON.stringify(obj));
+  K._internal.resetCache();
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.title, '来自持久化缓存的标题', '无源文件变化时应加载缓存');
+
+  // 源文件变化（mtime 更新）→ 目录签名失配 → 重新解析并覆盖缓存
+  const clipFile = path.join(CLIPS, '20260102-000000-0-RAG notes.json');
+  const clipObj = JSON.parse(fs.readFileSync(clipFile, 'utf8'));
+  clipObj.title = origTitle;
+  fs.writeFileSync(clipFile, JSON.stringify(clipObj));
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(clipFile, future, future);
+  K._internal.resetCache();
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.title, origTitle, '签名变化后应重新扫描');
+  const obj2 = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(obj2.entries.find((e) => e.id === id).title, origTitle, '缓存应被新索引覆盖');
+});
+
 test('空知识库返回 ok 与空列表', () => {
   const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-kb-empty-'));
   const old = { c: process.env.MB_TEXT_CLIPS_DIR, a: process.env.MB_ANNOTATIONS_DIR, k: process.env.MB_KB_DIR };
@@ -224,6 +254,7 @@ test('agentSearch 返回结构化结果与可读摘要文本', () => {
   assert.equal(r.results.length, 1);
   const e = r.results[0];
   assert.ok(/^clip:/.test(e.id));
+  assert.equal(e.ref, 'mb-kb://entry/' + encodeURIComponent(e.id));
   assert.equal(e.title, '新加坡与马六甲海峡');
   assert.equal(e.kind, '文字收藏');
   assert.ok(e.snippet.includes('马六甲'));
@@ -255,6 +286,7 @@ test('agentRead 返回完整正文、标签与笔记，过长时截断', () => {
   const id = found.results[0].id;
   const r = K.agentRead(id);
   assert.equal(r.ok, true);
+  assert.equal(r.ref, 'mb-kb://entry/' + encodeURIComponent(id));
   assert.ok(r.text.includes('东盟会议'));
   assert.ok(r.tags.includes('地缘'));
   assert.ok(r.note.includes('自己写的笔记'));
@@ -275,4 +307,175 @@ test('agentRead 返回完整正文、标签与笔记，过长时截断', () => {
   assert.ok(longRead.text.includes('已截断'));
 });
 
-console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));
+// ---------- 分页 / 排序 ----------
+test('分页：offset/hasMore 与排序', () => {
+  const all = K.listKnowledgeBase({ limit: 100 });
+  assert.equal(all.hasMore, false);
+  assert.equal(all.entries.length, all.matched);
+  const p1 = K.listKnowledgeBase({ limit: 2, offset: 0 });
+  const p2 = K.listKnowledgeBase({ limit: 2, offset: 2 });
+  assert.equal(p1.entries.length, 2);
+  assert.equal(p1.hasMore, true);
+  assert.equal(p2.offset, 2);
+  assert.equal(new Set(p1.entries.concat(p2.entries).map((e) => e.id)).size, 4);
+  // 最长排序：超长收藏排第一
+  const byChars = K.listKnowledgeBase({ sort: 'chars', limit: 3 });
+  assert.ok(byChars.entries[0].chars >= byChars.entries[1].chars);
+  assert.equal(byChars.entries[0].title, '超长收藏');
+  // 最新排序：savedAt 最新的条目在前
+  const byTime = K.listKnowledgeBase({ sort: 'time', limit: 5 });
+  for (let i = 1; i < byTime.entries.length; i++) {
+    const a = Date.parse(byTime.entries[i - 1].savedAt || '') || 0;
+    const b = Date.parse(byTime.entries[i].savedAt || '') || 0;
+    assert.ok(a >= b, '时间降序');
+  }
+});
+
+// ---------- 长文分块 ----------
+test('splitChunks：长文切块带重叠且覆盖全文', () => {
+  const short = K._internal.splitChunks('短文本');
+  assert.equal(short.length, 1);
+  assert.equal(short[0].text, '短文本');
+  const s = 'A'.repeat(9000);
+  const chunks = K._internal.splitChunks(s);
+  assert.ok(chunks.length >= 3);
+  for (let i = 1; i < chunks.length; i++) {
+    assert.equal(chunks[i].start, chunks[i - 1].end - 300, '相邻块应重叠 300 字');
+  }
+  assert.equal(chunks[0].start, 0);
+  assert.equal(chunks[chunks.length - 1].end, s.length);
+  chunks.forEach((c, i) => assert.equal(c.index, i + 1));
+});
+
+test('长文检索命中所在块，kb_read 可按块读取', () => {
+  const text = '开头标记AAA' + '甲'.repeat(6000) + '目标关键词XYZ' + '乙'.repeat(6000) + '结尾标记ZZZ';
+  fs.writeFileSync(path.join(CLIPS, '20260301-000000-0-长篇报告.json'), JSON.stringify({
+    type: 'text-clip', text, url: '', title: '长篇报告', savedAt: '2026-03-01T00:00:00.000Z'
+  }));
+  const list = K.agentSearch({ query: '目标关键词XYZ' });
+  assert.equal(list.matched, 1);
+  const e = list.results[0];
+  assert.equal(e.chunk, 2, '关键词位于第 2 块');
+  assert.ok(e.chunkCount >= 3);
+  assert.ok(e.snippet.includes('目标关键词XYZ'));
+  assert.ok(list.text.includes('第 2/' + e.chunkCount + ' 块'));
+
+  const r2 = K.agentRead(e.id, { chunk: 2 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.chunk, 2);
+  assert.ok(r2.text.includes('目标关键词XYZ'));
+  assert.ok(!r2.text.includes('开头标记AAA'));
+  const r1 = K.agentRead(e.id, { chunk: 1 });
+  assert.ok(r1.text.includes('开头标记AAA'));
+  // 超界块号夹到最后一页
+  const rLast = K.agentRead(e.id, { chunk: 999 });
+  assert.equal(rLast.chunk, e.chunkCount);
+  assert.ok(rLast.text.includes('结尾标记ZZZ'));
+  // 不传 chunk：返回开头，过长截断并提示分块
+  const full = K.agentRead(e.id);
+  assert.equal(full.truncated, true);
+  assert.equal(full.chunkCount, e.chunkCount);
+  assert.ok(full.text.includes('chunk=1..' + e.chunkCount));
+});
+
+// ---------- 删除与元数据清理 ----------
+testAsync('removeAnnotationEntry 只移除目标标注并保留同文档其它标注', async () => {
+  const bad = K.removeAnnotationEntry('bad-name.json', 'x');
+  assert.equal(bad.ok, false);
+  const annoFile = '0123456789abcdef01234567.json';
+  const id = 'anno:' + annoFile + ':a2';
+  K.setKnowledgeBaseMeta({ id, tags: ['待删'], note: '旧笔记' });
+  const r = await K.deleteKnowledgeBaseEntries({ ids: [id] });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.deleted, [id]);
+  const doc = JSON.parse(fs.readFileSync(path.join(ANNOS, annoFile), 'utf8'));
+  assert.equal(doc.items.length, 2, 'a2 被移除，a1 与空书签 a3 保留');
+  assert.ok(doc.items.some((it) => it.id === 'a1'));
+  assert.ok(!doc.items.some((it) => it.id === 'a2'));
+  assert.equal(K.listKnowledgeBase({ query: 'RAII' }).matched, 0);
+  assert.ok(K.collectEntriesForExport([id]).length === 0);
+  const meta = K._internal.loadMeta();
+  assert.equal(meta.entries[id], undefined, '删除后应清理对应标签/笔记');
+});
+
+testAsync('删除非法/不存在条目如实报错', async () => {
+  assert.equal((await K.deleteKnowledgeBaseEntries({ ids: [] })).ok, false);
+  const r = await K.deleteKnowledgeBaseEntries({ ids: ['does-not-exist'] });
+  assert.equal(r.ok, false);
+  assert.equal(r.failed.length, 1);
+  assert.match(r.failed[0].error, /不存在/);
+});
+
+test('删除源文件后刷新会清理孤儿元数据', () => {
+  const name = '20260401-000000-0-将删除.json';
+  fs.writeFileSync(path.join(CLIPS, name), JSON.stringify({
+    type: 'text-clip', text: '这条很快会被删除', url: '', title: '将删除',
+    savedAt: '2026-04-01T00:00:00.000Z'
+  }));
+  const id = 'clip:' + name;
+  K.setKnowledgeBaseMeta({ id, tags: ['临时'], note: 'x' });
+  assert.ok(K._internal.loadMeta().entries[id]);
+  fs.unlinkSync(path.join(CLIPS, name));
+  const rr = K.refreshKnowledgeBase();
+  assert.equal(rr.ok, true);
+  assert.equal(K._internal.loadMeta().entries[id], undefined, '刷新应清理孤儿元数据');
+});
+
+// ---------- 导出 Markdown / 备份对象 ----------
+test('Markdown 导出包含标题、来源、标签、正文与笔记', () => {
+  const clipId = 'clip:20260101-000000-0-新加坡马六甲.json';
+  K.setKnowledgeBaseMeta({ id: clipId, tags: ['地缘', '政治'], note: '复习马六甲海峡' });
+  const list = K.collectEntriesForExport([clipId]);
+  assert.equal(list.length, 1);
+  const md = K.formatKnowledgeBaseMarkdown(list);
+  assert.ok(md.includes('# 个人知识库导出'));
+  assert.ok(md.includes('## 1. 新加坡与马六甲海峡'));
+  assert.ok(md.includes('- 来源：https://example.com/news/1'));
+  assert.ok(md.includes('- 标签：#地缘 #政治'));
+  assert.ok(md.includes('### 正文'));
+  assert.ok(md.includes('马六甲海峡的枢纽地位'));
+  assert.ok(md.includes('### 我的笔记'));
+  assert.ok(md.includes('复习马六甲海峡'));
+});
+
+test('备份对象结构完整（可用于导入恢复）', () => {
+  const list = K.collectEntriesForExport(['clip:20260102-000000-0-RAG notes.json']);
+  const backup = K.buildBackupObject(list);
+  assert.equal(backup.type, 'knowledge-base-backup');
+  assert.equal(backup.version, 1);
+  assert.ok(Array.isArray(backup.entries));
+  assert.equal(backup.entries.length, 1);
+  assert.ok(backup.entries[0].text.includes('Retrieval Augmented Generation'));
+});
+
+testAsync('importBackupData 把备份还原为文字收藏并恢复标签/笔记', async () => {
+  const srcId = 'clip:20260101-000000-0-新加坡马六甲.json';
+  K.setKnowledgeBaseMeta({ id: srcId, tags: ['地缘', '政治'], note: '导入测试笔记' });
+  const backup = K.buildBackupObject(K.collectEntriesForExport([srcId]));
+  const beforeTotal = K.listKnowledgeBase({}).total;
+  const r = K.importBackupData(backup);
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.imported, 1);
+  const after = K.listKnowledgeBase({ query: '马六甲' });
+  assert.equal(after.total, beforeTotal + 1);
+  // 新导入的条目应带上备份里的标签与笔记
+  const importedEntries = after.entries.filter((e) => e.tags.includes('政治') && e.note === '导入测试笔记');
+  assert.equal(importedEntries.length, 2, '原条目 + 导入条目都应有标签/笔记');
+  // 非法备份对象被拒绝
+  assert.equal(K.importBackupData({ type: 'wrong' }).ok, false);
+  assert.equal(K.importBackupData(null).ok, false);
+});
+
+(async () => {
+  for (const t of asyncTests) {
+    try {
+      await t.fn();
+      passed += 1;
+      console.log('  ok - ' + t.name);
+    } catch (e) {
+      console.error('  FAIL - ' + t.name + ': ' + e.stack);
+      process.exitCode = 1;
+    }
+  }
+  console.log('\n' + passed + ' passed' + (process.exitCode ? ', some FAILED' : ''));
+})();

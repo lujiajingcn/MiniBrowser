@@ -119,6 +119,9 @@ app.whenReady().then(async () => {
     const filtered = await waitFor(win,
       "document.querySelectorAll('.kb-item').length === 1 && document.querySelector('.kb-item .title').textContent", 3000);
     check('搜索「马六甲」收敛到 1 条且标题正确', filtered === '新加坡与马六甲海峡', String(filtered));
+    const marks = await win.webContents.executeJavaScript(
+      "Array.from(document.querySelectorAll('.kb-mark')).map((e)=>e.textContent)");
+    check('搜索关键词在列表高亮', Array.isArray(marks) && marks.includes('马六甲'), JSON.stringify(marks));
 
     // 清空搜索并打开第一条详情
     await win.webContents.executeJavaScript(
@@ -143,6 +146,50 @@ app.whenReady().then(async () => {
     const status = await win.webContents.executeJavaScript(
       "(document.getElementById('mb-kb-edit-status')||{}).textContent||''");
     check('详情区显示保存状态', /保存/.test(String(status)), String(status));
+
+    // 打开来源：走应用内新标签（mbAgentHost.openTab），而不是系统浏览器
+    await win.webContents.executeJavaScript(
+      "(function(){window.__kbOpened='';window.mbAgentHost={openTab:function(u){window.__kbOpened=u;return {action:'new',url:u};}};" +
+      "document.querySelector('[data-act=\"open-source\"]').click();return true;})()");
+    await sleep(150);
+    const openedTarget = await win.webContents.executeJavaScript("window.__kbOpened || ''");
+    check('打开来源调用应用内新标签', /cpp-primer\.pdf$/.test(String(openedTarget)), String(openedTarget));
+
+    // 返回列表 → 勾选 → 导出按钮文案变化 → 清除选择
+    await win.webContents.executeJavaScript("document.querySelector('[data-act=\"back\"]').click(); true");
+    await waitFor(win, "document.querySelectorAll('.kb-item').length === 3", 3000);
+    await win.webContents.executeJavaScript("document.querySelector('.kb-item .kb-check').click(); true");
+    const exportLabel = await win.webContents.executeJavaScript(
+      "document.getElementById('mb-kb-export-btn').textContent");
+    check('勾选条目后导出按钮显示所选数量', /所选\(1\)/.test(String(exportLabel)), String(exportLabel));
+    await win.webContents.executeJavaScript("document.querySelector('[data-act=\"sel-clear\"]').click(); true");
+    const cleared = await win.webContents.executeJavaScript(
+      "document.getElementById('mb-kb-export-btn').textContent");
+    check('清除选择后恢复「导出」', cleared === '导出', String(cleared));
+
+    // 智能体引用跳转入口：openEntry(id) 打开面板并定位到对应条目
+    await win.webContents.executeJavaScript(
+      "window.mbKnowledgeBaseUI.openEntry('clip:20260101-000000-0-新加坡.json'); true");
+    const jumped = await waitFor(win,
+      "document.querySelector('.kb-detail-title') && document.querySelector('.kb-detail-title').textContent", 3000);
+    check('openEntry 定位到指定条目', jumped === '新加坡与马六甲海峡', String(jumped));
+
+    // 详情页删除标注条目（确认框自动通过），删除后列表剩 2 条
+    await win.webContents.executeJavaScript(
+      "window.mbKnowledgeBaseUI.openEntry('anno:0123456789abcdef01234567.json:a1'); true");
+    await waitFor(win, "document.querySelector('.kb-detail-title') && document.querySelector('.kb-detail-title').textContent.indexOf('C++') >= 0", 3000);
+    await win.webContents.executeJavaScript(
+      "document.querySelector('[data-act=\"delete-entry\"]').click(); true");
+    const armed = await win.webContents.executeJavaScript(
+      "document.querySelector('[data-act=\"delete-entry\"]').textContent");
+    check('第一次点击删除进入确认态', armed === '确认删除？', String(armed));
+    await win.webContents.executeJavaScript(
+      "document.querySelector('[data-act=\"delete-entry\"]').click(); true");
+    const afterDelete = await waitFor(win, "document.querySelectorAll('.kb-item').length === 2", 4000);
+    check('详情页删除条目后列表刷新为 2 条', !!afterDelete);
+    const remaining = await win.webContents.executeJavaScript(
+      "(async()=>{const r=await window.electronAPI.kbList({});return r && r.ok ? r.total : -1;})()");
+    check('删除后主进程索引同步更新', remaining === 2, 'total=' + remaining);
   } catch (e) {
     check('诊断过程未抛异常', false, (e && e.stack) || String(e));
   } finally {

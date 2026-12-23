@@ -328,6 +328,14 @@
     delegateRow.append(delegateChk,
       h('span', '', '允许委派子任务给其他角色（会额外调用模型，每次最多 3 次）'));
 
+    // 个人知识库隐私开关：关闭后不下发 kb_search / kb_read，提示词也不提知识库
+    const kbRow = h('label', 'ag-check');
+    kbRow.title = '关闭后智能体看不到也调用不了个人知识库工具（kb_search / kb_read）';
+    const kbChk = h('input');
+    kbChk.type = 'checkbox';
+    kbRow.append(kbChk,
+      h('span', '', '允许智能体读取个人知识库（kb_search / kb_read，只读；匹配到的收藏/笔记片段会发给模型）'));
+
     // P1：权限模式 / 始终允许工具 / 视觉输入 / 网页交互白名单模式
     const permRow = h('div', 'ag-row');
     permRow.append(h('span', 'ag-label', '权限模式'));
@@ -392,7 +400,7 @@
     promptSettings.append(roleRow, roleNameRow, rolePromptInput, roleBtns,
       skillHead, skillList, delegateRow);
 
-    advanced.append(advancedScopeNote, promptSettings,
+    advanced.append(advancedScopeNote, promptSettings, kbRow,
       permRow, allowedRow, visionRow, webModeRow, webDomainsRow, webInteractNote,
       mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
       workspaceHead, workspacePath, advancedActions, advancedStatus);
@@ -506,7 +514,7 @@
       advancedToggle, advanced, advancedScopeNote, advancedSaveBtn, advancedStatus,
       promptSettings,
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
-      skillList, delegateChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
+      skillList, delegateChk, kbChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
       permSel, allowedInput, visionSel, webModeSel, webDomainsInput,
       todoPanel, usageLine,
       context, contextText, contextClear,
@@ -1574,6 +1582,7 @@
     patch.activeRole = roleId;
     patch.allowDelegation = el.delegateChk.checked;
     if (el.permSel) patch.permissionMode = el.permSel.value || 'ask';
+    if (el.kbChk) patch.knowledgeBaseEnabled = el.kbChk.checked;
     if (el.allowedInput) {
       patch.allowedTools = el.allowedInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
     }
@@ -1617,6 +1626,7 @@
     // 三期字段（旧版本配置没有这些字段时给出安全默认）
     el.delegateChk.checked = !!c.allowDelegation;
     if (el.permSel) el.permSel.value = c.permissionMode || 'ask';
+    if (el.kbChk) el.kbChk.checked = c.knowledgeBaseEnabled !== false;
     if (el.allowedInput) el.allowedInput.value = (c.allowedTools || []).join(', ');
     if (el.visionSel) el.visionSel.value = c.vision || 'auto';
     if (el.webModeSel) el.webModeSel.value = c.webInteractMode === 'allowlist' ? 'allowlist' : 'open';
@@ -2073,6 +2083,21 @@
 
     // 操作菜单点击：分发到对应操作
     document.addEventListener('click', (e) => {
+      // 知识库引用链接 [标题](mb-kb://entry/<id>)：打开知识库面板并定位到该条目，
+      // 不让浏览器把它当作外部协议导航。
+      const kbLink = e.target && e.target.closest ? e.target.closest('a.mb-kb-ref') : null;
+      if (kbLink) {
+        e.preventDefault();
+        e.stopPropagation();
+        const href = String(kbLink.getAttribute('href') || '');
+        const m = /^mb-kb:\/\/entry\/(.+)$/i.exec(href);
+        let kbId = m ? m[1] : '';
+        try { kbId = decodeURIComponent(kbId); } catch (_) { /* 保留原串 */ }
+        if (kbId && window.mbKnowledgeBaseUI && typeof window.mbKnowledgeBaseUI.openEntry === 'function') {
+          window.mbKnowledgeBaseUI.openEntry(kbId);
+        }
+        return;
+      }
       const mi = e.target.closest('.ag-session-menu-item');
       if (mi) {
         const id = mi.dataset.id;

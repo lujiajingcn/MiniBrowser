@@ -139,6 +139,22 @@ test('parseToolArguments：kb_search / kb_read 参数校验与限幅', () => {
   assert.equal(P.describeToolAction('kb_read', { id: 'clip:a.json' }).title, '读取知识库条目');
 });
 
+test('kb_read 分块参数校验与知识库引用链接渲染', () => {
+  let r = P.parseToolArguments('kb_read', '{"id":"clip:a.json","chunk":"2"}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.chunk, 2);
+  assert.equal(P.parseToolArguments('kb_read', '{"id":"clip:a.json"}').args.chunk, undefined);
+  assert.equal(P.parseToolArguments('kb_read', '{"id":"clip:a.json","chunk":0}').ok, false);
+  assert.equal(P.parseToolArguments('kb_read', '{"id":"clip:a.json","chunk":"x"}').ok, false);
+  assert.match(P.describeToolAction('kb_read', { id: 'clip:a.json', chunk: 3 }).detail, /第 3 块/);
+
+  const html = P.renderMarkdownSafe('见 [新加坡](mb-kb://entry/clip%3A20260101.json) 与 [危险](javascript:alert(1))');
+  assert.ok(html.includes('class="mb-kb-ref"'), html);
+  assert.ok(html.includes('mb-kb://entry/clip%3A20260101.json'));
+  assert.ok(!/href="javascript:/i.test(html));
+  assert.ok(P.SYSTEM_PROMPT.includes('mb-kb://entry/'));
+});
+
 test('工具风险分级：只读工具免确认，副作用工具需确认', () => {
   assert.equal(P.toolNeedsApproval('read_current_page'), false);
   assert.equal(P.toolNeedsApproval('search_web'), false);
@@ -640,6 +656,24 @@ test('P0：配置新字段校验（权限/视觉/预算/白名单模式）', () 
   assert.equal(P.validateConfigPatch({ contextBudgetTokens: 100 }, base).ok, false);
   assert.equal(P.validateConfigPatch({ webInteractMode: 'allowlist' }, base).config.webInteractMode, 'allowlist');
   assert.equal(P.validateConfigPatch({ webInteractMode: 'x' }, base).ok, false);
+});
+
+test('个人知识库隐私开关：关闭后不下发 kb 工具并从提示词移除', () => {
+  const base = P.DEFAULT_CONFIG;
+  assert.equal(base.knowledgeBaseEnabled, true);
+  assert.equal(P.validateConfigPatch({ knowledgeBaseEnabled: false }, base).config.knowledgeBaseEnabled, false);
+  assert.equal(P.validateConfigPatch({ knowledgeBaseEnabled: true }, base).config.knowledgeBaseEnabled, true);
+  const defs = P.allToolDefinitions([]);
+  const openTools = P.filterToolsForConfig(defs, { knowledgeBaseEnabled: true });
+  assert.ok(openTools.some((t) => t.function.name === 'kb_search'));
+  assert.ok(openTools.some((t) => t.function.name === 'kb_read'));
+  const closedTools = P.filterToolsForConfig(defs, { knowledgeBaseEnabled: false });
+  assert.ok(!closedTools.some((t) => t.function.name === 'kb_search' || t.function.name === 'kb_read'));
+  assert.ok(closedTools.some((t) => t.function.name === 'read_current_page'));
+  assert.ok(!P.buildSystemPrompt({ knowledgeBaseEnabled: false }).includes('【个人知识库】'));
+  assert.ok(P.buildSystemPrompt({ knowledgeBaseEnabled: true }).includes('【个人知识库】'));
+  assert.ok(!P.buildWebToolPrompt(closedTools).includes('kb_search'));
+  assert.ok(P.buildWebToolPrompt(openTools).includes('kb_search'));
 });
 
 test('P0/P1：权限决策（模式/始终允许/任务授权/只读注解）', () => {
