@@ -248,7 +248,7 @@
     }
   }
 
-  /** 句子选区：不查词，直接给「在智能体中翻译/解释这句话」两个入口。 */
+  /** 句子选区：不查词，复用卡片上的「AI 翻译 / 在智能体中解释」两个动作。 */
   function renderSentenceCard(text, seq) {
     if (seq !== reqSeq) return;
     currentResult = null;
@@ -260,23 +260,16 @@
 
     const actions = document.createElement('div');
     actions.className = 'mb-dict-actions mb-dict-sentence-actions';
-    const askSentence = (action) => {
-      if (!window.mbAgentAsk) return;
-      const prefix = action === 'translate'
-        ? '请翻译下面这句话：\n'
-        : '请解释下面这句话：\n';
-      window.mbAgentAsk(currentText, { action: action }, { autoSend: true, promptPrefix: prefix });
-    };
-    const translateBtn = document.createElement('button');
-    translateBtn.className = 'mb-dict-sentence-translate';
-    translateBtn.textContent = '在智能体中翻译这句话';
-    translateBtn.addEventListener('click', () => askSentence('translate'));
-    actions.appendChild(translateBtn);
-    const explainBtn = document.createElement('button');
-    explainBtn.className = 'mb-dict-sentence-explain';
-    explainBtn.textContent = '在智能体中解释这句话';
-    explainBtn.addEventListener('click', () => askSentence('explain'));
-    actions.appendChild(explainBtn);
+    const aiBtn = document.createElement('button');
+    aiBtn.textContent = 'AI 翻译';
+    aiBtn.addEventListener('click', () => doTranslate());
+    actions.appendChild(aiBtn);
+    const askBtn = document.createElement('button');
+    askBtn.textContent = '在智能体中解释';
+    askBtn.addEventListener('click', () => {
+      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {}, { autoSend: true });
+    });
+    actions.appendChild(askBtn);
     body.appendChild(actions);
 
     card.classList.add('mb-dict-show');

@@ -5,8 +5,9 @@
  *
  * 验证：
  *  1. 选中英文句子 → 不查询离线词库、不弹「查词失败/查询词为空或过长」
- *  2. 卡片展示选中的句子，并且只有「在智能体中翻译这句话」「在智能体中解释这句话」两个按钮
- *  3. 两个按钮分别以「翻译/解释」提示词调用 mbAgentAsk 并自动发送
+ *  2. 卡片展示选中的句子，操作按钮复用「AI 翻译」「在智能体中解释」，
+ *     不再出现「在智能体中翻译这句话」「在智能体中解释这句话」
+ *  3. 「AI 翻译」走 dictTranslate 并在卡片内显示译文；「在智能体中解释」调用 mbAgentAsk 自动发送
  *  4. 选中单个英文单词仍走词典查词卡片（回归）
  *
  * 运行：electron --disable-gpu --no-sandbox diag-sentence-menu.js
@@ -69,7 +70,7 @@ function setupIpc() {
       ok: true, found: true, word,
       entries: [{ phonetic: 'ˈdɪkʃənri', translation: '词典；字典', tags: ['CET4'] }]
     }),
-    'mb-dict-translate': async () => ({ ok: false, error: '诊断不调用模型' }),
+    'mb-dict-translate': async (_e, text) => ({ ok: true, translation: '翻译结果：' + String(text || '') }),
     'mb-agent-sessions-list': async () => ({ ok: true, sessions: [] })
   };
   for (const [channel, fn] of Object.entries(handlers)) {
@@ -168,30 +169,35 @@ app.whenReady().then(async () => {
       check('选中句子弹出菜单', card.shown === true && card.sentence === sentence, JSON.stringify(card).slice(0, 300));
       check('不显示「查词失败 / 查询词为空或过长」',
         !/查词失败|查询词为空或过长|未收录/.test(card.bodyText), JSON.stringify(card.bodyText).slice(0, 200));
-      check('菜单只有「在智能体中翻译这句话」「在智能体中解释这句话」两个按钮',
+      check('句子菜单复用「AI 翻译」「在智能体中解释」按钮',
         card.buttons.length === 2 &&
-        card.buttons[0] === '在智能体中翻译这句话' &&
-        card.buttons[1] === '在智能体中解释这句话',
+        card.buttons[0] === 'AI 翻译' &&
+        card.buttons[1] === '在智能体中解释' &&
+        card.buttons.indexOf('在智能体中翻译这句话') < 0 &&
+        card.buttons.indexOf('在智能体中解释这句话') < 0,
         JSON.stringify(card.buttons));
 
-      // ② 点击翻译
-      await win.webContents.executeJavaScript('(function(){var b=document.querySelector(".mb-dict-sentence-translate");if(b)b.click();return true;})()');
-      await sleep(200);
-      card = await cardState(win);
-      let ask = card.asks[card.asks.length - 1] || {};
-      check('点击「在智能体中翻译这句话」以翻译提示词自动发送',
-        card.asks.length === 1 && ask.text === sentence && ask.opts && ask.opts.autoSend === true &&
-        /请翻译/.test(String(ask.opts.promptPrefix || '')),
-        JSON.stringify(ask));
+      // ② 点击 AI 翻译：走 dictTranslate，在卡片内显示译文
+      await win.webContents.executeJavaScript('(function(){var bs=document.querySelectorAll("#mb-dict-card .mb-dict-actions button");if(bs[0])bs[0].click();return true;})()');
+      await sleep(500);
+      const aiState = JSON.parse(await win.webContents.executeJavaScript([
+        '(function(){',
+        '  var d = document.getElementById("mb-dict-card");',
+        '  var ai = d ? d.querySelector(".mb-dict-ai") : null;',
+        '  return JSON.stringify({ text: ai ? ai.textContent : "", shown: ai ? ai.style.display : "" });',
+        '})()'
+      ].join('\n')) || '{}');
+      check('「AI 翻译」在卡片内显示译文',
+        /翻译结果/.test(aiState.text) && aiState.text.indexOf(sentence) >= 0,
+        JSON.stringify(aiState));
 
-      // ③ 点击解释
-      await win.webContents.executeJavaScript('(function(){var b=document.querySelector(".mb-dict-sentence-explain");if(b)b.click();return true;})()');
+      // ③ 点击在智能体中解释：调用 mbAgentAsk 自动发送
+      await win.webContents.executeJavaScript('(function(){var bs=document.querySelectorAll("#mb-dict-card .mb-dict-actions button");if(bs[1])bs[1].click();return true;})()');
       await sleep(200);
       card = await cardState(win);
-      ask = card.asks[card.asks.length - 1] || {};
-      check('点击「在智能体中解释这句话」以解释提示词自动发送',
-        card.asks.length === 2 && ask.text === sentence && ask.opts && ask.opts.autoSend === true &&
-        /请解释/.test(String(ask.opts.promptPrefix || '')),
+      const ask = card.asks[card.asks.length - 1] || {};
+      check('点击「在智能体中解释」自动发送给智能体',
+        card.asks.length === 1 && ask.text === sentence && ask.opts && ask.opts.autoSend === true,
         JSON.stringify(ask));
 
       // ④ 中文句子（无空格）同样走句子菜单
@@ -201,10 +207,10 @@ app.whenReady().then(async () => {
       await selectInGuest(guest, cn);
       await sleep(800);
       card = await cardState(win);
-      check('选中中文句子也弹出 AI 翻译/解释菜单',
+      check('选中中文句子也弹出相同的 AI 操作菜单',
         card.shown && card.sentence === cn &&
-        card.buttons.indexOf('在智能体中翻译这句话') >= 0 &&
-        card.buttons.indexOf('在智能体中解释这句话') >= 0,
+        card.buttons.indexOf('AI 翻译') >= 0 &&
+        card.buttons.indexOf('在智能体中解释') >= 0,
         JSON.stringify({ sentence: card.sentence, buttons: card.buttons }));
 
       // ⑤ 单个英文单词仍走词典查词
@@ -214,7 +220,7 @@ app.whenReady().then(async () => {
       check('单个英文单词仍走词典卡片',
         card.shown && card.buttons.indexOf('复制释义') >= 0 &&
         card.buttons.indexOf('收藏单词') >= 0 &&
-        card.buttons.indexOf('在智能体中翻译这句话') < 0,
+        card.buttons.indexOf('AI 翻译') >= 0,
         JSON.stringify(card.buttons));
     }
   } catch (err) {
