@@ -7,6 +7,7 @@
  *   - TextClips/       文字收藏（含智能体对话收藏）
  *   - Annotations/     文档标注（高亮/下划线/批注/书签）
  *   - ReadingProgress/ 阅读进度
+ *   - WordBook/        单词本（收藏的单词及其在正文中的位置）
  *   - KnowledgeBase/meta.json（标签与笔记；index-cache 是可重建缓存，不备份）
  *   - 用户数据 JSON：bookmarks.json / history.json / ui-settings.json / settings.json
  *
@@ -86,10 +87,12 @@ function collectBackupEntries() {
   const AN = require('./annotations');
   const KB = require('./knowledge-base');
   const RP = require('./reading-progress');
+  const WB = require('./wordbook');
 
   addJsonDir(entries, 'TextClips', TC.getTextClipsDir());
   addJsonDir(entries, 'Annotations', AN.getAnnotationsDir());
   addJsonDir(entries, 'ReadingProgress', RP.getProgressDir());
+  addJsonDir(entries, 'WordBook', WB.getWordbookDir());
   addFileIfExists(entries, 'KnowledgeBase/meta.json', path.join(KB.getKnowledgeBaseDir(), 'meta.json'));
 
   const ud = userStore.getStoreDir();

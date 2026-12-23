@@ -127,6 +127,7 @@ const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupDocLibrary } = require('./doc-library');
 const { setupTextClips } = require('./text-clips');
+const { setupWordbook } = require('./wordbook');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
 const { computeSidebarAdjustedBounds } = require('./window-bounds');
@@ -621,6 +622,7 @@ app.whenReady().then(() => {
   setupSavedPages();
   setupDocLibrary();
   setupTextClips();
+  setupWordbook();
   // 侧边栏智能体：配置 / 会话 / 流式模型 / 工具白名单（纯逻辑在 agent-protocol.js）
   setupAgent();
   // 任务产物抽屉：从会话的工具结果里索引生成文件，供侧边栏内层面板查看

@@ -245,6 +245,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dictLookup: (word) => ipcRenderer.invoke('mb-dict-lookup', word),
   dictStatus: () => ipcRenderer.invoke('mb-dict-status'),
   dictTranslate: (text) => ipcRenderer.invoke('mb-dict-translate', text),
+  // 单词本：收藏单词（含在正文中的位置锚点）、列出、删除、打开目录
+  wordbookAdd: (payload) => ipcRenderer.invoke('mb-wordbook-add', payload),
+  wordbookList: () => ipcRenderer.invoke('mb-wordbook-list'),
+  wordbookDelete: (id) => ipcRenderer.invoke('mb-wordbook-delete', id),
+  wordbookReveal: () => ipcRenderer.invoke('mb-wordbook-reveal'),
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口；referrer = 来源页（新窗口首个请求要带 Referer）
@@ -557,6 +562,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
       const s = document.createElement('script');
       s.id = 'mb-knowledge-base-ui-script';
       s.src = 'knowledge-base-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
+// 单词本 UI 独立注入：工具栏入口 + 收藏单词列表/定位面板，不改 index.html / styles.css / renderer.js。
+(function injectWordbookUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-wordbook-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-wordbook-ui-script';
+      s.src = 'wordbook-ui.js';
       s.async = false;
       (document.body || document.documentElement).appendChild(s);
     };

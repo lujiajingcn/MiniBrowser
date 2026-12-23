@@ -2472,6 +2472,40 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     return { word: word, range: range };
   }
 
+  /**
+   * 把取到的单词 Range 序列化成正文位置锚点（收藏单词时记录「单词在文本中的位置」）。
+   *
+   * 口径与文档标注的锚点一致（见 annotation-dom.js）：start/end 是
+   * document.body.textContent 的字符偏移，prefix/suffix 是前后各 40 字，
+   * 文档重排后可据此兜底重新定位；heading/page 供列表展示与跨文档跳转。
+   */
+  function anchorOfRange(range) {
+    try {
+      const root = document.body;
+      if (!root || !range) return null;
+      const start = anDom.anOffsetOf(root, range.startContainer, range.startOffset);
+      const end = anDom.anOffsetOf(root, range.endContainer, range.endOffset);
+      if (!(start >= 0 && end > start)) return null;
+      const full = anDom.anTextOf(root);
+      let page = 0;
+      try {
+        const node = range.startContainer;
+        const el = node && node.nodeType === 3 ? node.parentElement : node;
+        const pel = el && el.closest ? el.closest('.page[data-page-number]') : null;
+        if (pel) page = Number(pel.getAttribute('data-page-number')) || 0;
+      } catch (_) { /* ignore */ }
+      return {
+        start: start,
+        end: end,
+        prefix: full.slice(Math.max(0, start - anDom.AN_PREFIX_LEN), start),
+        suffix: full.slice(end, end + anDom.AN_PREFIX_LEN),
+        scrollY: (typeof window !== 'undefined' && window.scrollY) || 0,
+        heading: anDom.anHeadingNear(root, range.startContainer),
+        page: page
+      };
+    } catch (_) { return null; }
+  }
+
   // ---------------- 高亮 ----------------
 
   function clearHighlight() {
@@ -2529,6 +2563,9 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     const hit = pickWordAt(e.clientX, e.clientY);
     if (!hit) return;                    // 落点不是英文词 → 什么都不做
     try { e.preventDefault(); } catch (_) { /* ignore */ }
+    // 先算位置锚点再高亮：兜底高亮可能包裹 span 改动 DOM 结构（textContent 不变），
+    // 但 Range 指向的文本节点会被 split，提前算好偏移更稳。
+    const anchor = anchorOfRange(hit.range);
     highlightRange(hit.range);
     try {
       ipcRenderer.sendToHost('mb-point-read-click', {
@@ -2536,7 +2573,9 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
         x: e.clientX || 0,
         y: e.clientY || 0,
         // 坐标换算用（宿主弹卡片的位置要用宿主坐标系）
-        dpr: window.devicePixelRatio || 1
+        dpr: window.devicePixelRatio || 1,
+        // 单词在正文中的位置（收藏到单词本时一并保存）
+        anchor: anchor
       });
     } catch (_) { /* ignore */ }
   }
@@ -2557,5 +2596,73 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
   } else {
     injectStyle();
   }
+})();
+
+// -------------------------------------------------------------------
+// 单词本：跳转到收藏时记录的单词位置
+//
+// 宿主单词本面板点「定位」时下发 mb-wordbook-jump（锚点与文档标注同口径）。
+// 先按保存的字符偏移校验并定位；文档重排后偏移失效时用前后文兜底，
+// 再不行按 PDF 页码 / scrollY 退到近似位置，最后回执是否成功。
+// -------------------------------------------------------------------
+(function setupWordbookJumpGuest() {
+  const HL_NAME = 'mb-wordbook-jump';
+  const STYLE_ID = 'mb-wordbook-jump-style';
+
+  function ensureStyle() {
+    try {
+      if (document.getElementById(STYLE_ID)) return;
+      const st = document.createElement('style');
+      st.id = STYLE_ID;
+      st.textContent = '::highlight(' + HL_NAME + '){background:rgba(255,196,0,.45);color:inherit}';
+      (document.head || document.documentElement).appendChild(st);
+    } catch (_) { /* ignore */ }
+  }
+
+  ipcRenderer.on('mb-wordbook-jump', (_e, payload) => {
+    const p = payload || {};
+    const anchor = p.anchor || null;
+    const word = String(p.word || '');
+    let ok = false;
+    try {
+      const root = document.body;
+      const offsets = anchor ? anDom.anResolveOffsets(root, anchor, word) : null;
+      if (offsets && offsets[1] > offsets[0]) {
+        const range = anDom.anRangeFromOffsets(root, offsets[0], offsets[1]);
+        if (range) {
+          const node = range.startContainer;
+          const el = node && node.nodeType === 3 ? node.parentElement : node;
+          if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          try {
+            if (window.CSS && CSS.highlights && window.Highlight) {
+              ensureStyle();
+              CSS.highlights.set(HL_NAME, new Highlight(range));
+              setTimeout(() => {
+                try { CSS.highlights.delete(HL_NAME); } catch (_) { /* ignore */ }
+              }, 1800);
+            }
+          } catch (_) { /* 高亮失败不影响滚动定位 */ }
+          ok = true;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    // 兜底 1：PDF 页码
+    if (!ok && anchor && Number(anchor.page) > 0) {
+      try {
+        const pel = document.querySelector('.page[data-page-number="' + Number(anchor.page) + '"]');
+        if (pel) {
+          pel.scrollIntoView({ block: 'start' });
+          ok = true;
+        }
+      } catch (_) { /* ignore */ }
+    }
+    // 兜底 2：保存时的滚动位置
+    if (!ok && anchor && Number(anchor.scrollY) > 0) {
+      try { window.scrollTo(0, Number(anchor.scrollY)); ok = true; } catch (_) { /* ignore */ }
+    }
+    try {
+      ipcRenderer.sendToHost('mb-wordbook-jumped', { id: String(p.id || ''), ok: ok });
+    } catch (_) { /* ignore */ }
+  });
 })();
 

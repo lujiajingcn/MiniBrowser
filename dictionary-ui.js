@@ -50,6 +50,7 @@
       '#mb-dict-card .mb-dict-actions{display:flex;gap:6px;margin-top:10px;padding-top:8px;border-top:1px solid #eaeef2;flex-wrap:wrap}',
       '#mb-dict-card .mb-dict-actions button{border:1px solid #d0d7de;background:#f6f8fa;border-radius:6px;padding:4px 9px;cursor:pointer;color:#24292f;font-size:12px}',
       '#mb-dict-card .mb-dict-actions button:hover{background:#eaeef2}',
+      '#mb-dict-card .mb-dict-actions button.mb-dict-fav-done{background:#dafbe1;border-color:#4ac26b;color:#1a7f37}',
       '#mb-dict-card .mb-dict-ai{margin-top:8px;padding:8px;background:#fff8c5;border-radius:6px;display:none;white-space:pre-wrap;word-break:break-word}',
       '#mb-dict-card .mb-dict-close{position:absolute;top:6px;right:8px;border:0;background:transparent;color:#8c959f;cursor:pointer;font-size:16px;line-height:1}',
       '#mb-dict-card .mb-dict-close:hover{color:#24292f}',
@@ -74,6 +75,9 @@
   // ---------------- 状态 ----------------
   let currentText = '';
   let reqSeq = 0; // 防止旧请求的异步结果覆盖新选区
+  let currentResult = null; // 最近一次查词结果（收藏单词时附带音标/释义）
+  let currentAnchor = null; // 当前单词在正文中的位置锚点（点读/划词上报）
+  let currentDoc = null;    // 当前卡片所属文档 { url, docKey, docTitle }
 
   function escapeHtml(s) {
     return String(s == null ? '' : s)
@@ -137,9 +141,100 @@
     } catch (_) { /* ignore */ }
   }
 
+  /** 解析当前文档的稳定身份：docKey 口径与标注 / 阅读进度一致。 */
+  function docInfoOf(wv) {
+    if (!wv) return null;
+    let url = '';
+    try { url = String(wv.getURL() || ''); } catch (_) { url = ''; }
+    let docKey = '';
+    if (LD && typeof LD.docKeyOf === 'function') {
+      try { docKey = String(LD.docKeyOf(url) || ''); } catch (_) { docKey = ''; }
+    }
+    if (!docKey) {
+      try {
+        const u = new URL(url);
+        u.hash = '';
+        docKey = u.href;
+      } catch (_) {
+        docKey = String(url || '').split('#')[0];
+      }
+    }
+    let docTitle = '';
+    try { docTitle = String(wv.title || ''); } catch (_) { docTitle = ''; }
+    if (!docTitle) {
+      try { docTitle = decodeURIComponent(String(url || '').split('/').pop() || ''); } catch (_) { /* ignore */ }
+    }
+    return { url, docKey, docTitle: docTitle.slice(0, 200) };
+  }
+
+  function setLookupContext(wv, anchor) {
+    currentAnchor = anchor && typeof anchor === 'object' ? anchor : null;
+    let targetWv = wv || null;
+    if (!targetWv && LD && typeof LD.activeWebview === 'function') {
+      try { targetWv = LD.activeWebview(); } catch (_) { targetWv = null; }
+    }
+    currentDoc = docInfoOf(targetWv);
+  }
+
+  async function doFavorite() {
+    const btn = body.querySelector('.mb-dict-fav');
+    if (!btn || btn.dataset.busy === '1') return;
+    const word = String(currentText || '').trim();
+    if (!word) return;
+    if (!API.wordbookAdd) {
+      btn.textContent = '收藏失败';
+      btn.title = '当前版本不支持单词本';
+      return;
+    }
+    btn.dataset.busy = '1';
+    btn.textContent = '收藏中…';
+    const r = currentResult;
+    const first = r && r.entries && r.entries[0];
+    let translation = '';
+    if (r && r.found && Array.isArray(r.entries)) {
+      translation = r.entries.map((e) => (e && e.translation) || '').filter(Boolean).join('\n');
+    }
+    const doc = currentDoc || {};
+    const payload = {
+      word,
+      phonetic: (first && first.phonetic) || '',
+      translation,
+      tags: (first && first.tags) || [],
+      docKey: doc.docKey || '',
+      docTitle: doc.docTitle || '',
+      // 单词在文本中的位置：start/end + 前后文 + 标题/页码，口径同文档标注
+      anchor: currentAnchor || null
+    };
+    try {
+      const res = await API.wordbookAdd(payload);
+      if (res && res.ok) {
+        btn.textContent = res.duplicate ? '已在单词本' : '已收藏 ✓';
+        btn.title = res.duplicate
+          ? '这个位置的单词已经在单词本里了'
+          : '已收藏到单词本（已记录单词在文本中的位置）';
+        btn.classList.add('mb-dict-fav-done');
+      } else {
+        btn.textContent = '收藏失败';
+        btn.title = (res && res.error) || '收藏失败';
+        delete btn.dataset.busy;
+        setTimeout(() => {
+          if (btn.textContent === '收藏失败') btn.textContent = '收藏单词';
+        }, 2000);
+      }
+    } catch (e) {
+      btn.textContent = '收藏失败';
+      btn.title = '收藏失败：' + ((e && e.message) || String(e));
+      delete btn.dataset.busy;
+      setTimeout(() => {
+        if (btn.textContent === '收藏失败') btn.textContent = '收藏单词';
+      }, 2000);
+    }
+  }
+
   // 渲染离线查词结果
   function renderLookup(r, seq) {
     if (seq !== reqSeq) return;
+    currentResult = r && typeof r === 'object' ? r : null;
     body.innerHTML = '';
 
     // 接口失败/参数错误（{ok:false}，如查询词超 64 字、词库加载失败）不能当
@@ -244,6 +339,12 @@
       if (window.mbAgentAsk) window.mbAgentAsk(currentText, {}, { autoSend: true });
     });
     actions.appendChild(askBtn);
+    const favBtn = document.createElement('button');
+    favBtn.className = 'mb-dict-fav';
+    favBtn.textContent = '收藏单词';
+    favBtn.title = '收藏到单词本（记录单词在文本中的位置）';
+    favBtn.addEventListener('click', () => doFavorite());
+    actions.appendChild(favBtn);
     body.appendChild(actions);
   }
 
@@ -274,6 +375,7 @@
 
   async function doLookup(word, opts) {
     currentText = word;
+    currentResult = null;
     const seq = ++reqSeq;
     body.innerHTML = '<div class="mb-dict-loading">查词中…</div>';
     card.classList.add('mb-dict-show');
@@ -306,6 +408,8 @@
     if (!w) return;
     card._x = Number(x) || 0;
     card._anchorY = Number(y) || 0;
+    // opts 由点读 UI 传入：anchor = 单词在正文中的位置，wv = 所属文档
+    setLookupContext(opts && opts.wv, opts && opts.anchor);
     doLookup(w, opts);
   }
 
@@ -323,6 +427,8 @@
     const pt = guestPoint(wv, payload.x, payload.y, payload.dpr);
     card._x = pt.x;
     card._anchorY = pt.y;
+    // 划词锚点来自 mb-anno-selection（已含 start/end/prefix/suffix/heading）
+    setLookupContext(wv, anchor);
     doLookup(text);
   }
 
