@@ -456,14 +456,17 @@
     const messages = h('div', 'ag-messages');
     root.appendChild(messages);
 
-    // 对话消息内选中文本后的浮动菜单（复制 / 添加到对话）。
+    // 对话消息内选中文本后的浮动菜单（复制 / 添加到对话 / 收藏）。
     // 挂到 body 并用 fixed 定位：不依赖 root 的 position，避免影响其它子元素。
     const selMenu = h('div', 'ag-sel-menu hidden');
     const selCopy = h('button', 'ag-sel-item', '复制');
     selCopy.type = 'button';
     const selAdd = h('button', 'ag-sel-item', '添加到对话');
     selAdd.type = 'button';
-    selMenu.append(selCopy, selAdd);
+    const selFav = h('button', 'ag-sel-item', '收藏');
+    selFav.type = 'button';
+    selFav.title = '收藏到文字收藏（独立保存，删除对话不会删除）';
+    selMenu.append(selCopy, selAdd, selFav);
     body.appendChild(selMenu);
     const selToast = h('div', 'ag-sel-toast hidden', '');
     body.appendChild(selToast);
@@ -519,7 +522,7 @@
       todoPanel, usageLine,
       context, contextText, contextClear,
       messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn,
-      selMenu, selCopy, selAdd, selToast
+      selMenu, selCopy, selAdd, selFav, selToast
     });
   }
 
@@ -2014,6 +2017,31 @@
       updateContextChip(text);
       hideSelMenu();
       showSelToast('已粘贴到输入框');
+    });
+    // 收藏：写入独立于会话文件的 TextClips/ 记录（同时进入个人知识库），
+    // 因此删除对话只删 AgentSessions 里的会话文件，不会影响已收藏的内容。
+    el.selFav.addEventListener('click', async () => {
+      if (!selMenuText) return;
+      const text = selMenuText;
+      hideSelMenu();
+      if (!api.saveTextClip) {
+        showSelToast('当前环境不支持收藏');
+        return;
+      }
+      // 标题尽量带上会话所属文档/标题，方便在文字收藏与知识库里辨认来源
+      const s = findSession(currentId);
+      const baseTitle = s
+        ? String(s.docTitle || s.title || '').replace(/\s+/g, ' ').trim().slice(0, 60)
+        : '';
+      const title = baseTitle ? ('智能体对话收藏 · ' + baseTitle) : '智能体对话收藏';
+      const url = s && s.docKey && /^https?:\/\//i.test(String(s.docKey)) ? String(s.docKey) : '';
+      try {
+        const r = await api.saveTextClip({ text, title, url });
+        if (r && r.ok) showSelToast('已收藏到文字收藏');
+        else showSelToast('收藏失败：' + ((r && r.error) || '未知错误'));
+      } catch (e) {
+        showSelToast('收藏失败：' + ((e && e.message) || e));
+      }
     });
     // 点击菜单外部时收起（排除菜单自身与消息区里的拖选）。
     document.addEventListener('mousedown', (e) => {

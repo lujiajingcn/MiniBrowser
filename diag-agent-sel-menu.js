@@ -1,14 +1,15 @@
 'use strict';
 /**
- * 诊断：智能体对话消息内选中文本后的浮动菜单（复制 / 添加到对话）。
+ * 诊断：智能体对话消息内选中文本后的浮动菜单（复制 / 添加到对话 / 收藏）。
  *
  * 覆盖：
- *  1. 在 .ag-msg-body 内选中文字 → 浮动菜单出现，含「复制」「添加到对话」两项；
+ *  1. 在 .ag-msg-body 内选中文字 → 浮动菜单出现，含「复制」「添加到对话」「收藏」三项；
  *  2. 菜单定位在视口内、贴近选区；
  *  3. 点「复制」→ 文本写入剪贴板（stub 记录）、菜单收起、toast 提示；
  *  4. 点「添加到对话」→ 选中文本复制粘贴进输入框（光标停在内容末尾）、上下文提示条仍出现、
  *     剪贴板同步写入、菜单收起；
  *  4b. 输入框已有内容时，粘贴插到光标处，不覆盖用户已写的字；
+ *  4c. 点「收藏」→ 写入 TextClips/ 独立文件，删除会话后文件仍在；
  *  5. 在菜单外部点击 → 菜单收起；
  *  6. 选区落在对话正文之外（如输入框）→ 菜单不弹出。
  *
@@ -16,14 +17,20 @@
  * 结果写入 %TEMP%\mb-diag-agent-sel-menu.json
  */
 const { app, BrowserWindow } = require('electron');
-const { setupAgent } = require('./agent-core');
-setupAgent();
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
-const UD = path.join(os.tmpdir(), 'mb-diag-selmenu-' + process.pid);
+const ROOT_DIR = path.join(os.tmpdir(), 'mb-diag-selmenu-' + process.pid);
+const CLIPS_DIR = path.join(ROOT_DIR, 'TextClips');
+const UD = path.join(ROOT_DIR, 'userData');
 const OUT = path.join(os.tmpdir(), 'mb-diag-agent-sel-menu.json');
+process.env.MB_TEXT_CLIPS_DIR = CLIPS_DIR;
+process.env.MB_ANNOTATIONS_DIR = path.join(ROOT_DIR, 'Annotations');
+process.env.MB_KB_DIR = path.join(ROOT_DIR, 'KnowledgeBase');
+const AC = require('./agent-core');
+AC.setupAgent();
+require('./text-clips').setupTextClips(); // 注册 mb-text-clip-* IPC（收藏按钮依赖）
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 function finish(o) {
   try { fs.writeFileSync(OUT, JSON.stringify(o, null, 2)); } catch (_) {}
@@ -105,8 +112,9 @@ async function main() {
     };
   })()`);
   check('菜单存在且已显示', menuState.exists && !menuState.hidden, JSON.stringify(menuState));
-  check('菜单含「复制」与「添加到对话」',
-    /复制/.test(menuState.text || '') && /添加到对话/.test(menuState.text || ''), menuState.text);
+  check('菜单含「复制」「添加到对话」「收藏」',
+    /复制/.test(menuState.text || '') && /添加到对话/.test(menuState.text || '') &&
+    /收藏/.test(menuState.text || ''), menuState.text);
   check('菜单定位在视口内',
     menuState.left >= 0 && menuState.top >= 0 && menuState.right <= menuState.vw && menuState.bottom <= menuState.vh,
     JSON.stringify(menuState));
@@ -197,6 +205,67 @@ async function main() {
     afterMerge.inputValue === '前缀这是一段用于', JSON.stringify(afterMerge));
   check('合并粘贴后光标停在插入内容末尾',
     afterMerge.caret === '前缀这是一段用于'.length, JSON.stringify(afterMerge));
+
+  // 点「收藏」：选中文本写入独立 TextClips 文件，且删除会话后仍保留
+  const tmpSession = AC.createSession({ title: '收藏测试对话' });
+  AC.saveSession(tmpSession);
+  await js(`(function(){
+    var body = document.getElementById('diag-msg-body');
+    var node = body.firstChild;
+    var range = document.createRange(); range.setStart(node, 0); range.setEnd(node, 6);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    document.querySelector('#sidebar-body .ag-messages').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    return true;
+  })()`);
+  await wait(80);
+  await js(`(function(){
+    var btns = document.querySelectorAll('.ag-sel-item');
+    var fav = null;
+    for (var i = 0; i < btns.length; i++) if (btns[i].textContent.trim() === '收藏') fav = btns[i];
+    if (fav) fav.click();
+    return !!fav;
+  })()`);
+  await wait(400);
+  const afterFav = await js(`(async function(){
+    var toast = document.querySelector('.ag-sel-toast');
+    var menuHidden = document.querySelector('.ag-sel-menu').classList.contains('hidden');
+    var list = await window.electronAPI.listTextClips();
+    var file = list && list.ok && list.files && list.files[0] ? list.files[0] : null;
+    var rec = file ? await window.electronAPI.readTextClip(file.path) : null;
+    return {
+      toast: toast ? toast.textContent : '',
+      toastHidden: toast ? toast.classList.contains('hidden') : true,
+      menuHidden: menuHidden,
+      fileCount: list && list.files ? list.files.length : -1,
+      filePath: file ? file.path : '',
+      text: rec && rec.ok ? rec.text : '',
+      title: rec && rec.ok ? rec.title : ''
+    };
+  })()`);
+  check('点收藏后写入 TextClips 文件',
+    afterFav.fileCount === 1 && afterFav.text === '这是一段用于' &&
+    /智能体对话收藏/.test(afterFav.title || ''),
+    JSON.stringify(afterFav));
+  check('收藏后菜单收起并提示已收藏',
+    afterFav.menuHidden === true && /已收藏/.test(afterFav.toast || '') && afterFav.toastHidden === false,
+    JSON.stringify(afterFav));
+  check('收藏文件落在隔离的 TextClips 目录',
+    afterFav.filePath && path.dirname(afterFav.filePath) === path.resolve(CLIPS_DIR), afterFav.filePath);
+
+  // 删除该对话后，收藏文件依然存在且内容不变
+  const delRes = await js(`(async function(){
+    return await window.electronAPI.agentSessionDelete(${JSON.stringify(tmpSession.id)});
+  })()`);
+  await wait(150);
+  const stillExists = !!(afterFav.filePath && fs.existsSync(afterFav.filePath));
+  const sessionFile = path.join(UD, 'AgentSessions', tmpSession.id + '.json');
+  check('删除对话后收藏内容仍在（不随会话删除）',
+    stillExists && !fs.existsSync(sessionFile) && !!delRes,
+    'exists=' + stillExists + ' sessionFileGone=' + !fs.existsSync(sessionFile) + ' del=' + JSON.stringify(delRes));
+  if (afterFav.filePath && fs.existsSync(afterFav.filePath)) {
+    const kept = JSON.parse(fs.readFileSync(afterFav.filePath, 'utf8'));
+    check('删除对话后收藏正文未变', kept.text === '这是一段用于', kept.text);
+  }
 
   // 菜单外点击收起
   await js(`(function(){
