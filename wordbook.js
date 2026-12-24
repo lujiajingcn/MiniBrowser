@@ -9,7 +9,8 @@
  *      docKey / docTitle + anchor { start, end, prefix, suffix, heading, scrollY, page }
  *    位置口径与文档标注完全一致（start/end 是正文 textContent 的字符偏移，前后文兜底），
  *    因此后续可以像标注一样定位回原文。
- *  - 提供列表 / 删除 / 打开目录；同一文档同一位置的同一个词只记一条（重复收藏幂等）。
+ *  - 提供列表 / 删除 / 打开目录；同一文档同一位置的同一个词只记一条（重复收藏幂等）；
+ *    重复收藏时若原条目还没有释义而本次带来了释义（如 AI 翻译兜底），补记进原条目。
  *
  * 目录约定（与 TextClips / Annotations 一致）：
  *  - 打包版：<exe 所在目录>/WordBook
@@ -185,6 +186,17 @@ function addWord(payload) {
 
   const dup = items.find((x) => sameLocation(x, item));
   if (dup) {
+    // 同一位置重复收藏：若原条目还没有释义而这次带来了（典型场景：先收藏时
+    // 离线词库未收录、之后用「AI 翻译」拿到释义再点一次收藏），把释义补进
+    // 原条目 —— 用户再点一次收藏的意图就是「把这次的结果记进去」。
+    // 已有释义则维持幂等，不用后一次覆盖前一次。
+    if (!dup.translation && item.translation) {
+      dup.translation = item.translation;
+      dup.updatedAt = new Date().toISOString();
+      const w = writeBook(r.file, r.doc);
+      if (!w.ok) return w;
+      return { ok: true, duplicate: true, updated: true, item: dup, file: r.file, count: items.length };
+    }
     return { ok: true, duplicate: true, item: dup, file: r.file, count: items.length };
   }
   if (items.length >= MAX_WORDS) {

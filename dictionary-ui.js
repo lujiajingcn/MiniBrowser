@@ -77,6 +77,7 @@
   let currentText = '';
   let reqSeq = 0; // 防止旧请求的异步结果覆盖新选区
   let currentResult = null; // 最近一次查词结果（收藏单词时附带音标/释义）
+  let currentAiTranslation = ''; // 当前词/句最近一次「AI 翻译」的结果（收藏时给未收录词兜底）
   let currentAnchor = null; // 当前单词在正文中的位置锚点（点读/划词上报）
   let currentDoc = null;    // 当前卡片所属文档 { url, docKey, docTitle }
 
@@ -210,6 +211,10 @@
     let translation = '';
     if (r && r.found && Array.isArray(r.entries)) {
       translation = r.entries.map((e) => (e && e.translation) || '').filter(Boolean).join('\n');
+    } else if (currentAiTranslation) {
+      // 离线词库未收录：用户点过「AI 翻译」后收藏，把 AI 翻译结果记进这条收藏，
+      // 否则收藏的单词在单词本里没有释义（点读/划词共用此卡片，行为保持一致）。
+      translation = currentAiTranslation;
     }
     const doc = currentDoc || {};
     const payload = {
@@ -225,10 +230,16 @@
     try {
       const res = await API.wordbookAdd(payload);
       if (res && res.ok) {
-        btn.textContent = res.duplicate ? '已在单词本' : '已收藏 ✓';
-        btn.title = res.duplicate
-          ? '这个位置的单词已经在单词本里了'
-          : '已收藏到单词本（已记录单词在文本中的位置）';
+        if (res.duplicate && !res.updated) {
+          btn.textContent = '已在单词本';
+          btn.title = '这个位置的单词已经在单词本里了';
+        } else {
+          // duplicate 但 updated：这条收藏原本没有释义，本次把查询/AI 翻译结果补记进去了
+          btn.textContent = '已收藏 ✓';
+          btn.title = res.duplicate
+            ? '已在单词本，本次已把释义补记进这条收藏'
+            : '已收藏到单词本（已记录单词在文本中的位置）';
+        }
         btn.classList.add('mb-dict-fav-done');
       } else {
         btn.textContent = '收藏失败';
@@ -252,6 +263,7 @@
   function renderSentenceCard(text, seq) {
     if (seq !== reqSeq) return;
     currentResult = null;
+    currentAiTranslation = '';
     body.innerHTML = '';
     const quote = document.createElement('div');
     quote.className = 'mb-dict-sentence';
@@ -408,11 +420,17 @@
       const r = await API.dictTranslate(currentText);
       if (seq !== reqSeq) return;
       ai.className = 'mb-dict-ai';
-      if (r && r.ok) ai.textContent = r.translation || '（无结果）';
-      else ai.textContent = '翻译失败：' + ((r && r.error) || '未配置模型');
+      if (r && r.ok) {
+        currentAiTranslation = String(r.translation || '');
+        ai.textContent = r.translation || '（无结果）';
+      } else {
+        currentAiTranslation = '';
+        ai.textContent = '翻译失败：' + ((r && r.error) || '未配置模型');
+      }
     } catch (e) {
       if (seq !== reqSeq) return;
       ai.className = 'mb-dict-ai';
+      currentAiTranslation = '';
       ai.textContent = '翻译失败：' + ((e && e.message) || String(e));
     }
     placeAt(card._x || 0, card._anchorY || 0);
@@ -421,6 +439,7 @@
   async function doLookup(word, opts) {
     currentText = word;
     currentResult = null;
+    currentAiTranslation = ''; // 换词后上一次的 AI 翻译不再属于当前收藏
     const seq = ++reqSeq;
     body.innerHTML = '<div class="mb-dict-loading">查词中…</div>';
     card.classList.add('mb-dict-show');

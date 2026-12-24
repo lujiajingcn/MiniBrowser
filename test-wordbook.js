@@ -98,6 +98,23 @@ assert.equal(w.ok, true);
 assert.equal(w.count, 3);
 assert.equal(w.item.normalized, 'reference');
 
+// 重复收藏补记释义（AI 翻译兜底场景）：先收藏时无释义，之后带着 AI 翻译结果
+// 再收藏同一位置 → 释义补进原条目；已有释义则维持幂等、不被覆盖
+w = W.addWord(sample({ word: 'transparently', translation: '', anchor: { start: 300, end: 312, prefix: 'it ', suffix: ' switches' } }));
+assert.equal(w.ok, true, w.error || '');
+assert.equal(w.duplicate, false);
+assert.equal(w.item.translation, '');
+w = W.addWord(sample({ word: 'transparently', translation: 'adv. 透明地', anchor: { start: 300, end: 312, prefix: 'it ', suffix: ' switches' } }));
+assert.equal(w.ok, true);
+assert.equal(w.duplicate, true);
+assert.equal(w.updated, true, '空释义应被本次结果补记');
+assert.equal(w.item.translation, 'adv. 透明地');
+w = W.addWord(sample({ word: 'transparently', translation: '另一个释义', anchor: { start: 300, end: 312, prefix: 'it ', suffix: ' switches' } }));
+assert.equal(w.ok, true);
+assert.equal(w.duplicate, true);
+assert.equal(w.updated, undefined, '已有释义不被覆盖');
+assert.equal(w.item.translation, 'adv. 透明地');
+
 // 无效输入
 assert.equal(W.addWord({ word: '' }).ok, false);
 assert.equal(W.addWord({ word: '!!' }).ok, false);
@@ -105,14 +122,14 @@ assert.equal(W.addWord({ word: '!!' }).ok, false);
 // ---------- 列表 / 删除 ----------
 r = W.listWords();
 assert.equal(r.ok, true);
-assert.equal(r.count, 3);
-assert.equal(r.items.length, 3);
+assert.equal(r.count, 4);
+assert.equal(r.items.length, 4);
 
 const firstId = r.items[0].id;
 const del = W.deleteWord(firstId);
 assert.equal(del.ok, true);
 assert.equal(del.removed, true);
-assert.equal(del.count, 2);
+assert.equal(del.count, 3);
 assert.equal(W.listWords().items.some((x) => x.id === firstId), false);
 
 // 删除不存在的 id：幂等
