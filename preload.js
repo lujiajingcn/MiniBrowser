@@ -592,6 +592,27 @@ contextBridge.exposeInMainWorld('electronAPI', {
   } catch (_) { /* 注入失败不影响浏览器主流程 */ }
 })();
 
+// 单词本悬浮释义 UI 独立注入：工具栏「悬浮释义」开关 —— 本地文档里收藏的单词
+// 在原文对应词附近悬浮显示音标与释义，不改 index.html / styles.css / renderer.js。
+// 注入顺序在单词本 UI 之后 —— 两者共用同一份单词本数据（electronAPI.wordbookList）。
+(function injectWordbookFloatUI() {
+  try {
+    const add = () => {
+      if (!document || document.getElementById('mb-wordbook-float-ui-script')) return;
+      const s = document.createElement('script');
+      s.id = 'mb-wordbook-float-ui-script';
+      s.src = 'wordbook-float-ui.js';
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+})();
+
 // 执行产物面板独立注入：在智能体侧边栏内、对话右侧加一栏产物列表/预览，不改 agent-panel.js / styles.css。
 (function injectAgentArtifactsUI() {
   try {

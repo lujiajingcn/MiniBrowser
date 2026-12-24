@@ -984,6 +984,129 @@ function anCollectRectHints(root, items) {
 
 const anDom = { AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS, anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear, anLocateByContext, anResolveOffsets, anHasIntactContext, anRangeFromOffsets, anEnsureStyle, anWrapAnnotation, anUnwrapAnnotation, anClearAll, anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor, anPointAt, anCollectRectHints, anResolveAnnoOffsets };
 // <<< END INLINED annotation-dom.js <<<
+// >>> BEGIN INLINED wordbook-float-core.js (由 tools/inline-wordbook-float.js 生成，请勿手改) >>>
+// 本段由 tools/inline-wordbook-float.js 从 wordbook-float-core.js 自动生成。
+// 理由见该脚本注释：<webview> 的 preload 沙箱无法 require 外部模块，
+// 不内联会导致整个 preload 加载失败、页内能力全部失效。
+// 请修改 wordbook-float-core.js 后重新运行 node tools/inline-wordbook-float.js
+//
+// 注意：这里刻意**不套 IIFE** —— 内联的函数与 const wbf 需要对外可见，
+// 供下方 webview-preload 的悬浮释义段使用。
+/**
+ * 单词本悬浮释义的匹配规则（纯逻辑，不依赖 Electron / DOM，可在 Node 里直接单测）。
+ *
+ * 【这个模块做什么】
+ * 宿主工具栏「悬浮释义」开关打开后，guest 要把单词本里收藏过的单词在正文中的
+ * 每一处出现都标出来、并在附近悬浮它的音标与释义。本文件负责其中的两步纯逻辑：
+ *   1. wbfBuildDict   —— 把单词本条目规范化成「归一词 → 条目」映射（去重、释义优先）；
+ *   2. wbfFindMatches —— 扫描一段文本，返回其中所有收藏词的命中区间。
+ * DOM 包裹、浮卡渲染、视口可见性判定在 webview-preload.js 的悬浮释义段。
+ *
+ * 【分词规则：与 point-read-core 的一处刻意偏差】
+ * 点读取词（pointReadWordRangeAt）从落点向两侧扩展，CJK 也参与扩展、含 CJK 的
+ * 词一律判不命中 —— 因为点读要弹词典卡，宁可不出也不能出错词。
+ * 悬浮释义的目标不同：它只是给正文里已有的词做注释。学习者的文档里中英混排
+ * 非常常见（「这个scenario很重要」），紧贴中文的英文单词恰恰是最需要悬浮释义的。
+ * 所以这里把 CJK 及一切非拉丁字母字符都当作词边界，token 只由拉丁字母/数字
+ * （含拉丁扩展变音）与词内连接符（连字符/撇号）构成。
+ *
+ * 【归一词口径与 wordbook.js 一致】
+ * wbfNormKey 与 wordbook.js 的 normalizeWord、point-read-core.js 的 stripWord
+ * 同口径：只保留 Unicode 字母数字并转小写。收藏时存的词（"don't"）与文本里的
+ * 词（"Don't"）都归一成 "dont"，才能对上。test-wordbook-float.js 里钉死了这条。
+ *
+ * 【本文件会被内联进 webview-preload.js】
+ * <webview> 的 preload 跑在完全沙箱化的 guest 进程里，require 不了任何外部模块，
+ * 不内联会导致**整个 preload 加载失败**、页内能力全部失效。
+ * 真源仍是本文件（Node 单测直接 require 它），由 tools/inline-wordbook-float.js
+ * 同步进 webview-preload.js 的内联块。
+ */
+
+/** 词长上限：与 dictionary.js / point-read-core.js 的 MAX_WORD_LEN 一致。 */
+const WBF_MAX_WORD_LEN = 64;
+
+/** 单篇文档最多包裹的标记数：防止极高频词（如 the）铺出几千个 span 拖垮页面。 */
+const WBF_MAX_MATCHES = 2000;
+
+/** 单次扫描的字符预算：超长文档（>800 万字符）只扫前段，保证开关即时响应。 */
+const WBF_MAX_SCAN_CHARS = 8000000;
+
+/**
+ * token 正则：拉丁字母/数字串（含拉丁扩展变音），词内允许连字符/撇号连接。
+ *
+ * - Latin Extended-A/B 变音区（café / naïve / résumé）：
+ *   离线 ECDICT 词头全是 ASCII，但 AI 翻译兜底收藏可能产生带变音的词；
+ * - CJK、假名、韩文、标点、空白都不在字符类里 → 天然是词边界，
+ *   「这个scenario很重要」能取出 scenario；
+ * - 连接符只在两侧都是字母数字时才把两段连起来（与 point-read-core 的
+ *   isInnerJoiner 同理）：take-off / don't 是一个词，word - word 是两个词。
+ */
+const WBF_TOKEN_RE = /[A-Za-z0-9\u00C0-\u024F]+(?:['\u2019\u2018-][A-Za-z0-9\u00C0-\u024F]+)*/g;
+
+/** 归一词：与 wordbook.js normalizeWord / point-read-core stripWord 同口径。 */
+function wbfNormKey(word) {
+  return String(word == null ? '' : word).replace(/[^\p{L}\p{N}]/gu, '').toLowerCase();
+}
+
+/**
+ * 把单词本条目规范化成匹配词典：key=归一词 → { word, phonetic, translation }。
+ * - 跳过无效条目（没有单词 / 归一后为空 / 超过词长上限）；
+ * - 同一个词有多条收藏（从不同文档、不同位置收藏过）时合并成一条：
+ *   释义优先取有释义的那条、音标补缺 —— 悬浮卡内容以最丰富者为准。
+ *
+ * @param {Array<{word:string, phonetic?:string, translation?:string}>} items
+ * @returns {Map<string, {word:string, phonetic:string, translation:string}>}
+ */
+function wbfBuildDict(items) {
+  const map = new Map();
+  const list = Array.isArray(items) ? items : [];
+  for (const it of list) {
+    if (!it || typeof it !== 'object') continue;
+    const word = String(it.word == null ? '' : it.word).trim();
+    if (!word) continue;
+    const key = wbfNormKey(word);
+    if (!key || key.length > WBF_MAX_WORD_LEN) continue;
+    const phonetic = String(it.phonetic == null ? '' : it.phonetic).trim();
+    const translation = String(it.translation == null ? '' : it.translation).trim();
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, { word: word, phonetic: phonetic, translation: translation });
+      continue;
+    }
+    // 同词多条：有释义/音标的条目补进已有记录，空值不覆盖非空值
+    if (!prev.translation && translation) prev.translation = translation;
+    if (!prev.phonetic && phonetic) prev.phonetic = phonetic;
+  }
+  return map;
+}
+
+/**
+ * 找出一段文本里所有收藏词的出现位置（不重叠、按文本顺序）。
+ *
+ * @param {string} text 单个文本节点的文本
+ * @param {Map<string, {word:string, phonetic:string, translation:string}>} dict wbfBuildDict 的产物
+ * @returns {Array<{start:number, end:number, key:string}>} 半开区间，可直接喂给 DOM Range
+ */
+function wbfFindMatches(text, dict) {
+  const s = String(text == null ? '' : text);
+  const out = [];
+  if (!s || !dict || typeof dict.get !== 'function' || !dict.size) return out;
+  WBF_TOKEN_RE.lastIndex = 0; // /g 正则是模块级共享的，用前复位
+  let m;
+  while ((m = WBF_TOKEN_RE.exec(s)) !== null) {
+    const token = m[0];
+    const key = wbfNormKey(token);
+    if (!key || key.length > WBF_MAX_WORD_LEN) continue;
+    if (!dict.has(key)) continue;
+    out.push({ start: m.index, end: m.index + token.length, key: key });
+    if (out.length >= WBF_MAX_MATCHES) break;
+  }
+  return out;
+}
+
+
+const wbf = { WBF_MAX_WORD_LEN, WBF_MAX_MATCHES, WBF_MAX_SCAN_CHARS, wbfNormKey, wbfBuildDict };
+// <<< END INLINED wordbook-float-core.js <<<
 
 /**
  * webview 内部注入脚本（最小权限）。
@@ -2678,5 +2801,319 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       ipcRenderer.sendToHost('mb-wordbook-jumped', { id: String(p.id || ''), ok: ok });
     } catch (_) { /* ignore */ }
   });
+})();
+
+// -------------------------------------------------------------------
+// 单词本悬浮释义：收藏过的单词在正文对应词附近悬浮显示音标与释义
+//
+// 宿主工具栏「悬浮释义」开关打开时下发 mb-wordbook-float-mode（带全部单词本
+// 条目）。本段：
+//  1. 扫描正文文本节点，按 wordbook-float-core 的规则找收藏词命中，
+//     从后往前包进 <span class="mb-wbf-mark">。包裹不改变 textContent，
+//     标注/点读/进度等按字符偏移锚定的能力零影响（同标注的包裹策略）；
+//  2. IntersectionObserver 只对**视口内**的标记创建悬浮释义卡
+//     （position:fixed 挂到 documentElement —— 刻意放在 body 之外：
+//     标注/单词本/阅读进度的锚点都是 body.textContent 的字符偏移，
+//     浮卡文本混进 body 会让这些偏移在悬浮模式下整体漂移；
+//     夜间阅读只反色 canvas/PDF 页面元素，fixed 卡不经过任何 filter 祖先），
+//     滚动/resize 时按标记的最新矩形重定位；
+//  3. 卡片 pointer-events:none —— 永不拦截阅读、划词与点击；
+//  4. 关闭开关 / 切走文档时移除全部标记与浮卡，normalize 还原文本节点。
+//
+// 【PDF】文本层由阅读器逐页异步构建，宿主下发模式时可能还没建好 ——
+// mb-pdf-text-ready（全部页建完）后重扫一次。缩放/适应宽度只重绘 canvas，
+// 文本层经 --scale-factor 整体缩放不重建，标记不会丢，无需重扫。
+// 【中英混排】CJK 视为词边界（见 wordbook-float-core.js 注释），
+// 紧贴中文的英文单词也能得到悬浮释义。
+// -------------------------------------------------------------------
+(function setupWordbookFloatGuest() {
+  const MARK_CLASS = 'mb-wbf-mark';
+  const TIP_CLASS = 'mb-wbf-tip';
+  const STYLE_ID = 'mb-wordbook-float-style';
+  const MAX_TIPS_VISIBLE = 60;   // 同屏浮卡上限：密集页不铺成卡片海
+  // 悬浮释义不介入的元素：PDF 阅读器工具栏/目录/HUD、表单控件（与点读同口径），
+  // 外加自己的标记与浮卡（防御性：浮卡文本里也可能出现收藏词）
+  const SKIP_SEL = '#mbPdfToolbar, #mbPdfOutline, #mbPdfHud, [role="toolbar"],' +
+    ' input, textarea, select, button, option, [data-no-point-read],' +
+    '.' + MARK_CLASS + ', .' + TIP_CLASS;
+  const SKIP_TAGS = {
+    SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1,
+    TEXTAREA: 1, INPUT: 1, SELECT: 1, BUTTON: 1, OPTION: 1
+  };
+
+  let enabled = false;
+  let lastItems = [];        // 最近一次下发的条目：PDF 文本层就绪后重扫要用
+  let dict = null;           // Map 归一词 → 条目
+  let marks = [];            // [{ span, tip, shown, item }]
+  let shownCount = 0;
+  let io = null;
+  let scrollBound = false;
+  let repositionRaf = 0;
+  let reapplyTimer = 0;
+
+  function ensureStyle() {
+    try {
+      if (document.getElementById(STYLE_ID)) return;
+      const st = document.createElement('style');
+      st.id = STYLE_ID;
+      st.textContent = [
+        // 命中词：柔和绿底（与标注黄、点读黄、批注蓝区分开）
+        '.' + MARK_CLASS + '{background:rgba(34,197,94,.22);border-radius:2px;color:inherit}',
+        // 悬浮释义卡：fixed 定位相对视口，直挂 body
+        '.' + TIP_CLASS + '{position:fixed;z-index:2147483000;max-width:300px;padding:7px 10px;',
+        'border:1px solid rgba(15,23,42,.16);border-radius:8px;background:#fff;color:#1f2328;',
+        'box-shadow:0 6px 20px rgba(0,0,0,.18);pointer-events:none;',
+        'font:12px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}',
+        '.' + TIP_CLASS + ' .wbf-word{font-size:13px;font-weight:650;color:#0969da}',
+        '.' + TIP_CLASS + ' .wbf-ph{margin-left:6px;color:#57606a;font-size:12px}',
+        '.' + TIP_CLASS + ' .wbf-def{margin-top:3px;color:#24292f;white-space:pre-wrap;word-break:break-word;',
+        'display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}'
+      ].join('');
+      (document.head || document.documentElement).appendChild(st);
+    } catch (_) { /* ignore */ }
+  }
+
+  /** 文本节点是否应跳过：表单控件 / 阅读器 UI / 脚本样式 / 可编辑区。 */
+  function skipNode(node) {
+    const p = node.parentElement;
+    if (!p) return true;
+    const tag = String(p.tagName || '').toUpperCase();
+    if (SKIP_TAGS[tag]) return true;
+    if (p.isContentEditable) return true;
+    try {
+      if (p.closest && p.closest(SKIP_SEL)) return true;
+    } catch (_) { /* ignore */ }
+    return false;
+  }
+
+  function clear() {
+    if (io) { try { io.disconnect(); } catch (_) { /* ignore */ } io = null; }
+    if (repositionRaf) {
+      try { cancelAnimationFrame(repositionRaf); } catch (_) { /* ignore */ }
+      repositionRaf = 0;
+    }
+    for (const m of marks) {
+      if (m.tip && m.tip.parentNode) {
+        try { m.tip.parentNode.removeChild(m.tip); } catch (_) { /* ignore */ }
+      }
+      m.tip = null;
+      m.shown = false;
+    }
+    for (const m of marks) {
+      const span = m.span;
+      const parent = span && span.parentNode;
+      if (!parent) continue;
+      try {
+        // 还原文本：子节点搬回原位、去掉 span（同 anUnwrapAnnotation 的做法）
+        while (span.firstChild) parent.insertBefore(span.firstChild, span);
+        parent.removeChild(span);
+      } catch (_) { /* ignore */ }
+    }
+    marks = [];
+    shownCount = 0;
+    try { if (document.body) document.body.normalize(); } catch (_) { /* ignore */ }
+  }
+
+  function apply(items) {
+    lastItems = Array.isArray(items) ? items : [];
+    clear();
+    dict = wbfBuildDict(lastItems);
+    if (!dict || !dict.size) { report(); return; }
+    ensureStyle();
+    const root = document.body;
+    if (!root) {
+      // DOM 还没就绪：宿主下发可能早于 body 构建，DOMContentLoaded 后补一次
+      try {
+        document.addEventListener('DOMContentLoaded', () => {
+          if (enabled) apply(lastItems);
+        }, { once: true });
+      } catch (_) { /* ignore */ }
+      report();
+      return;
+    }
+
+    // ① 收集命中：先收集再改 DOM，避免遍历过程中节点被 split 失效（同 anWrapAnnotation）
+    const found = [];
+    let total = 0;
+    let scanned = 0;
+    let node = null;
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+      while ((node = walker.nextNode())) {
+        const txt = node.nodeValue || '';
+        scanned += txt.length;
+        if (!txt || !txt.trim() || skipNode(node)) continue;
+        const ms = wbfFindMatches(txt, dict);
+        if (!ms.length) continue;
+        found.push({ node: node, ms: ms });
+        total += ms.length;
+        if (total >= WBF_MAX_MATCHES || scanned >= WBF_MAX_SCAN_CHARS) break;
+      }
+    } catch (_) { /* 遍历失败按「没有命中」处理 */ }
+
+    // ② 包裹：每个文本节点内从后往前，保证靠前命中的偏移在同一节点上仍有效
+    for (const f of found) {
+      if (marks.length >= WBF_MAX_MATCHES) break;
+      const sorted = f.ms.slice().sort((a, b) => b.start - a.start);
+      for (const m of sorted) {
+        if (marks.length >= WBF_MAX_MATCHES) break;
+        try {
+          const range = document.createRange();
+          range.setStart(f.node, m.start);
+          range.setEnd(f.node, m.end);
+          const span = document.createElement('span');
+          span.className = MARK_CLASS;
+          range.surroundContents(span);
+          marks.push({ span: span, tip: null, shown: false, item: dict.get(m.key) || null });
+        } catch (_) { /* 单个失败不影响其它 */ }
+      }
+    }
+
+    // ③ 视口可见性 → 浮卡显隐
+    setupObserver();
+    bindScrollReposition();
+    report();
+  }
+
+  function setupObserver() {
+    if (!marks.length) return;
+    try {
+      io = new IntersectionObserver((entries) => {
+        for (const en of entries) {
+          const rec = en.target && en.target.__mbWbfRec;
+          if (!rec) continue;
+          if (en.isIntersecting) showTip(rec);
+          else hideTip(rec);
+        }
+      }, { threshold: 0 });
+      for (const m of marks) {
+        m.span.__mbWbfRec = m;
+        io.observe(m.span);
+      }
+    } catch (_) {
+      // 内核不支持 IntersectionObserver：退化为直接显示前 MAX_TIPS_VISIBLE 个
+      io = null;
+      for (const m of marks) {
+        if (shownCount >= MAX_TIPS_VISIBLE) break;
+        showTip(m);
+      }
+    }
+  }
+
+  function showTip(rec) {
+    if (!rec || rec.shown) return;
+    if (shownCount >= MAX_TIPS_VISIBLE) return;
+    const item = rec.item || {};
+    if (!rec.tip) {
+      const tip = document.createElement('div');
+      tip.className = TIP_CLASS;
+      const w = document.createElement('span');
+      w.className = 'wbf-word';
+      w.textContent = String(item.word || '');
+      tip.appendChild(w);
+      if (item.phonetic) {
+        const ph = document.createElement('span');
+        ph.className = 'wbf-ph';
+        ph.textContent = '/' + item.phonetic + '/';
+        tip.appendChild(ph);
+      }
+      if (item.translation) {
+        const d = document.createElement('div');
+        d.className = 'wbf-def';
+        d.textContent = String(item.translation);
+        tip.appendChild(d);
+      }
+      // 挂到 documentElement 而不是 body：标注/单词本/进度的锚点都是
+      // body.textContent 的字符偏移，浮卡文本若混进 body 会污染这些偏移
+      // （文末附近的 prefix/suffix 上下文、全文搜索都会带上浮卡文字）。
+      try { document.documentElement.appendChild(tip); } catch (_) { return; }
+      rec.tip = tip;
+    }
+    rec.tip.style.display = '';
+    rec.shown = true;
+    shownCount++;
+    positionTip(rec);
+  }
+
+  function hideTip(rec) {
+    if (!rec || !rec.shown) return;
+    rec.shown = false;
+    shownCount = Math.max(0, shownCount - 1);
+    if (rec.tip) rec.tip.style.display = 'none';
+  }
+
+  function positionTip(rec) {
+    const tip = rec && rec.tip;
+    if (!tip || !rec.shown) return;
+    let r = null;
+    try { r = rec.span.getBoundingClientRect(); } catch (_) { /* ignore */ }
+    // 不可见（折叠的页/零矩形）时保持上次位置，别把卡片甩到 (0,0)
+    if (!r || (!r.width && !r.height)) return;
+    const tw = tip.offsetWidth || 220;
+    const th = tip.offsetHeight || 60;
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    let left = Math.round(r.left + r.width / 2 - tw / 2);
+    if (vw > tw + 16) left = Math.max(8, Math.min(left, vw - tw - 8));
+    // 优先显示在词上方；上方放不下翻到下方；下方也放不下就贴视口顶
+    let top = r.top - th - 8;
+    if (top < 8) top = Math.min(r.bottom + 8, Math.max(8, vh - th - 8));
+    tip.style.left = left + 'px';
+    tip.style.top = Math.round(top) + 'px';
+  }
+
+  function bindScrollReposition() {
+    if (scrollBound) return;
+    scrollBound = true;
+    const schedule = () => {
+      if (repositionRaf) return;
+      try {
+        repositionRaf = requestAnimationFrame(() => {
+          repositionRaf = 0;
+          if (!enabled) return;
+          for (const m of marks) if (m.shown) positionTip(m);
+        });
+      } catch (_) { repositionRaf = 0; }
+    };
+    try {
+      // 捕获阶段：任何滚动容器（window / 内部滚动元素）的 scroll 都能接到
+      document.addEventListener('scroll', schedule, true);
+      window.addEventListener('resize', schedule);
+    } catch (_) { /* ignore */ }
+  }
+
+  /** 命中统计回传宿主：按钮标题据此提示「命中 N 处 / 无命中 / 单词本为空」。 */
+  function report() {
+    try {
+      ipcRenderer.sendToHost('mb-wordbook-float-stats', {
+        enabled: enabled,
+        marks: marks.length,
+        words: dict && dict.size ? dict.size : 0
+      });
+    } catch (_) { /* ignore */ }
+  }
+
+  // 宿主下发开关 + 单词本条目（切标签 / 页面重载后会重新下发）
+  ipcRenderer.on('mb-wordbook-float-mode', (_e, payload) => {
+    const on = !!(payload && payload.enabled);
+    enabled = on;
+    if (!on) {
+      lastItems = [];
+      dict = null;
+      clear();
+      report();
+      return;
+    }
+    apply((payload && payload.items) || []);
+  });
+
+  // PDF：宿主下发可能早于文本层构建完成，全部页建完后重扫一次
+  try {
+    window.addEventListener('mb-pdf-text-ready', () => {
+      if (!enabled) return;
+      clearTimeout(reapplyTimer);
+      reapplyTimer = setTimeout(() => { if (enabled) apply(lastItems); }, 60);
+    });
+  } catch (_) { /* ignore */ }
 })();
 
