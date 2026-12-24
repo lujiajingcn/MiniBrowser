@@ -213,6 +213,8 @@
   </div>
   <!-- 拖拽调宽时的透明遮罩：覆盖 webview，保证指针移进网页区域时宿主仍能收到鼠标事件 -->
   <div id="sidebar-drag-shield" class="sidebar-drag-shield" aria-hidden="true"></div>
+  <!-- 标签拖拽排序时的透明遮罩：同理，防止指针移入网页后宿主收不到 mousemove/mouseup -->
+  <div id="tab-drag-shield" class="tab-drag-shield" aria-hidden="true"></div>
 
   <div class="app-main" id="app-main">
   <!-- 无框模式下，工具栏被隐藏，此处用一条细的拖拽热区替代：在窗口正上方边缘按住左键可拖动窗口 -->

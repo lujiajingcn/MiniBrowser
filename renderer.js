@@ -211,6 +211,12 @@ let deboldEnabled = false;
 // 「黑白模式」同样是全局开关：给宿主侧所有 webview 加灰度滤镜，
 // 新建标签自动继承，不需要逐页注入 CSS。
 let grayscaleEnabled = false;
+// 标签拖拽排序状态：未拖拽时为 null；拖拽中为
+// {tab, el, ghost, indicator, refEl, startX, startY, lastX, lastY, grabDX, grabDY, edgeDir, raf}。
+let tabDrag = null;
+// 拖拽放下后短暂抑制 click：mouseup 落在同一标签上时浏览器仍会补发 click，
+// 不抑制会误激活标签，落在 × 上甚至会误关闭。
+let suppressTabClick = false;
 
 // 常驻「新建标签页」按钮
 const newTabBtn = document.createElement('button');
@@ -457,6 +463,8 @@ function renderTabElement(tab) {
     el.innerHTML =
       '<img class="tab-favicon" alt="" /><span class="tab-title"></span><span class="tab-close" title="关闭">×</span>';
     el.addEventListener('click', (e) => {
+      // 拖拽排序刚放下时的 click 是 mouseup 的附带产物，忽略（见 suppressTabClick）
+      if (suppressTabClick) return;
       if (e.target.classList.contains('tab-close')) closeTab(tab.id);
       else setActiveTab(tab.id);
     });
@@ -590,6 +598,214 @@ function restoreTabs() {
     return false;
   }
 }
+
+// ---------- 标签拖拽排序 ----------
+// 按住标签左键拖过阈值即可重排：原标签半透明留在原位，幽灵克隆跟随光标，
+// 标签栏内用竖直指示线标出落点；松开后重排 tabs[] 数组并移动按钮 DOM 位置，
+// 再 saveTabs() 持久化（webview 是 absolute 堆叠靠 .active 显隐，重排不需要动）。
+// 用 mouse 事件而非 pointer/HTML5 DnD：Electron 的 webContents.sendInputEvent
+// 只发鼠标事件（与侧边栏调宽同一约定）。
+// 拖拽期间显示 #tab-drag-shield 全屏透明遮罩覆盖 webview，否则指针移入网页
+// 区域后宿主页面收不到 mousemove/mouseup，拖拽会卡住（同 #sidebar-drag-shield 的理由）。
+(function initTabDragReorder() {
+  const TAB_DRAG_THRESHOLD = 5; // px：位移超过该值才算「开始拖拽」，否则视为普通点击
+  const EDGE_ZONE = 20;         // px：光标距标签栏左右边缘多近时触发自动横向滚动
+  const EDGE_STEP = 12;         // px：自动滚动每帧滚动量
+
+  let pending = null;   // mousedown 已记录、尚未过阈值的状态：{el, tab, startX, startY}
+  let moveHandler = null;
+  let upHandler = null;
+  let keyHandler = null;
+
+  const shieldEl = document.getElementById('tab-drag-shield');
+
+  // 栏内所有真实标签按钮（排除常驻「+」），按 DOM 顺序
+  function tabEls() {
+    return Array.from(tabBar.querySelectorAll('.tab')).filter((el) => !el.classList.contains('new'));
+  }
+
+  // 按光标 X 求「应插到哪个元素之前」：与其余标签（排除被拖拽者）的中点比较，
+  // 越过最后一个则参照「+」按钮（即排到末尾）。返回的是 DOM 参照元素。
+  function findRefEl(clientX) {
+    const rect = tabBar.getBoundingClientRect();
+    const x = clientX - rect.left + tabBar.scrollLeft;
+    for (const el of tabEls()) {
+      if (tabDrag && el === tabDrag.el) continue;
+      if (x < el.offsetLeft + el.offsetWidth / 2) return el;
+    }
+    return newTabBtn;
+  }
+
+  function updateIndicator() {
+    if (!tabDrag) return;
+    const refEl = findRefEl(tabDrag.lastX);
+    tabDrag.refEl = refEl;
+    // 指示线是 .tab-bar（position:relative）的 absolute 子元素，
+    // left 用参照元素的 offsetLeft（滚动内容坐标），横向滚动时自然跟随。
+    tabDrag.indicator.style.left = (refEl.offsetLeft - 1) + 'px';
+  }
+
+  function updateGhost() {
+    if (!tabDrag || !tabDrag.ghost) return;
+    tabDrag.ghost.style.left = (tabDrag.lastX - tabDrag.grabDX) + 'px';
+    tabDrag.ghost.style.top = (tabDrag.lastY - tabDrag.grabDY) + 'px';
+  }
+
+  function updateEdgeDir() {
+    if (!tabDrag) return;
+    const rect = tabBar.getBoundingClientRect();
+    if (tabDrag.lastX < rect.left + EDGE_ZONE) tabDrag.edgeDir = -1;
+    else if (tabDrag.lastX > rect.right - EDGE_ZONE) tabDrag.edgeDir = 1;
+    else tabDrag.edgeDir = 0;
+  }
+
+  // 拖拽期间常驻的 rAF 循环：光标停在标签栏左右边缘不动时也能持续滚动，
+  // 滚动后用最后的光标位置重算落点指示线。
+  function autoScrollLoop() {
+    if (!tabDrag) return;
+    if (tabDrag.edgeDir) {
+      tabBar.scrollLeft += tabDrag.edgeDir * EDGE_STEP;
+      updateIndicator();
+    }
+    tabDrag.raf = requestAnimationFrame(autoScrollLoop);
+  }
+
+  function beginDrag() {
+    const el = pending.el;
+    const rect = el.getBoundingClientRect();
+    tabDrag = {
+      tab: pending.tab,
+      el,
+      startX: pending.startX,
+      startY: pending.startY,
+      lastX: pending.startX,
+      lastY: pending.startY,
+      grabDX: pending.startX - rect.left,
+      grabDY: pending.startY - rect.top,
+      edgeDir: 0,
+      raf: 0,
+      ghost: null,
+      indicator: null,
+      refEl: null
+    };
+    // 幽灵克隆：跟随光标，宽度固定为原标签宽度，避免拖拽途中文字/图标回流
+    const ghost = el.cloneNode(true);
+    ghost.removeAttribute('id'); // cloneNode 会连 id 一起复制，留着会造成重复 id
+    ghost.classList.add('tab-drag-ghost');
+    ghost.classList.remove('active');
+    ghost.style.width = rect.width + 'px';
+    document.body.appendChild(ghost);
+    tabDrag.ghost = ghost;
+    const indicator = document.createElement('div');
+    indicator.className = 'tab-drop-indicator';
+    tabBar.appendChild(indicator);
+    tabDrag.indicator = indicator;
+    el.classList.add('tab-dragging');
+    document.body.classList.add('tab-dragging');
+    updateGhost();
+    updateEdgeDir();
+    updateIndicator();
+    tabDrag.raf = requestAnimationFrame(autoScrollLoop);
+  }
+
+  function cleanup() {
+    if (!tabDrag) return;
+    if (tabDrag.raf) cancelAnimationFrame(tabDrag.raf);
+    if (tabDrag.ghost) tabDrag.ghost.remove();
+    if (tabDrag.indicator) tabDrag.indicator.remove();
+    tabDrag.el.classList.remove('tab-dragging');
+    document.body.classList.remove('tab-dragging');
+    tabDrag = null;
+  }
+
+  function detachListeners() {
+    if (moveHandler) window.removeEventListener('mousemove', moveHandler);
+    if (upHandler) window.removeEventListener('mouseup', upHandler);
+    if (keyHandler) window.removeEventListener('keydown', keyHandler);
+    moveHandler = null;
+    upHandler = null;
+    keyHandler = null;
+  }
+
+  // commit 为 true 且确实进入过拖拽才重排；阈值内的普通点击与取消什么都不做。
+  function finish(commit) {
+    if (tabDrag && commit) {
+      // 只要真的进入过拖拽，放下后就抑制紧随的 click：即使落回原位（空操作），
+      // 这也是一次拖拽手势而非点击，不应触发激活/关闭。
+      suppressTabClick = true;
+      setTimeout(() => { suppressTabClick = false; }, 0);
+      const moved = tabDrag.tab;
+      let refEl = tabDrag.refEl;
+      if (!refEl || !refEl.isConnected) refEl = newTabBtn;
+      // 参照元素在 tabs[] 中的下标即「新位置」；参照「+」按钮表示排到末尾。
+      let tabIndex = refEl === newTabBtn
+        ? tabs.length
+        : tabs.findIndex((t) => 'tab-' + t.id === refEl.id);
+      if (tabIndex < 0) tabIndex = tabs.length;
+      const idxFrom = tabs.findIndex((t) => t.id === moved.id);
+      // 落回原位（参照元素紧邻被拖标签之后）时是空操作，跳过重排与保存
+      if (idxFrom >= 0 && tabIndex !== idxFrom && tabIndex !== idxFrom + 1) {
+        // 参照元素原本排在被拖标签之后：移除被拖标签后其下标前移一位
+        if (tabIndex > idxFrom) tabIndex -= 1;
+        tabs.splice(idxFrom, 1);
+        tabs.splice(tabIndex, 0, moved);
+        // DOM 同步：插到参照元素之前（insertBefore 自动把按钮从原位置摘出）
+        tabBar.insertBefore(tabDrag.el, refEl);
+        saveTabs();
+      }
+    }
+    cleanup();
+    detachListeners();
+    pending = null;
+  }
+
+  tabBar.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.altKey || tileMode || tabDrag || pending) return;
+    // Alt+左键让路给已有的「拖动窗口」逻辑；平铺模式下标签栏本就隐藏，双保险
+    const el = e.target.closest('.tab');
+    if (!el || el.classList.contains('new') || !tabBar.contains(el)) return;
+    const tab = tabs.find((t) => 'tab-' + t.id === el.id);
+    if (!tab) return;
+    // 阻止 favicon <img> 的原生拖图与文本选择；此后 click 是否激活/关闭仍由原生流程决定
+    e.preventDefault();
+    pending = { el, tab, startX: e.clientX, startY: e.clientY };
+    moveHandler = (ev) => {
+      if (pending && !tabDrag) {
+        if (Math.abs(ev.clientX - pending.startX) < TAB_DRAG_THRESHOLD &&
+            Math.abs(ev.clientY - pending.startY) < TAB_DRAG_THRESHOLD) return;
+        beginDrag();
+      }
+      if (!tabDrag) return;
+      ev.preventDefault();
+      tabDrag.lastX = ev.clientX;
+      tabDrag.lastY = ev.clientY;
+      updateGhost();
+      updateEdgeDir();
+      updateIndicator();
+    };
+    upHandler = (ev) => {
+      if (ev.button !== 0) return;
+      finish(!!tabDrag);
+    };
+    keyHandler = (ev) => {
+      if (ev.key === 'Escape') finish(false); // Esc 取消拖拽，不改顺序
+    };
+    window.addEventListener('mousemove', moveHandler);
+    window.addEventListener('mouseup', upHandler);
+    window.addEventListener('keydown', keyHandler);
+  });
+
+  // 兜底：拖拽中 mouseup 可能因指针离开窗口/窗口失焦而丢失，一旦漏掉，
+  // 全屏透明遮罩会一直盖住页面导致点不动。丢失时取消拖拽（不提交重排，避免误排）。
+  const abort = () => {
+    if (tabDrag || pending) finish(false);
+  };
+  window.addEventListener('mouseleave', abort);
+  window.addEventListener('blur', abort);
+  if (shieldEl) shieldEl.addEventListener('mouseup', (e) => {
+    if (e.button === 0) finish(!!tabDrag);
+  });
+})();
 
 // ---------- 并排显示所有标签页（内容区平铺视图） ----------
 // 设计要点：

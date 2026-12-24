@@ -676,6 +676,9 @@ body.full-transparent .toolbar .icon {
   overflow-x: auto;
   min-height: 38px;
   max-height: 38px;
+  /* 标签拖拽排序的落点指示线（.tab-drop-indicator）以此为定位基准，
+     absolute 子元素在滚动容器内随内容一起横向滚动。 */
+  position: relative;
   /* 这里必须是 no-drag：drag 区会吞掉原生滚动条的鼠标事件，
      标签一多就出现「水平滚动条拖不动」。窗口拖拽由工具栏/无框顶部热区承担。 */
   -webkit-app-region: no-drag;
@@ -760,6 +763,57 @@ body.full-transparent .toolbar .icon {
 
 .tab.new:hover {
   background: var(--toolbar-hover);
+}
+
+/* ---------- 标签拖拽排序 ----------
+   按住标签拖动时：原标签半透明留在原位（.tab-dragging），
+   幽灵克隆跟随光标（.tab-drag-ghost，JS 动态创建/销毁），
+   标签栏内竖直指示线标出落点（.tab-drop-indicator），
+   全屏透明遮罩拦截指针事件防止 webview 抢走 mousemove（.tab-drag-shield）。 */
+.tab.tab-dragging {
+  opacity: 0.4;
+}
+
+.tab-drag-ghost {
+  position: fixed;
+  z-index: 10001;
+  margin: 0;
+  pointer-events: none;
+  opacity: 0.95;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  -webkit-app-region: no-drag;
+}
+
+.tab-drop-indicator {
+  position: absolute;
+  top: 4px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  z-index: 5;
+  pointer-events: none;
+}
+
+/* 与 #sidebar-drag-shield 同理：webview 是独立进程，指针移进网页后宿主页面
+   收不到 mousemove/mouseup；拖标签期间用透明遮罩把鼠标事件留在宿主页面。 */
+.tab-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 9997;
+  display: none;
+  background: transparent;
+  cursor: grabbing;
+  -webkit-app-region: no-drag;
+}
+
+body.tab-dragging .tab-drag-shield {
+  display: block;
+}
+
+body.tab-dragging,
+body.tab-dragging * {
+  cursor: grabbing !important;
 }
 
 /* ---------- 侧边栏 ----------

@@ -39,7 +39,10 @@ app.whenReady().then(async () => {
   let win = null;
   for (let i = 0; i < 40; i++) {
     await wait(250);
-    const list = BrowserWindow.getAllWindows();
+    // 侧边栏遮罩窗口（__mbSidebarCover，19565a0 引入）也是 BrowserWindow，
+    // getAllWindows() 不保证顺序，[0] 可能取到它——它没有 #tab-bar，
+    // 后续 executeJavaScript 会以 null.insertBefore 崩溃。必须过滤掉。
+    const list = BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover);
     if (list.length) { win = list[0]; break; }
   }
   if (!win) { console.log('NO_WINDOW'); app.quit(); return; }
