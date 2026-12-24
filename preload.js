@@ -132,6 +132,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   backupSet: (patch) => ipcRenderer.invoke('mb-backup-set', patch),
   backupChooseDir: () => ipcRenderer.invoke('mb-backup-choose-dir'),
   backupRun: () => ipcRenderer.invoke('mb-backup-run'),
+  // WebDAV 多设备同步：状态 / 配置 / 立即同步；本地数据被云端更新时通知渲染层刷新缓存
+  syncStatus: () => ipcRenderer.invoke('mb-sync-status'),
+  syncSet: (patch) => ipcRenderer.invoke('mb-sync-set', patch),
+  syncRun: () => ipcRenderer.invoke('mb-sync-run'),
+  onSyncApplied: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-sync-applied', listener);
+    return () => ipcRenderer.removeListener('mb-sync-applied', listener);
+  },
   // 打开本地文件：可渲染类型返回 {ok:true,mode:'tab',url}，其余返回 {ok:true,mode:'system'}
   openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
   // 旧接口保留为别名（内部已走同一条通用通道）

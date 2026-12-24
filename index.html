@@ -544,6 +544,30 @@
         <span>上次备份</span>
         <span id="set-backup-last" class="dl-dir" title="">尚未备份</span>
       </div>
+      <label class="settings-row">
+        <span>云端同步（WebDAV 地址）</span>
+        <input id="set-sync-url" type="text" spellcheck="false" autocomplete="off" placeholder="https://dav.jianguoyun.com/dav/MiniBrowser" />
+      </label>
+      <label class="settings-row">
+        <span>同步用户名</span>
+        <input id="set-sync-user" type="text" spellcheck="false" autocomplete="off" placeholder="WebDAV 账号" />
+      </label>
+      <label class="settings-row">
+        <span>同步应用密码</span>
+        <input id="set-sync-pass" type="password" spellcheck="false" autocomplete="new-password" placeholder="服务商的应用密码" />
+      </label>
+      <label class="settings-row settings-check">
+        <input id="set-sync-enabled" type="checkbox" />
+        <span>开启多设备同步（书签、历史、设置、收藏、标注、进度）</span>
+      </label>
+      <div class="settings-row">
+        <span>同步状态</span>
+        <div class="settings-actions">
+          <span id="set-sync-last" class="dl-dir" title="">尚未同步</span>
+          <button id="set-sync-save" type="button">保存</button>
+          <button id="set-sync-now" type="button">立即同步</button>
+        </div>
+      </div>
       <input id="set-import-file" type="file" accept=".html,.htm,text/html" hidden />
     </div>
   </div>

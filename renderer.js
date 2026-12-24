@@ -59,6 +59,13 @@ const setBackupDirLabel = document.getElementById('set-backup-dir');
 const setBackupDirChooseBtn = document.getElementById('set-backup-dir-choose');
 const setBackupNowBtn = document.getElementById('set-backup-now');
 const setBackupLastLabel = document.getElementById('set-backup-last');
+const setSyncUrlInput = document.getElementById('set-sync-url');
+const setSyncUserInput = document.getElementById('set-sync-user');
+const setSyncPassInput = document.getElementById('set-sync-pass');
+const setSyncEnabledChk = document.getElementById('set-sync-enabled');
+const setSyncLastLabel = document.getElementById('set-sync-last');
+const setSyncSaveBtn = document.getElementById('set-sync-save');
+const setSyncNowBtn = document.getElementById('set-sync-now');
 const videoDlBtn = document.getElementById('video-dl');
 const savePageBtn = document.getElementById('save-page');
 const savedPagesBtn = document.getElementById('saved-pages');
@@ -6200,6 +6207,141 @@ if (setBackupNowBtn) {
   });
 }
 
+// ---------- 云端同步（WebDAV，主进程 webdav-sync.js） ----------
+let syncStatusCache = null;
+
+function applySyncStatus(s) {
+  if (!s || !s.ok) return;
+  syncStatusCache = s;
+  if (setSyncUrlInput && document.activeElement !== setSyncUrlInput) setSyncUrlInput.value = s.url || '';
+  if (setSyncUserInput && document.activeElement !== setSyncUserInput) setSyncUserInput.value = s.username || '';
+  if (setSyncPassInput && document.activeElement !== setSyncPassInput) {
+    setSyncPassInput.placeholder = s.hasPassword ? '已保存（留空不改）' : '服务商的应用密码';
+  }
+  if (setSyncEnabledChk) setSyncEnabledChk.checked = !!s.enabled;
+  if (setSyncLastLabel) {
+    let text = '尚未同步';
+    if (s.lastAt) {
+      text = formatBackupTime(s.lastAt) + ' · ' + (s.lastMessage || (s.lastOk ? '成功' : '失败'));
+    }
+    setSyncLastLabel.textContent = text;
+    setSyncLastLabel.title = s.lastMessage || '';
+  }
+}
+
+async function loadSyncStatus() {
+  if (!window.electronAPI || !window.electronAPI.syncStatus) return;
+  if (syncStatusCache) applySyncStatus(syncStatusCache);
+  try {
+    const s = await window.electronAPI.syncStatus();
+    applySyncStatus(s);
+  } catch (_) {
+    /* 保留当前显示值 */
+  }
+}
+
+async function saveSyncConfig(opts) {
+  if (!window.electronAPI || !window.electronAPI.syncSet) {
+    toast('当前环境不支持云端同步');
+    return null;
+  }
+  const o = opts || {};
+  const patch = {};
+  if (setSyncUrlInput) patch.url = setSyncUrlInput.value.trim();
+  if (setSyncUserInput) patch.username = setSyncUserInput.value.trim();
+  if (setSyncPassInput && setSyncPassInput.value) patch.password = setSyncPassInput.value;
+  if (typeof o.enabled === 'boolean') patch.enabled = o.enabled;
+  try {
+    const r = await window.electronAPI.syncSet(patch);
+    if (r && r.ok) {
+      if (setSyncPassInput) setSyncPassInput.value = '';
+      applySyncStatus(r);
+      return r;
+    }
+    toast('保存同步设置失败：' + ((r && r.error) || '未知错误'));
+    return r || null;
+  } catch (e) {
+    toast('保存同步设置失败：' + ((e && e.message) || e));
+    return null;
+  }
+}
+
+if (setSyncSaveBtn) {
+  setSyncSaveBtn.addEventListener('click', async () => {
+    setSyncSaveBtn.disabled = true;
+    try {
+      const r = await saveSyncConfig({ enabled: setSyncEnabledChk ? setSyncEnabledChk.checked : undefined });
+      if (r && r.ok) toast('同步设置已保存');
+    } finally {
+      setSyncSaveBtn.disabled = false;
+    }
+  });
+}
+
+if (setSyncEnabledChk) {
+  setSyncEnabledChk.addEventListener('change', async () => {
+    const want = setSyncEnabledChk.checked;
+    const r = await saveSyncConfig({ enabled: want });
+    if (!r || !r.ok) {
+      setSyncEnabledChk.checked = !want;
+      return;
+    }
+    toast(want ? '已开启多设备同步' : '已关闭多设备同步');
+  });
+}
+
+if (setSyncNowBtn) {
+  setSyncNowBtn.addEventListener('click', async () => {
+    if (!window.electronAPI || !window.electronAPI.syncRun) return;
+    setSyncNowBtn.disabled = true;
+    try {
+      // 先保存当前输入，避免填完地址直接点同步却用了旧配置
+      const saved = await saveSyncConfig({});
+      if (!saved || !saved.ok) return;
+      const r = await window.electronAPI.syncRun();
+      if (r && r.ok) {
+        toast('同步完成：' + (r.summary || '已是最新'));
+      } else {
+        toast('同步失败：' + ((r && r.error) || '未知错误'));
+      }
+      await loadSyncStatus();
+    } catch (e) {
+      toast('同步失败：' + ((e && e.message) || e));
+    } finally {
+      setSyncNowBtn.disabled = false;
+    }
+  });
+}
+
+// 云端把本地数据更新后：刷新渲染层持有的书签/历史/界面设置缓存（主进程已写好文件）
+if (window.electronAPI && window.electronAPI.onSyncApplied) {
+  window.electronAPI.onSyncApplied((info) => {
+    const changed = (info && info.changed) || [];
+    if (changed.indexOf('bookmarks') >= 0) {
+      _bmRoot = null;
+      renderBookmarks();
+      refreshBookmarkStar();
+      if (bmPopover && !bmPopover.classList.contains('hidden')) renderBookmarksPopover();
+    }
+    if (changed.indexOf('history') >= 0) {
+      _historyCache = null;
+      if (!historyPanel.classList.contains('hidden')) renderHistory();
+    }
+    if (changed.indexOf('ui-settings') >= 0) {
+      settings = getSettings();
+      applyTheme();
+      if (settingsPanel && !settingsPanel.classList.contains('hidden')) {
+        setHomeInput.value = settings.homeUrl;
+        setEngineSel.value = SEARCH_ENGINES[settings.searchEngine] ? settings.searchEngine : 'bing';
+        setRestoreChk.checked = !!settings.restoreSession;
+        setNewTabChk.checked = !!settings.openLinksInNewTab;
+      }
+    }
+    if (changed.length) toast('已从云端同步更新 ' + changed.length + ' 项数据');
+    loadSyncStatus();
+  });
+}
+
 function openSettingsPanel() {
   applyTheme(); // 同步主题下拉框的显示值
   setHomeInput.value = settings.homeUrl;
@@ -6208,6 +6350,7 @@ function openSettingsPanel() {
   setNewTabChk.checked = !!settings.openLinksInNewTab;
   loadMainSettings(); // 下载目录等主进程设置
   loadBackupStatus(); // 自动备份状态
+  loadSyncStatus(); // 云端同步状态
   showPanel(settingsPanel);
 }
 
