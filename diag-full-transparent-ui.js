@@ -250,10 +250,15 @@ app.whenReady().then(async () => {
   log.push(['C 降档后', JSON.stringify(sc)]);
   exp(sc.full === false, 'C：完全透明档位下点「进入透明模式」应退出完全透明，实际 ' + JSON.stringify(sc));
   exp(sc.trans === true, 'C：降档后应保留普通透明（transparent 类），实际 ' + JSON.stringify(sc));
+  // 降档后地址栏底色**仍应透明**：普通透明模式现在也会清掉三栏
+  // （标签栏 / 收藏栏 / 地址栏）容器与内部部件的底色 —— 两档共用
+  // styles.css 透明模式一节的 body.transparent 规则（完全透明必带 transparent 类）。
+  // 「已退出完全透明」由上面的 sc.full === false 与 webview 注入 CSS 的撤回来证明，
+  // 不再以地址栏底色是否恢复为信号（那是旧分档行为的特征）。
   const shellC = await wc.executeJavaScript(`getComputedStyle(document.querySelector('.url-bar')).backgroundColor`);
   log.push(['C 降档后地址栏底色', shellC]);
-  exp(!clearBg(shellC),
-    'C：降档后完全透明的 CSS 应撤掉，.url-bar 底色应恢复，实际 ' + shellC);
+  exp(clearBg(shellC),
+    'C：降档到普通透明后 .url-bar 仍应为透明，实际 ' + shellC);
   const itemsC = await menuItems();
   exp(itemsC.indexOf('退出透明模式') >= 0,
     'C：降档后菜单应显示「退出透明模式」，实际 ' + JSON.stringify(itemsC));
