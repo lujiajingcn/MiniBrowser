@@ -207,7 +207,20 @@ const DOC_STYLE = [
   '.md-body code{background:#161b22}',
   '.md-body pre{background:#161b22}',
   '.md-body th{background:#161b22}.md-body th,.md-body td{border-color:#30363d}',
-  '.md-body hr{border-color:#30363d}}'
+  '.md-body hr{border-color:#30363d}}',
+  // 「夜间阅读」显式深色：宿主给 <html> 挂 data-mb-dark 即黑底白字，
+  // 不依赖系统主题（配色与上面 prefers-color-scheme:dark 一组，改色两处同改）。
+  // 选择器带 html[data-mb-dark] 前缀，优先级高于基础规则，晚于基础规则书写。
+  'html[data-mb-dark]{color-scheme:dark}',
+  'html[data-mb-dark],html[data-mb-dark] body{background:#0d1117;color:#e6edf3}',
+  'html[data-mb-dark] .md-body h1,html[data-mb-dark] .md-body h2{border-color:#30363d}',
+  'html[data-mb-dark] .md-body a{color:#58a6ff}',
+  'html[data-mb-dark] .md-body blockquote{color:#8b949e;border-color:#30363d}',
+  'html[data-mb-dark] .md-body code{background:#161b22}',
+  'html[data-mb-dark] .md-body pre{background:#161b22}',
+  'html[data-mb-dark] .md-body th{background:#161b22}',
+  'html[data-mb-dark] .md-body th,html[data-mb-dark] .md-body td{border-color:#30363d}',
+  'html[data-mb-dark] .md-body hr{border-color:#30363d}'
 ].join('');
 
 module.exports = {

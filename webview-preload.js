@@ -2051,6 +2051,15 @@ ipcRenderer.on('mb-pdf-fit-push', (_e, payload) => {
   } catch (_) { /* ignore */ }
 });
 
+// 宿主下发夜间阅读状态（PDF canvas 反色 + 工具栏按钮高亮）→ 转成页面 DOM 事件
+ipcRenderer.on('mb-pdf-dark-push', (_e, payload) => {
+  try {
+    window.dispatchEvent(new CustomEvent('mb-pdf-dark', {
+      detail: { on: !!(payload && payload.on) }
+    }));
+  } catch (_) { /* ignore */ }
+});
+
 // 宿主下发整篇文档的标注列表 → 渲染
 let lastAnnoItems = [];
 ipcRenderer.on('mb-anno-apply', (_e, payload) => {

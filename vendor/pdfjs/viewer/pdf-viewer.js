@@ -225,6 +225,21 @@
   }
 
   /**
+   * 夜间阅读（黑底白字）：给 <html> 挂 mb-pdf-dark 类，canvas 反色由
+   * pdf-viewer.css 的 filter 完成；同步工具栏按钮的 aria-pressed。
+   * 状态由宿主持有（按文档记忆），经 mb-pdf-dark-push → 'mb-pdf-dark'
+   * 事件推下来；按钮点击则经 sendToolbarCmd('toggle_dark') 上抛宿主。
+   */
+  function setDark(on) {
+    const dark = !!on;
+    try {
+      document.documentElement.classList.toggle('mb-pdf-dark', dark);
+    } catch (_) { /* ignore */ }
+    const btn = document.getElementById('mbTbDark');
+    if (btn) btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+  }
+
+  /**
    * ± 按钮：按标签口径（文档倍数）步进，再换算回应用缩放百分比下发。
    * 应用缩放 = 文档倍数 ÷ 布局缩放。
    */
@@ -505,6 +520,8 @@
       });
     }
     onBtn('mbTbZoomIn', () => { setFitMode(false); sendToolbarCmd('zoom', { percent: nextAppPct(1) }); });
+    // 夜间模式：状态由宿主按文档记忆，点击上抛 toggle_dark，宿主持久化后推回 setDark 落地。
+    onBtn('mbTbDark', () => { sendToolbarCmd('toggle_dark', {}); });
     if (tbPageInput) {
       tbPageInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -534,6 +551,10 @@
       });
     }
   }
+  // 宿主推送的夜间阅读状态（toolbar_ready 首推 / 切换后回推）→ 应用类名与按钮高亮。
+  window.addEventListener('mb-pdf-dark', (e) => {
+    setDark(e && e.detail ? e.detail.on : false);
+  });
   window.addEventListener('mb-pdf-zoom', (e) => {
     const pct = e && e.detail ? Number(e.detail.percent) : NaN;
     if (!Number.isFinite(pct)) return;
@@ -1317,10 +1338,13 @@
         total: state.total,
         ready: state.ready,
         filePath: state.filePath,
-        fitWidth: fitMode
+        fitWidth: fitMode,
+        dark: document.documentElement.classList.contains('mb-pdf-dark')
       };
     },
     goToPage,
+    // 宿主直接下发夜间阅读状态（executeJavaScript 调用；与 mb-pdf-dark 推送等效）。
+    setDark,
     // 宿主推送缩放百分比（更新工具栏标签）；不存在时宿主的推送脚本会跳过。
     setZoomPercent: setToolbarZoom,
     // 「适应宽度」所需的缩放百分比：只算不改，实际缩放仍由宿主执行。

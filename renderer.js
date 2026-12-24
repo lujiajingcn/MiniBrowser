@@ -1664,6 +1664,10 @@ const PLAIN_TEXT_OVERLAY_ID = '__mb_plain_text_view';
 
 const PLAIN_TEXT_SCRIPT = `(function(on) {
   var ID = '${PLAIN_TEXT_OVERLAY_ID}';
+  // 夜间阅读开启时覆盖层同样黑底白字，与文档反色保持一致。
+  // 注意：深色占位标记在本脚本里只允许出现这一次——宿主用 String.replace
+  // 替换首个匹配，注释里再写这个标记会把真正的占位符顶掉（踩过）。
+  var palette = DARK_FLAG ? { bg: '#0d1117', fg: '#e6edf3' } : { bg: '#ffffff', fg: '#111111' };
   var prev = document.getElementById(ID);
   if (!on) {
     if (prev) prev.remove();
@@ -1705,7 +1709,7 @@ const PLAIN_TEXT_SCRIPT = `(function(on) {
     'position:fixed !important;top:0 !important;left:0 !important;' +
     'right:0 !important;bottom:0 !important;z-index:2147483647 !important;' +
     'box-sizing:border-box !important;margin:0 !important;padding:24px 32px !important;' +
-    'background:#ffffff !important;color:#111111 !important;' +
+    'background:' + palette.bg + ' !important;color:' + palette.fg + ' !important;' +
     'font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif !important;' +
     'white-space:pre-wrap !important;word-break:break-word !important;overflow-wrap:break-word !important;' +
     'overflow:auto !important;text-align:left !important;' +
@@ -1716,18 +1720,177 @@ const PLAIN_TEXT_SCRIPT = `(function(on) {
   return { on: true, chars: text.length };
 })(ON_FLAG)`;
 
-/** 对单个 webview 开启/关闭纯文本覆盖层。 */
-function applyPagePlainText(webview, on) {
+/** 对单个 webview 开启/关闭纯文本覆盖层。dark=当前夜间阅读态（覆盖层配色跟随）。 */
+function applyPagePlainText(webview, on, dark) {
   if (!webview || typeof webview.executeJavaScript !== 'function') return;
   try {
     const p = webview.executeJavaScript(
       PLAIN_TEXT_SCRIPT.replace('ON_FLAG', on ? 'true' : 'false')
+        .replace('DARK_FLAG', dark ? 'true' : 'false')
     );
     // 页面正在导航时 executeJavaScript 会 reject，忽略即可（dom-ready 时会补做）
     if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch (_) {
     /* ignore */
   }
+}
+
+// ---------- 夜间阅读（文档黑底白字） ----------
+//
+// 三类本地文档渲染路径不同，反色手段按路径分派：
+//  1. 自带 PDF 阅读器（mb-view://pdf/）：guest <html> 挂 mb-pdf-dark 类，
+//     canvas 由 pdf-viewer.css 的 filter 反色。状态按文档记忆
+//     （docDarkDocs[docKey]），PDF 工具栏按钮与右键菜单共用同一套切换。
+//  2. 内容转换文档（mb-view:// 非 pdf，md/epub/docx 等）：guest <html> 挂
+//     data-mb-dark，content-convert.js DOC_STYLE 的显式深色覆盖生效
+//     （与 prefers-color-scheme:dark 同配色，但不依赖系统主题）。跟随全局开关。
+//  3. file:// 纯文本/代码页：Chromium 内建文本渲染有实测缺陷——系统深色时
+//     文字变白但底色仍白（白字白底近不可读）。因此无论夜间阅读开关与否都注入
+//     一层 CSS：开启时强制黑底白字；关闭时仅在 prefers-color-scheme:dark 下
+//     补底色（修白字白底，浅色模式不受影响）。
+// 普通网页（http/https、file:// HTML）与图片/音视频一律不受影响。
+
+const DOC_DARK_INJECT_NAME = 'doc-dark';
+const DOC_DARK_TEXT_CSS_ON =
+  'html{background:#0d1117!important;color:#e6edf3!important}' +
+  'pre{color:#e6edf3!important}';
+// 关闭态：只修「系统深色 + Chromium 文本渲染白字白底」的缺陷，不动浅色。
+const DOC_DARK_TEXT_CSS_OS =
+  '@media(prefers-color-scheme:dark){html{background:#0d1117!important}' +
+  'pre{color:#e6edf3!important}}';
+
+/** file:// 文本类扩展名（对齐 local-file.js「网页与文本」分组，剔除网页/图片/音视频）。 */
+const FILE_TEXT_EXT_RE = /\.(txt|text|md|markdown|json|jsonl|ndjson|xml|log|yaml|yml|toml|ini|conf|cfg|env|properties|sql|rst|tex|srt|vtt|css|js|mjs|cjs|jsx|tsx|ts|py|sh|c|cpp|h|hpp|java|go|rs|kt|php|rb|lua|tsv|csv|rtf)$/i;
+
+function isPdfViewerDocUrl(url) {
+  return /^mb-view:\/\/pdf\//i.test(String(url || ''));
+}
+
+/** mb-view 内容转换文档（非 PDF）。 */
+function isConvertedDocUrl(url) {
+  const s = String(url || '');
+  return /^mb-view:\/\//i.test(s) && !isPdfViewerDocUrl(s);
+}
+
+function isFileTextDocUrl(url) {
+  const s = String(url || '');
+  if (!/^file:\/\//i.test(s)) return false;
+  let p = s;
+  try { p = new URL(s).pathname; } catch (_) { /* 保留原串继续判断 */ }
+  try { p = decodeURIComponent(p); } catch (_) { /* 非法编码时不解码 */ }
+  return FILE_TEXT_EXT_RE.test(p.split(/[?#]/)[0]);
+}
+
+/** 是否适用夜间阅读（PDF / 转换文档 / file:// 纯文本）。 */
+function isDocDarkTargetUrl(url) {
+  return isPdfViewerDocUrl(url) || isConvertedDocUrl(url) || isFileTextDocUrl(url);
+}
+
+/** PDF docKey：与标注/进度同口径（文档库副本 ?mbKey= 沿用原文档身份）。 */
+function docDarkKeyOf(url) {
+  try {
+    if (window.electronAPI && typeof window.electronAPI.pdfDocKeyOf === 'function') {
+      const k = window.electronAPI.pdfDocKeyOf(url);
+      if (k) return k;
+    }
+  } catch (_) { /* 回落 URL 口径 */ }
+  return String(url || '').split('#')[0].split('?')[0];
+}
+
+/** 某 URL 当前应生效的夜间阅读态：PDF 先看按文档记忆，其余看全局开关。 */
+function effectiveDocDark(url) {
+  if (isPdfViewerDocUrl(url)) {
+    const docs = (settings && settings.docDarkDocs) || {};
+    const key = docDarkKeyOf(url);
+    if (Object.prototype.hasOwnProperty.call(docs, key)) return !!docs[key];
+  }
+  return !!(settings && settings.docDark);
+}
+
+/** 把夜间阅读态推给 PDF 阅读器（经 webview-preload 中继；非 PDF 页面无效果）。 */
+function pushDocDarkToPdfToolbar(wv, url) {
+  if (!wv) return;
+  try {
+    wv.send('mb-pdf-dark-push', { on: effectiveDocDark(url) });
+  } catch (_) { /* 页面未就绪；toolbar_ready 时会再推 */ }
+}
+
+/**
+ * 对单个标签应用夜间阅读。force=true 供导航后补放
+ * （insertCSS 导航即被清除；DOM 属性随旧文档消失）。
+ */
+function applyDocDarkToTab(tab, force) {
+  if (!tab || !tab.webview) return;
+  const wv = tab.webview;
+  const url = String(tab.url || '');
+  if (isPdfViewerDocUrl(url)) {
+    const on = effectiveDocDark(url);
+    // 双通道保底：executeJavaScript 直调用阅读器 API（dom-ready 起即可用）；
+    // wv.send 走 preload 中继（preload 就绪前发出会丢，toolbar_ready 再推一次）。
+    try {
+      const p = wv.executeJavaScript(
+        'window.__mbPdfViewer && window.__mbPdfViewer.setDark ? window.__mbPdfViewer.setDark(' +
+        (on ? 'true' : 'false') + ') : null'
+      );
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) { /* 页面导航中，toolbar_ready 会补推 */ }
+    pushDocDarkToPdfToolbar(wv, url);
+    return;
+  }
+  if (isConvertedDocUrl(url)) {
+    const on = effectiveDocDark(url);
+    try {
+      const p = wv.executeJavaScript(
+        '(function(){var r=document.documentElement;if(!r)return false;' +
+        (on ? "r.setAttribute('data-mb-dark','1');" : "r.removeAttribute('data-mb-dark');") +
+        'return true;})()'
+      );
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (_) { /* 页面未加载完，dom-ready 会补放 */ }
+    return;
+  }
+  if (isFileTextDocUrl(url)) {
+    // 恒注入：开启=强制黑底白字；关闭=系统深色下补底色（修白字白底）。
+    setInjectedCss(wv, DOC_DARK_INJECT_NAME,
+      effectiveDocDark(url) ? DOC_DARK_TEXT_CSS_ON : DOC_DARK_TEXT_CSS_OS, true, force);
+    return;
+  }
+  // 非文档页（普通网页/图片/音视频等）：清掉可能残留的注入。
+  setInjectedCss(wv, DOC_DARK_INJECT_NAME, '', false, false);
+}
+
+/** 对所有标签重新应用（全局开关切换后；PDF 有按文档记忆的各自保持不变）。 */
+function applyDocDarkToAllTabs(force) {
+  for (const t of tabs) applyDocDarkToTab(t, force);
+}
+
+/** 设置 PDF 标签的夜间阅读态并按文档记忆。 */
+function setDocDarkForPdfTab(tab, on) {
+  if (!settings.docDarkDocs || typeof settings.docDarkDocs !== 'object') settings.docDarkDocs = {};
+  settings.docDarkDocs[docDarkKeyOf(String((tab && tab.url) || ''))] = !!on;
+  saveSettings();
+  applyDocDarkToTab(tab, true);
+}
+
+/** 右键菜单「夜间阅读」：PDF 按文档记忆切换；其余文档切全局开关。 */
+function toggleDocDarkFromMenu() {
+  const tab = activeTab();
+  if (!tab || !tab.webview) return;
+  const url = String(tab.url || '');
+  if (!isDocDarkTargetUrl(url)) {
+    toast('夜间阅读仅适用于本地文档（PDF / 转换文档 / 纯文本）');
+    return;
+  }
+  if (isPdfViewerDocUrl(url)) {
+    const on = !effectiveDocDark(url);
+    setDocDarkForPdfTab(tab, on);
+    toast(on ? '已开启夜间阅读：黑底白字（已记住本文档）' : '已关闭夜间阅读');
+    return;
+  }
+  settings.docDark = !settings.docDark;
+  saveSettings();
+  applyDocDarkToAllTabs(true);
+  toast(settings.docDark ? '已开启夜间阅读：黑底白字' : '已关闭夜间阅读');
 }
 
 /**
@@ -1923,6 +2086,12 @@ function showPageContextMenu(x, y) {
   const ptTab = activeTab();
   const plainTextOn = !!(ptTab && ptTab.plainText);
   item(plainTextOn ? '退出纯文本视图' : '进入纯文本视图', togglePlainText, plainTextOn);
+  // 夜间阅读：仅本地文档标签（PDF / 转换文档 / 纯文本）显示，普通网页没有此项。
+  const darkUrl = ptTab ? String(ptTab.url || '') : '';
+  if (isDocDarkTargetUrl(darkUrl)) {
+    const darkOn = effectiveDocDark(darkUrl);
+    item(darkOn ? '退出夜间阅读' : '进入夜间阅读', toggleDocDarkFromMenu, darkOn);
+  }
   divider();
   item('刷新', () => {
     const t = activeTab();
@@ -2191,6 +2360,8 @@ function wireWebview(tab) {
     if (grayscaleEnabled) applyPageGrayscale(tab.webview, true);
     if (isTransparent()) applyPageTransparent(tab.webview, true, true);
     if (isFullTransparent()) applyPageFullTransparent(tab.webview, true, true);
+    // 夜间阅读：insertCSS 导航即被清除、DOM 属性随旧文档消失，按 URL 类型重新应用。
+    applyDocDarkToTab(tab, true);
     if (tab.id === activeTabId) {
       urlInput.value = displayUrlOf(e.url);
       updateLock(e.url);
@@ -2268,6 +2439,8 @@ function wireWebview(tab) {
         pushZoomToPdfToolbar(wv, Math.pow(1.2, tab.zoomLevel || 0) * 100);
         // 恢复「适应宽度」状态：由阅读器按当前宽度重新计算缩放。
         try { wv.send('mb-pdf-fit-push', { fit: !!tab.fitWidth }); } catch (_) { /* 页面未就绪 */ }
+        // 恢复夜间阅读状态：阅读器按推送值挂类名（黑底白字 + 按钮高亮）。
+        pushDocDarkToPdfToolbar(wv, tab.url);
         return;
       }
       if (tbArgs.action === 'fit_state') {
@@ -2412,7 +2585,9 @@ function wireWebview(tab) {
     if (grayscaleEnabled) applyPageGrayscale(wv, true);
     // 纯文本覆盖层是 DOM 节点，导航后随旧文档一起消失，必须在 dom-ready 重建。
     // 不能放在 did-navigate：那时新页面尚未加载，会提取到空白文档的文本。
-    if (tab.plainText) applyPagePlainText(wv, true);
+    if (tab.plainText) applyPagePlainText(wv, true, effectiveDocDark(tab.url));
+    // 夜间阅读：PDF 阅读器 API / 转换文档深色属性 / 文本页注入，导航后一并补放。
+    applyDocDarkToTab(tab, true);
     // 完全透明模式同理：页面导航后需重新注入「清掉所有元素背景」的 CSS，
     // 否则表现为「刷新后退回普通透明模式」。
     if (isFullTransparent()) applyPageFullTransparent(wv, true);
@@ -5524,7 +5699,9 @@ const DEFAULT_SETTINGS = {
   openLinksInNewTab: true,
   theme: 'system',
   zoomLevels: {}, // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
-  fitWidthDocs: {} // 文档 URL（归一化后）-> true，记住「适应宽度」状态
+  fitWidthDocs: {}, // 文档 URL（归一化后）-> true，记住「适应宽度」状态
+  docDark: false, // 夜间阅读（黑底白字）全局默认：转换文档 / file:// 纯文本
+  docDarkDocs: {} // PDF 按文档记忆：docKey -> true/false，优先于 docDark
 };
 
 const SEARCH_ENGINES = {
@@ -6301,7 +6478,7 @@ function togglePlainText() {
   const t = activeTab();
   if (!t || !t.webview) return;
   t.plainText = !t.plainText;
-  applyPagePlainText(t.webview, t.plainText);
+  applyPagePlainText(t.webview, t.plainText, effectiveDocDark(String(t.url || '')));
   updatePlainTextButton();
   toast(t.plainText ? '已切换为纯文本视图（再次点击恢复）' : '已恢复网页样式');
 }
@@ -9401,6 +9578,15 @@ async function mbDocCommand(args, ownerTab) {
     };
   }
 
+  if (action === 'toggle_dark') {
+    // PDF 工具栏「夜间模式」：按钮可能属于并排视图里的非活动标签，落到按钮所属标签。
+    const targetTab = ownerTab || tab;
+    const targetUrl = String((targetTab && targetTab.url) || '');
+    if (!isPdfViewerDocUrl(targetUrl)) return { ok: false, error: '当前标签不是自带 PDF 阅读器' };
+    const on = !effectiveDocDark(targetUrl);
+    setDocDarkForPdfTab(targetTab, on);
+    return { ok: true, dark: on, note: on ? '已开启夜间模式（黑底白字，已记住本文档）' : '已关闭夜间模式' };
+  }
   if (action === 'zoom') {
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。
     const targetTab = ownerTab || tab;
