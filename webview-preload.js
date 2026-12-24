@@ -1104,8 +1104,90 @@ function wbfFindMatches(text, dict) {
   return out;
 }
 
+/**
+ * 计算右侧释义栏（文档右侧空白处的竖排卡片列）的几何位置。
+ *
+ * 卡片列总是右对齐贴着视口右缘（扣掉滚动条宽度后的 clientWidth）：
+ *  - 正文右边界到视口右缘之间的留白够宽（>= minWidth + 两侧 margin）时，
+ *    栏宽取留白宽度、封顶 maxWidth —— 卡片完全落在右侧空白处，不盖正文；
+ *  - 留白不够（放大阅读、窄窗口、正文铺满整宽）时退化为贴右缘的窄浮栏
+ *    （宽 min(260, maxWidth)），宁可略压到正文边缘也不让卡片甩到中间；
+ *  - 顶部 topInset / 底部 bottomInset 避开 PDF 工具栏与宿主右下角状态胶囊。
+ *
+ * @param {{viewportWidth:number, viewportHeight:number, contentRight:number,
+ *   topInset?:number, bottomInset?:number, margin?:number, minWidth?:number,
+ *   maxWidth?:number, gap?:number}} opts
+ * @returns {{x:number, width:number, top:number, bottom:number, gap:number, inMargin:boolean}}
+ */
+function wbfPlanColumn(opts) {
+  const o = opts || {};
+  const vw = Math.max(0, Number(o.viewportWidth) || 0);
+  const vh = Math.max(0, Number(o.viewportHeight) || 0);
+  const margin = o.margin == null ? 8 : Math.max(0, Number(o.margin) || 0);
+  const minWidth = o.minWidth == null ? 160 : Math.max(40, Number(o.minWidth) || 0);
+  const maxWidth = o.maxWidth == null ? 300 : Math.max(minWidth, Number(o.maxWidth) || 0);
+  const gap = o.gap == null ? 6 : Math.max(0, Number(o.gap) || 0);
+  const top = Math.max(0, Number(o.topInset) || 0);
+  const bottom = Math.max(top, vh - Math.max(0, Number(o.bottomInset) || 0));
+  let contentRight = Number(o.contentRight);
+  if (!Number.isFinite(contentRight) || contentRight <= 0) contentRight = vw;
+  contentRight = Math.min(contentRight, vw);
+  const blank = vw - contentRight;
+  let width = 0;
+  let inMargin = false;
+  if (blank >= minWidth + margin * 2) {
+    width = Math.min(maxWidth, Math.floor(blank - margin * 2));
+    inMargin = true;
+  } else {
+    // 右侧没有足够留白：贴右缘的浮栏，宽度尽量小以减少遮挡
+    width = Math.min(maxWidth, Math.floor(vw - margin * 2), 260);
+  }
+  width = Math.max(1, width);
+  const x = Math.max(margin, vw - margin - width);
+  return { x: x, width: width, top: top, bottom: bottom, gap: gap, inMargin: inMargin };
+}
 
-const wbf = { WBF_MAX_WORD_LEN, WBF_MAX_MATCHES, WBF_MAX_SCAN_CHARS, wbfNormKey, wbfBuildDict };
+/**
+ * 把释义卡排进右侧竖栏：按对应单词的纵向锚点排序，逐张向下摆放，
+ * 锚点太密放不下时顺延到上一张下方 + gap —— 卡片之间永不重叠。
+ * 同一个词（key 相同）只保留最靠上的一处，避免同一屏出现多张重复卡；
+ * 超出底边的卡片丢弃（调用方据此隐藏，不硬挤成重叠）。
+ *
+ * @param {Array<{key:string, anchorY:number, height:number}>} cards
+ * @param {{top:number, bottom:number, gap?:number}} opts
+ * @returns {{placed:Array<{key:string, y:number, height:number}>, dropped:number}}
+ */
+function wbfStackCards(cards, opts) {
+  const o = opts || {};
+  const top = Number(o.top) || 0;
+  const bottom = Number.isFinite(Number(o.bottom)) ? Number(o.bottom) : Infinity;
+  const gap = o.gap == null ? 6 : Math.max(0, Number(o.gap) || 0);
+  const list = Array.isArray(cards) ? cards.filter((c) => c && typeof c === 'object') : [];
+  const sorted = list.slice().sort((a, b) => {
+    const ay = Number.isFinite(Number(a.anchorY)) ? Number(a.anchorY) : top;
+    const by = Number.isFinite(Number(b.anchorY)) ? Number(b.anchorY) : top;
+    return ay - by;
+  });
+  const placed = [];
+  const seen = new Set();
+  let cursor = top;
+  let dropped = 0;
+  for (const c of sorted) {
+    const key = String(c.key == null ? '' : c.key);
+    if (!key || seen.has(key)) { dropped++; continue; }
+    seen.add(key);
+    const h = Math.max(0, Number(c.height) || 0);
+    const anchor = Number.isFinite(Number(c.anchorY)) ? Number(c.anchorY) : top;
+    let y = Math.max(top, Math.min(anchor, bottom - h));
+    y = Math.max(y, cursor);
+    if (y + h > bottom + 0.5) { dropped++; continue; }
+    placed.push({ key: key, y: Math.round(y), height: h });
+    cursor = y + h + gap;
+  }
+  return { placed: placed, dropped: dropped };
+}
+
+const wbf = { WBF_MAX_WORD_LEN, WBF_MAX_MATCHES, WBF_MAX_SCAN_CHARS, wbfNormKey, wbfBuildDict, wbfFindMatches, wbfPlanColumn };
 // <<< END INLINED wordbook-float-core.js <<<
 
 /**
@@ -2804,25 +2886,31 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
 })();
 
 // -------------------------------------------------------------------
-// 单词本悬浮释义：收藏过的单词在正文对应词附近悬浮显示音标与释义
+// 单词本悬浮释义：收藏过的单词在文档右侧空白处竖排显示音标与释义
 //
 // 宿主工具栏「悬浮释义」开关打开时下发 mb-wordbook-float-mode（带全部单词本
 // 条目）。本段：
 //  1. 扫描正文文本节点，按 wordbook-float-core 的规则找收藏词命中，
 //     从后往前包进 <span class="mb-wbf-mark">。包裹不改变 textContent，
 //     标注/点读/进度等按字符偏移锚定的能力零影响（同标注的包裹策略）；
-//  2. IntersectionObserver 只对**视口内**的标记创建悬浮释义卡
-//     （position:fixed 挂到 documentElement —— 刻意放在 body 之外：
-//     标注/单词本/阅读进度的锚点都是 body.textContent 的字符偏移，
-//     浮卡文本混进 body 会让这些偏移在悬浮模式下整体漂移；
-//     夜间阅读只反色 canvas/PDF 页面元素，fixed 卡不经过任何 filter 祖先），
-//     滚动/resize 时按标记的最新矩形重定位；
+//  2. IntersectionObserver 只关注**视口内**的标记：把这些标记对应的释义卡
+//     收进「文档右侧空白栏」——fixed 竖列，每张卡按对应单词的纵向位置排序、
+//     依次向下错开（wbfStackCards），永不互相重叠；卡片列右对齐贴视口右缘，
+//     栏宽取「正文右边界到视口右缘」的实际留白（wbfPlanColumn）：
+//     PDF 用文本层实测文字右边界，Markdown/HTML 用正文容器右边界；
+//     留白不够时退化为贴右缘的窄浮栏，尽量少遮挡正文；
+//     同一单词同屏只保留最靠上的一张卡（避免一屏多张重复卡）；
+//     浮卡挂到 documentElement —— 刻意放在 body 之外：标注/单词本/阅读进度
+//     的锚点都是 body.textContent 的字符偏移，浮卡文本混进 body 会让这些
+//     偏移在悬浮模式下整体漂移；夜间阅读只反色 canvas/PDF 页面元素；
+//     滚动 / resize / PDF 缩放时按标记的最新矩形重排；
 //  3. 卡片 pointer-events:none —— 永不拦截阅读、划词与点击；
 //  4. 关闭开关 / 切走文档时移除全部标记与浮卡，normalize 还原文本节点。
 //
 // 【PDF】文本层由阅读器逐页异步构建，宿主下发模式时可能还没建好 ——
 // mb-pdf-text-ready（全部页建完）后重扫一次。缩放/适应宽度只重绘 canvas，
-// 文本层经 --scale-factor 整体缩放不重建，标记不会丢，无需重扫。
+// 文本层经 --scale-factor 整体缩放不重建，标记不会丢，无需重扫；
+// 但页面宽度会变 → 监听 mb-pdf-zoom / mb-pdf-fit 重新规划右侧栏位置。
 // 【中英混排】CJK 视为词边界（见 wordbook-float-core.js 注释），
 // 紧贴中文的英文单词也能得到悬浮释义。
 // -------------------------------------------------------------------
@@ -2831,6 +2919,13 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
   const TIP_CLASS = 'mb-wbf-tip';
   const STYLE_ID = 'mb-wordbook-float-style';
   const MAX_TIPS_VISIBLE = 60;   // 同屏浮卡上限：密集页不铺成卡片海
+  // 右侧释义栏布局常量（几何/排布计算在 wordbook-float-core.js 的
+  // wbfPlanColumn / wbfStackCards，Node 单测可直接覆盖）
+  const COL_MARGIN = 8;          // 卡片列距视口右缘的留白
+  const COL_MIN_W = 140;         // 右侧留白至少这么宽（屏幕 px）才放栏，再窄文字难读
+  const COL_MAX_W = 300;         // 单张卡最大宽度
+  const COL_GAP = 6;             // 相邻卡片间距
+  const COL_BOTTOM_INSET = 64;   // 底部留白：避开宿主右下角的「标注/摘要/索引」状态胶囊
   // 悬浮释义不介入的元素：PDF 阅读器工具栏/目录/HUD、表单控件（与点读同口径），
   // 外加自己的标记与浮卡（防御性：浮卡文本里也可能出现收藏词）
   const SKIP_SEL = '#mbPdfToolbar, #mbPdfOutline, #mbPdfHud, [role="toolbar"],' +
@@ -2844,12 +2939,22 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
   let enabled = false;
   let lastItems = [];        // 最近一次下发的条目：PDF 文本层就绪后重扫要用
   let dict = null;           // Map 归一词 → 条目
-  let marks = [];            // [{ span, tip, shown, item }]
+  let marks = [];            // [{ span, tip, shown, visible, item, key }]
   let shownCount = 0;
   let io = null;
   let scrollBound = false;
-  let repositionRaf = 0;
+  let layoutRaf = 0;
   let reapplyTimer = 0;
+  // 宿主整页缩放倍数（webview.setZoomLevel 放大后 > 1）：释义卡按屏幕尺寸恒定渲染，
+  // 尺寸/间距除以该倍数换算成 CSS px，浏览器放大后卡片不会跟着变大盖住正文
+  let zoomFactor = 1;
+  // 宿主右侧预留栏模式：卡片由宿主画在文档视口之外的右列（不覆盖正文）；
+  // dockCardW 为卡片宽度（屏幕 px）。false 时退回 guest 内贴右缘浮栏（兼容旧宿主）
+  let dockMode = false;
+  let dockCardW = 300;
+  let dockColW = 316;        // 宿主右侧栏总宽（屏幕 px）：判断页边空白是否够放一整列
+  // PDF：每页文本层实测的文字右边界缓存（WeakMap pageEl → { w, n, right }）
+  const pdfRightCache = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
 
   function ensureStyle() {
     try {
@@ -2859,14 +2964,17 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       st.textContent = [
         // 命中词：柔和绿底（与标注黄、点读黄、批注蓝区分开）
         '.' + MARK_CLASS + '{background:rgba(34,197,94,.22);border-radius:2px;color:inherit}',
-        // 悬浮释义卡：fixed 定位相对视口，直挂 body
-        '.' + TIP_CLASS + '{position:fixed;z-index:2147483000;max-width:300px;padding:7px 10px;',
-        'border:1px solid rgba(15,23,42,.16);border-radius:8px;background:#fff;color:#1f2328;',
-        'box-shadow:0 6px 20px rgba(0,0,0,.18);pointer-events:none;',
-        'font:12px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}',
-        '.' + TIP_CLASS + ' .wbf-word{font-size:13px;font-weight:650;color:#0969da}',
-        '.' + TIP_CLASS + ' .wbf-ph{margin-left:6px;color:#57606a;font-size:12px}',
-        '.' + TIP_CLASS + ' .wbf-def{margin-top:3px;color:#24292f;white-space:pre-wrap;word-break:break-word;',
+        // 悬浮释义卡：fixed 定位，直挂 documentElement；宽度由 JS 按右侧留白设置。
+        // --wbf-k（=1/整页缩放）把字号/内边距/间距换算成 CSS px，使卡片屏幕尺寸恒定
+        '.' + TIP_CLASS + '{position:fixed;z-index:2147483000;box-sizing:border-box;',
+        'padding:calc(7px * var(--wbf-k,1)) calc(10px * var(--wbf-k,1));',
+        'border:1px solid rgba(15,23,42,.16);border-radius:calc(8px * var(--wbf-k,1));background:#fff;color:#1f2328;',
+        'box-shadow:0 6px 20px rgba(0,0,0,.18);pointer-events:none;overflow-wrap:anywhere;',
+        'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;',
+        'font-size:calc(12px * var(--wbf-k,1));line-height:1.55}',
+        '.' + TIP_CLASS + ' .wbf-word{font-size:calc(13px * var(--wbf-k,1));font-weight:650;color:#0969da}',
+        '.' + TIP_CLASS + ' .wbf-ph{margin-left:calc(6px * var(--wbf-k,1));color:#57606a;font-size:calc(12px * var(--wbf-k,1))}',
+        '.' + TIP_CLASS + ' .wbf-def{margin-top:calc(3px * var(--wbf-k,1));color:#24292f;white-space:pre-wrap;word-break:break-word;',
         'display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}'
       ].join('');
       (document.head || document.documentElement).appendChild(st);
@@ -2888,9 +2996,9 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
 
   function clear() {
     if (io) { try { io.disconnect(); } catch (_) { /* ignore */ } io = null; }
-    if (repositionRaf) {
-      try { cancelAnimationFrame(repositionRaf); } catch (_) { /* ignore */ }
-      repositionRaf = 0;
+    if (layoutRaf) {
+      try { cancelAnimationFrame(layoutRaf); } catch (_) { /* ignore */ }
+      layoutRaf = 0;
     }
     for (const m of marks) {
       if (m.tip && m.tip.parentNode) {
@@ -2898,6 +3006,7 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       }
       m.tip = null;
       m.shown = false;
+      m.visible = false;
     }
     for (const m of marks) {
       const span = m.span;
@@ -2911,7 +3020,23 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     }
     marks = [];
     shownCount = 0;
+    sendCards([]);
     try { if (document.body) document.body.normalize(); } catch (_) { /* ignore */ }
+  }
+
+  /** 把右侧栏卡片数据发给宿主（宿主在预留列里按 top 绝对定位渲染）。
+   *  meta = { docRight, floatBeside }：docRight 为文档（纸面/正文列）右缘相对
+   *  guest 视口左缘的屏幕 px；floatBeside 表示右侧页边空白够宽、可直接贴文档摆放。 */
+  function sendCards(cards, meta) {
+    if (!dockMode) return;
+    try {
+      const payload = { cards: cards || [] };
+      if (meta) {
+        payload.docRight = meta.docRight;
+        payload.floatBeside = !!meta.floatBeside;
+      }
+      ipcRenderer.sendToHost('mb-wordbook-float-cards', payload);
+    } catch (_) { /* ignore */ }
   }
 
   function apply(items) {
@@ -2964,15 +3089,19 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
           const span = document.createElement('span');
           span.className = MARK_CLASS;
           range.surroundContents(span);
-          marks.push({ span: span, tip: null, shown: false, item: dict.get(m.key) || null });
+          marks.push({
+            span: span, tip: null, shown: false, visible: false,
+            item: dict.get(m.key) || null, key: m.key
+          });
         } catch (_) { /* 单个失败不影响其它 */ }
       }
     }
 
-    // ③ 视口可见性 → 浮卡显隐
+    // ③ 视口可见性 → 重排右侧释义栏
     setupObserver();
     bindScrollReposition();
     report();
+    scheduleLayout();
   }
 
   function setupObserver() {
@@ -2982,104 +3111,314 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
         for (const en of entries) {
           const rec = en.target && en.target.__mbWbfRec;
           if (!rec) continue;
-          if (en.isIntersecting) showTip(rec);
-          else hideTip(rec);
+          rec.visible = !!en.isIntersecting;
         }
+        scheduleLayout();
       }, { threshold: 0 });
       for (const m of marks) {
         m.span.__mbWbfRec = m;
         io.observe(m.span);
       }
     } catch (_) {
-      // 内核不支持 IntersectionObserver：退化为直接显示前 MAX_TIPS_VISIBLE 个
+      // 内核不支持 IntersectionObserver：退化为全部按可见处理
       io = null;
-      for (const m of marks) {
-        if (shownCount >= MAX_TIPS_VISIBLE) break;
-        showTip(m);
-      }
+      for (const m of marks) m.visible = true;
+      scheduleLayout();
     }
   }
 
-  function showTip(rec) {
-    if (!rec || rec.shown) return;
-    if (shownCount >= MAX_TIPS_VISIBLE) return;
+  // ---------------- 右侧空白栏布局 ----------------
+
+  /** 卡片是否已创建；返回 tip 元素（失败返回 null）。 */
+  function ensureTip(rec) {
+    if (rec.tip) return rec.tip;
     const item = rec.item || {};
-    if (!rec.tip) {
-      const tip = document.createElement('div');
-      tip.className = TIP_CLASS;
-      const w = document.createElement('span');
-      w.className = 'wbf-word';
-      w.textContent = String(item.word || '');
-      tip.appendChild(w);
-      if (item.phonetic) {
-        const ph = document.createElement('span');
-        ph.className = 'wbf-ph';
-        ph.textContent = '/' + item.phonetic + '/';
-        tip.appendChild(ph);
-      }
-      if (item.translation) {
-        const d = document.createElement('div');
-        d.className = 'wbf-def';
-        d.textContent = String(item.translation);
-        tip.appendChild(d);
-      }
-      // 挂到 documentElement 而不是 body：标注/单词本/进度的锚点都是
-      // body.textContent 的字符偏移，浮卡文本若混进 body 会污染这些偏移
-      // （文末附近的 prefix/suffix 上下文、全文搜索都会带上浮卡文字）。
-      try { document.documentElement.appendChild(tip); } catch (_) { return; }
-      rec.tip = tip;
+    const tip = document.createElement('div');
+    tip.className = TIP_CLASS;
+    const w = document.createElement('span');
+    w.className = 'wbf-word';
+    w.textContent = String(item.word || '');
+    tip.appendChild(w);
+    if (item.phonetic) {
+      const ph = document.createElement('span');
+      ph.className = 'wbf-ph';
+      ph.textContent = '/' + item.phonetic + '/';
+      tip.appendChild(ph);
     }
-    rec.tip.style.display = '';
-    rec.shown = true;
-    shownCount++;
-    positionTip(rec);
+    if (item.translation) {
+      const d = document.createElement('div');
+      d.className = 'wbf-def';
+      d.textContent = String(item.translation);
+      tip.appendChild(d);
+    }
+    // 挂到 documentElement 而不是 body：标注/单词本/进度的锚点都是
+    // body.textContent 的字符偏移，浮卡文本若混进 body 会污染这些偏移
+    // （文末附近的 prefix/suffix 上下文、全文搜索都会带上浮卡文字）。
+    try { document.documentElement.appendChild(tip); } catch (_) { return null; }
+    tip.style.display = 'none';
+    rec.tip = tip;
+    return tip;
   }
 
-  function hideTip(rec) {
-    if (!rec || !rec.shown) return;
-    rec.shown = false;
-    shownCount = Math.max(0, shownCount - 1);
-    if (rec.tip) rec.tip.style.display = 'none';
+  /** 顶部安全区：PDF 阅读器工具栏是 fixed 覆盖层，卡片不能压到它下面。
+   *  k = 1/整页缩放：常量留白按屏幕 px 换算成 CSS px。 */
+  function topInset(k) {
+    const base = 12 * k;
+    let top = base;
+    try {
+      const tb = document.getElementById('mbPdfToolbar');
+      if (tb) {
+        const r = tb.getBoundingClientRect();
+        if (r.height > 0 && r.top < 12) top = Math.max(top, Math.round(r.bottom) + 8 * k);
+      }
+    } catch (_) { /* ignore */ }
+    return top;
   }
 
-  function positionTip(rec) {
-    const tip = rec && rec.tip;
-    if (!tip || !rec.shown) return;
-    let r = null;
-    try { r = rec.span.getBoundingClientRect(); } catch (_) { /* ignore */ }
-    // 不可见（折叠的页/零矩形）时保持上次位置，别把卡片甩到 (0,0)
-    if (!r || (!r.width && !r.height)) return;
-    const tw = tip.offsetWidth || 220;
-    const th = tip.offsetHeight || 60;
-    const vw = window.innerWidth || 0;
+  /** 单页文本层里文字的最右边界（视口坐标）；按页宽/子节点数缓存，滚动不必重算。 */
+  function pageTextRight(el, layer) {
+    let w = 0;
+    try { w = el.getBoundingClientRect().width; } catch (_) { w = 0; }
+    const n = layer.childElementCount;
+    const cached = pdfRightCache ? pdfRightCache.get(el) : null;
+    if (cached && Math.abs(cached.w - w) < 0.5 && cached.n === n) return cached.right;
+    let right = 0;
+    const kids = layer.children;
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i];
+      if (!k || String(k.tagName || '').toUpperCase() !== 'SPAN') continue;
+      let r = null;
+      try { r = k.getBoundingClientRect(); } catch (_) { r = null; }
+      if (r && r.width > 0 && r.right > right) right = r.right;
+    }
+    if (pdfRightCache) {
+      try { pdfRightCache.set(el, { w: w, n: n, right: right }); } catch (_) { /* ignore */ }
+    }
+    return right;
+  }
+
+  /** 文档视觉右缘（视口坐标 CSS px）：PDF 取可见纸面右边，HTML/Markdown 取正文列右边。
+   *  用于宿主把释义栏紧贴文档右侧页边空白摆放（与 computeContentRight 的「文字右缘」不同）。 */
+  function measureDocRight(vw, vh) {
+    const pdfRoot = document.getElementById('mbPdfPages');
+    if (pdfRoot) {
+      let maxR = 0;
+      try {
+        const pages = pdfRoot.querySelectorAll('.page');
+        for (let i = 0; i < pages.length; i++) {
+          const r = pages[i].getBoundingClientRect();
+          if (!r || r.width <= 0 || r.bottom <= 0 || r.top >= vh) continue;
+          if (r.right > maxR) maxR = r.right;
+        }
+      } catch (_) { /* ignore */ }
+      if (maxR > 0) return Math.min(maxR, vw);
+    }
+    let best = 0;
+    try {
+      const cands = document.querySelectorAll('main, article, [role="main"], .md-body, .markdown-body');
+      for (let i = 0; i < cands.length; i++) {
+        const r = cands[i].getBoundingClientRect();
+        if (!r || r.width <= 0 || r.height <= 0 || r.bottom <= 0 || r.top >= vh) continue;
+        if (r.right > best) best = r.right;
+      }
+    } catch (_) { /* ignore */ }
+    return best > 0 ? Math.min(best, vw) : vw;
+  }
+
+  /**
+   * 正文内容区的右边界（视口坐标）：右侧释义栏只能放在它右边。
+   *  - PDF：可见页文本层里文字的最右边界；纸面超出视口（放大阅读）或扫描页
+   *    无文字时退回纸面右边界 / 视口右缘；
+   *  - Markdown/HTML：正文容器（.md-body / main / article）的 content box 右缘；
+   *  - 都拿不到（纯文本等铺满整宽的内容）：按铺满视口处理。
+   */
+  function computeContentRight(vw, vh) {
+    const pdfRoot = document.getElementById('mbPdfPages');
+    if (pdfRoot) {
+      let textMax = 0;
+      let pageMax = 0;
+      let pages = null;
+      try { pages = pdfRoot.querySelectorAll('.page'); } catch (_) { pages = null; }
+      if (pages && pages.length) {
+        for (let i = 0; i < pages.length; i++) {
+          const el = pages[i];
+          let pr = null;
+          try { pr = el.getBoundingClientRect(); } catch (_) { pr = null; }
+          if (!pr || pr.width <= 0 || pr.bottom <= 0 || pr.top >= vh) continue;
+          if (pr.right > pageMax) pageMax = pr.right;
+          const layer = el.querySelector('.textLayer');
+          if (!layer) continue;
+          const tr = pageTextRight(el, layer);
+          if (tr > textMax) textMax = tr;
+        }
+        // 文字右边界才是「正文边界」：纸面因居中/取整略微超出视口时，纸内右侧仍有
+        // 留白（文字只排到版心右缘），不能因为纸面超界就放弃测量而把卡片甩到正文上；
+        // 只有文字本身确实顶出视口（textMax >= vw）才按无留白处理。
+        if (textMax > 0) return Math.min(textMax, vw);
+        if (pageMax > 0) return Math.min(pageMax, vw);
+      }
+    }
+    let best = 0;
+    try {
+      const cands = document.querySelectorAll('main, article, [role="main"], .md-body, .markdown-body');
+      for (let i = 0; i < cands.length; i++) {
+        const el = cands[i];
+        let r = null;
+        try { r = el.getBoundingClientRect(); } catch (_) { r = null; }
+        if (!r || r.width <= 0 || r.height <= 0 || r.bottom <= 0 || r.top >= vh) continue;
+        let right = r.right;
+        try {
+          const padR = parseFloat(getComputedStyle(el).paddingRight) || 0;
+          right -= padR;
+        } catch (_) { /* ignore */ }
+        if (right > best) best = right;
+      }
+    } catch (_) { /* ignore */ }
+    return best > 0 ? Math.min(best, vw) : vw;
+  }
+
+  function scheduleLayout() {
+    if (!enabled || layoutRaf) return;
+    try {
+      layoutRaf = requestAnimationFrame(() => {
+        layoutRaf = 0;
+        try { layoutTips(); } catch (_) { /* ignore */ }
+      });
+    } catch (_) { layoutRaf = 0; }
+  }
+
+  /** 重新规划右侧空白栏并把视口内可见标记的释义卡摆进去。 */
+  function layoutTips() {
+    if (!enabled) return;
+    const vw = document.documentElement.clientWidth || window.innerWidth || 0;
     const vh = window.innerHeight || 0;
-    let left = Math.round(r.left + r.width / 2 - tw / 2);
-    if (vw > tw + 16) left = Math.max(8, Math.min(left, vw - tw - 8));
-    // 优先显示在词上方；上方放不下翻到下方；下方也放不下就贴视口顶
-    let top = r.top - th - 8;
-    if (top < 8) top = Math.min(r.bottom + 8, Math.max(8, vh - th - 8));
-    tip.style.left = left + 'px';
-    tip.style.top = Math.round(top) + 'px';
+    if (vw <= 0 || vh <= 0) return;
+
+    // 整页缩放补偿：卡片按屏幕 px 恒定尺寸（除以 zoomFactor 换算成 CSS px），
+    // 浏览器放大后字号/栏宽不跟着放大，右侧留白才装得下卡片、不压正文
+    const z = (Number.isFinite(zoomFactor) && zoomFactor > 0.1) ? zoomFactor : 1;
+    const sk = 1 / z;
+    let plan;
+    if (dockMode) {
+      // 宿主右侧预留列模式：列内宽 dockCardW、左边距 DOCK_PAD（均为屏幕 px），
+      // 换算成 guest CSS px 后量高度/排纵向位置；卡片不再画在文档视口里
+      const cardW = Math.max(60, dockCardW) * sk;
+      plan = {
+        x: 8 * sk, width: cardW,
+        top: topInset(sk), bottom: vh - COL_BOTTOM_INSET * sk, gap: COL_GAP * sk
+      };
+    } else {
+      const contentRight = computeContentRight(vw, vh);
+      plan = wbfPlanColumn({
+        viewportWidth: vw, viewportHeight: vh, contentRight: contentRight,
+        topInset: topInset(sk), bottomInset: COL_BOTTOM_INSET * sk,
+        margin: COL_MARGIN * sk, minWidth: COL_MIN_W * sk, maxWidth: COL_MAX_W * sk, gap: COL_GAP * sk
+      });
+    }
+
+    // ① 收集当前视口内可见的标记，按纵向（再横向）排序
+    const vis = [];
+    for (const rec of marks) {
+      if (!rec.visible) continue;
+      let r = null;
+      try { r = rec.span.getBoundingClientRect(); } catch (_) { r = null; }
+      if (!r || (!r.width && !r.height)) continue;
+      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+      vis.push({ rec: rec, top: r.top, left: r.left });
+    }
+    vis.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+
+    // ② 同词只取最靠上的一处（wbfStackCards 里还会再按 key 去重/排序）
+    const picked = [];
+    const seenKeys = new Set();
+    for (const v of vis) {
+      const k = v.rec.key || '';
+      if (!k || seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      if (picked.length >= MAX_TIPS_VISIBLE) break;
+      const tip = ensureTip(v.rec);
+      if (!tip) continue;
+      tip.style.setProperty('--wbf-k', String(sk));
+      tip.style.width = plan.width + 'px';
+      tip.style.left = plan.x + 'px';
+      tip.style.display = '';           // 同一帧内量高度后再定位
+      picked.push({ key: k, anchorY: v.top - 2 * sk, height: tip.offsetHeight || 60 * sk, rec: v.rec });
+    }
+
+    // ③ 排进右侧竖栏：卡片按对应单词的纵向位置对齐、密集处顺延、不重叠
+    const result = wbfStackCards(picked, { top: plan.top, bottom: plan.bottom, gap: plan.gap });
+    const placedByKey = new Map();
+    for (const it of result.placed) placedByKey.set(it.key, it);
+    for (const rec of marks) rec.shown = false;
+    shownCount = 0;
+
+    if (dockMode) {
+      // ④a 宿主右侧栏模式：guest 内的 tip 只用来量高度，一律保持隐藏；
+      // 排好的卡片数据（top/height 换算成屏幕 px）交给宿主渲染到右侧空白列
+      for (const rec of marks) {
+        if (rec.tip) rec.tip.style.display = 'none';
+      }
+      const cards = [];
+      for (const it of picked) {
+        const place = placedByKey.get(it.key);
+        if (!place) continue;
+        const rec = it.rec;
+        const item = (rec && rec.item) || {};
+        cards.push({
+          key: it.key,
+          word: String(item.word || ''),
+          phonetic: String(item.phonetic || ''),
+          translation: String(item.translation || ''),
+          top: Math.round(place.y * z),
+          height: Math.round(place.height * z),
+          width: Math.round(plan.width * z)
+        });
+      }
+      // 文档右缘与右侧页边空白宽度（屏幕 px）：宿主据此决定贴文档右缘还是让出一列
+      const docRightCss = measureDocRight(vw, vh);
+      const blankScreen = Math.max(0, vw - docRightCss) * z;
+      sendCards(cards, {
+        docRight: Math.round(docRightCss * z),
+        floatBeside: blankScreen >= dockColW + 6
+      });
+      return;
+    }
+
+    // ④b 旧宿主兜底：先全部隐藏（重复出现的词 / 超出底边的卡不留残影），再摆放入选的卡
+    for (const rec of marks) {
+      if (rec.tip) rec.tip.style.display = 'none';
+    }
+    for (const it of picked) {
+      const place = placedByKey.get(it.key);
+      if (!place) continue;
+      const rec = it.rec;
+      const tip = rec.tip;
+      if (!tip) continue;
+      tip.style.left = plan.x + 'px';
+      tip.style.top = place.y + 'px';
+      tip.style.display = '';
+      rec.shown = true;
+      shownCount++;
+    }
   }
 
   function bindScrollReposition() {
     if (scrollBound) return;
     scrollBound = true;
-    const schedule = () => {
-      if (repositionRaf) return;
-      try {
-        repositionRaf = requestAnimationFrame(() => {
-          repositionRaf = 0;
-          if (!enabled) return;
-          for (const m of marks) if (m.shown) positionTip(m);
-        });
-      } catch (_) { repositionRaf = 0; }
-    };
     try {
       // 捕获阶段：任何滚动容器（window / 内部滚动元素）的 scroll 都能接到
-      document.addEventListener('scroll', schedule, true);
-      window.addEventListener('resize', schedule);
+      document.addEventListener('scroll', scheduleLayout, true);
+      // 宿主整页缩放（webview.setZoomLevel）会让 guest 触发 resize：顺便问一次最新缩放倍数
+      window.addEventListener('resize', () => { requestZoom(); scheduleLayout(); });
+      // PDF 缩放/适应宽度：页面宽度与文字边界变了，但没有 scroll/resize 事件
+      window.addEventListener('mb-pdf-zoom', scheduleLayout);
+      window.addEventListener('mb-pdf-fit', scheduleLayout);
     } catch (_) { /* ignore */ }
+  }
+
+  /** 向宿主询问当前整页缩放倍数（resize 可能来自浏览器整页缩放）。 */
+  function requestZoom() {
+    try { ipcRenderer.sendToHost('mb-wordbook-float-zoom-req', {}); } catch (_) { /* ignore */ }
   }
 
   /** 命中统计回传宿主：按钮标题据此提示「命中 N 处 / 无命中 / 单词本为空」。 */
@@ -3097,6 +3436,15 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
   ipcRenderer.on('mb-wordbook-float-mode', (_e, payload) => {
     const on = !!(payload && payload.enabled);
     enabled = on;
+    dockMode = !!(on && payload && payload.dock);
+    const cw = Number(payload && payload.cardWidth);
+    if (cw > 40) dockCardW = Math.min(420, cw);
+    const dw = Number(payload && payload.dockWidth);
+    if (dw > 80) dockColW = Math.min(600, dw);
+    // 整页缩放倍数随模式下发；老宿主没带就主动问一次，收到后再重排
+    const pz = Number(payload && payload.zoom);
+    if (Number.isFinite(pz) && pz > 0.1) zoomFactor = Math.max(0.5, Math.min(5, pz));
+    else requestZoom();
     if (!on) {
       lastItems = [];
       dict = null;
@@ -3105,6 +3453,18 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
       return;
     }
     apply((payload && payload.items) || []);
+    requestZoom();
+  });
+
+  // 宿主回报的最新整页缩放倍数 → 重排右侧栏（卡片尺寸恒定，不随页面放大）
+  ipcRenderer.on('mb-wordbook-float-zoom', (_e, payload) => {
+    const nz = Number(payload && payload.zoom);
+    if (!Number.isFinite(nz) || nz <= 0.1) return;
+    const next = Math.max(0.5, Math.min(5, nz));
+    if (Math.abs(next - zoomFactor) > 0.001) {
+      zoomFactor = next;
+      scheduleLayout();
+    }
   });
 
   // PDF：宿主下发可能早于文本层构建完成，全部页建完后重扫一次
@@ -3116,4 +3476,3 @@ ipcRenderer.on('mb-anno-collect-rects', (_e, payload) => {
     });
   } catch (_) { /* ignore */ }
 })();
-

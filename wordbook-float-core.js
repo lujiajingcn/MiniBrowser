@@ -112,11 +112,95 @@ function wbfFindMatches(text, dict) {
   return out;
 }
 
+/**
+ * 计算右侧释义栏（文档右侧空白处的竖排卡片列）的几何位置。
+ *
+ * 卡片列总是右对齐贴着视口右缘（扣掉滚动条宽度后的 clientWidth）：
+ *  - 正文右边界到视口右缘之间的留白够宽（>= minWidth + 两侧 margin）时，
+ *    栏宽取留白宽度、封顶 maxWidth —— 卡片完全落在右侧空白处，不盖正文；
+ *  - 留白不够（放大阅读、窄窗口、正文铺满整宽）时退化为贴右缘的窄浮栏
+ *    （宽 min(260, maxWidth)），宁可略压到正文边缘也不让卡片甩到中间；
+ *  - 顶部 topInset / 底部 bottomInset 避开 PDF 工具栏与宿主右下角状态胶囊。
+ *
+ * @param {{viewportWidth:number, viewportHeight:number, contentRight:number,
+ *   topInset?:number, bottomInset?:number, margin?:number, minWidth?:number,
+ *   maxWidth?:number, gap?:number}} opts
+ * @returns {{x:number, width:number, top:number, bottom:number, gap:number, inMargin:boolean}}
+ */
+function wbfPlanColumn(opts) {
+  const o = opts || {};
+  const vw = Math.max(0, Number(o.viewportWidth) || 0);
+  const vh = Math.max(0, Number(o.viewportHeight) || 0);
+  const margin = o.margin == null ? 8 : Math.max(0, Number(o.margin) || 0);
+  const minWidth = o.minWidth == null ? 160 : Math.max(40, Number(o.minWidth) || 0);
+  const maxWidth = o.maxWidth == null ? 300 : Math.max(minWidth, Number(o.maxWidth) || 0);
+  const gap = o.gap == null ? 6 : Math.max(0, Number(o.gap) || 0);
+  const top = Math.max(0, Number(o.topInset) || 0);
+  const bottom = Math.max(top, vh - Math.max(0, Number(o.bottomInset) || 0));
+  let contentRight = Number(o.contentRight);
+  if (!Number.isFinite(contentRight) || contentRight <= 0) contentRight = vw;
+  contentRight = Math.min(contentRight, vw);
+  const blank = vw - contentRight;
+  let width = 0;
+  let inMargin = false;
+  if (blank >= minWidth + margin * 2) {
+    width = Math.min(maxWidth, Math.floor(blank - margin * 2));
+    inMargin = true;
+  } else {
+    // 右侧没有足够留白：贴右缘的浮栏，宽度尽量小以减少遮挡
+    width = Math.min(maxWidth, Math.floor(vw - margin * 2), 260);
+  }
+  width = Math.max(1, width);
+  const x = Math.max(margin, vw - margin - width);
+  return { x: x, width: width, top: top, bottom: bottom, gap: gap, inMargin: inMargin };
+}
+
+/**
+ * 把释义卡排进右侧竖栏：按对应单词的纵向锚点排序，逐张向下摆放，
+ * 锚点太密放不下时顺延到上一张下方 + gap —— 卡片之间永不重叠。
+ * 同一个词（key 相同）只保留最靠上的一处，避免同一屏出现多张重复卡；
+ * 超出底边的卡片丢弃（调用方据此隐藏，不硬挤成重叠）。
+ *
+ * @param {Array<{key:string, anchorY:number, height:number}>} cards
+ * @param {{top:number, bottom:number, gap?:number}} opts
+ * @returns {{placed:Array<{key:string, y:number, height:number}>, dropped:number}}
+ */
+function wbfStackCards(cards, opts) {
+  const o = opts || {};
+  const top = Number(o.top) || 0;
+  const bottom = Number.isFinite(Number(o.bottom)) ? Number(o.bottom) : Infinity;
+  const gap = o.gap == null ? 6 : Math.max(0, Number(o.gap) || 0);
+  const list = Array.isArray(cards) ? cards.filter((c) => c && typeof c === 'object') : [];
+  const sorted = list.slice().sort((a, b) => {
+    const ay = Number.isFinite(Number(a.anchorY)) ? Number(a.anchorY) : top;
+    const by = Number.isFinite(Number(b.anchorY)) ? Number(b.anchorY) : top;
+    return ay - by;
+  });
+  const placed = [];
+  const seen = new Set();
+  let cursor = top;
+  let dropped = 0;
+  for (const c of sorted) {
+    const key = String(c.key == null ? '' : c.key);
+    if (!key || seen.has(key)) { dropped++; continue; }
+    seen.add(key);
+    const h = Math.max(0, Number(c.height) || 0);
+    const anchor = Number.isFinite(Number(c.anchorY)) ? Number(c.anchorY) : top;
+    let y = Math.max(top, Math.min(anchor, bottom - h));
+    y = Math.max(y, cursor);
+    if (y + h > bottom + 0.5) { dropped++; continue; }
+    placed.push({ key: key, y: Math.round(y), height: h });
+    cursor = y + h + gap;
+  }
+  return { placed: placed, dropped: dropped };
+}
 module.exports = {
   WBF_MAX_WORD_LEN,
   WBF_MAX_MATCHES,
   WBF_MAX_SCAN_CHARS,
   wbfNormKey,
   wbfBuildDict,
-  wbfFindMatches
+  wbfFindMatches,
+  wbfPlanColumn,
+  wbfStackCards
 };

@@ -86,12 +86,13 @@ function writeFixtures() {
   fs.writeFileSync(HOST_HTML, [
     '<!doctype html><html><head><meta charset="utf-8"><title>wordbook-float diag</title>',
     '<style>body{margin:0}.toolbar{display:flex;height:56px}.extra-buttons{display:flex;gap:4px}',
-    'webview{position:absolute;left:0;top:60px;width:900px;height:620px}',
+    '#webview-container{position:absolute;left:0;right:0;top:60px;bottom:0}',
+    '#webview-container webview{position:absolute;left:0;top:0;width:100%;height:100%;border:0}',
     'webview:not(.active){display:none}</style></head><body>',
     '<div class="toolbar"><div class="extra-buttons">',
     '<button id="text-clips" title="文字收藏">文字收藏</button>',
     '</div></div>',
-    '<webview id="doc" class="active" preload="' + preloadUrl + '" src="' + pathToFileURL(DOC_TXT).href + '"></webview>',
+    '<div id="webview-container" class="webview-container"><webview id="doc" class="active" preload="' + preloadUrl + '" src="' + pathToFileURL(DOC_TXT).href + '"></webview></div>',
     '</body></html>'
   ].join('\n'), 'utf8');
 }
@@ -151,6 +152,22 @@ function jsTipDetail() {
     'inVw:r.left>=-1&&r.top>=-1&&r.left<=vw+1&&r.top<=vh+1,pointerEvents:cs.pointerEvents};});' +
     'return JSON.stringify({vw:vw,vh:vh,tips:tips});})()';
 }
+// 宿主侧：右侧释义栏（预留列）与卡片信息
+function jsHostDock() {
+  return '(function(){' +
+    'var vw=window.innerWidth,vh=window.innerHeight;' +
+    'var dock=document.getElementById("mb-wordbook-float-dock");' +
+    'var dr=dock?dock.getBoundingClientRect():null;' +
+    'var cont=document.getElementById("webview-container");var cr=cont?cont.getBoundingClientRect():null;' +
+    'var cards=Array.prototype.map.call(document.querySelectorAll(".mb-wbf-dock-card"),function(t){' +
+    'var r=t.getBoundingClientRect();var cs=getComputedStyle(t);' +
+    'return {text:t.textContent,left:r.left,top:r.top,w:r.width,h:r.height,right:r.right,bottom:r.bottom,' +
+    'display:cs.display,pointerEvents:cs.pointerEvents};});' +
+    'return JSON.stringify({vw:vw,vh:vh,dockOpen:!!(dock&&dock.classList.contains("open")),' +
+    'dockLeft:dr?dr.left:0,dockRight:dr?dr.right:0,dockTop:dr?dr.top:0,' +
+    'contRight:cr?cr.right:0,bodyClass:document.body.classList.contains("mb-wbf-dock-open"),' +
+    'cards:cards});})()';
+}
 
 app.whenReady().then(async () => {
   let win = null;
@@ -205,22 +222,37 @@ app.whenReady().then(async () => {
       check('包裹不改变正文 textContent', afterOn.text === before.text,
         { same: afterOn.text === before.text });
 
-      // ④ 悬浮释义卡：可见、含单词与释义、有尺寸、在视口内、不拦截点击
+      // ④ 右侧释义栏（宿主在文档右边预留的一列）：卡片可见、含单词与释义、不盖正文
       const tipDetail = await evalGuest(docGuest, jsTipDetail());
       const tips = (tipDetail && tipDetail.tips) || [];
-      const visibleTips = tips.filter((t) => t.display !== 'none');
-      check('视口内标记出现悬浮释义卡', visibleTips.length > 0, { total: tips.length, visible: visibleTips.length });
+      const visibleGuestTips = tips.filter((t) => t.display !== 'none');
+      check('文档视口内不再画浮卡（不遮挡正文）', visibleGuestTips.length === 0,
+        { guestTips: tips.length, visible: visibleGuestTips.length });
+      const hostDock = JSON.parse(await win.webContents.executeJavaScript(jsHostDock())) || {};
+      const visibleTips = (hostDock.cards || []).filter((t) => t.display !== 'none');
+      check('右侧释义栏开启并为文档让出右侧一列',
+        hostDock.dockOpen === true && hostDock.bodyClass === true && hostDock.contRight <= hostDock.dockLeft + 1,
+        { dockOpen: hostDock.dockOpen, contRight: Math.round(hostDock.contRight), dockLeft: Math.round(hostDock.dockLeft) });
+      check('右侧释义栏出现释义卡', visibleTips.length > 0, { visible: visibleTips.length });
       const allHaveWord = visibleTips.every((t) => SEED_WORDS.some((w) => String(t.text).indexOf(w.word) >= 0));
       const allHaveTrans = visibleTips.every((t) => SEED_WORDS.some((w) => String(t.text).indexOf(w.translation) >= 0));
-      check('浮卡含收藏单词与释义', allHaveWord && allHaveTrans,
+      check('释义卡含收藏单词与释义', allHaveWord && allHaveTrans,
         visibleTips.slice(0, 2).map((t) => t.text));
       const allSized = visibleTips.every((t) => t.w > 0 && t.h > 0);
-      const allInVw = visibleTips.every((t) => t.inVw);
-      check('浮卡有尺寸且在视口内', allSized && allInVw,
-        visibleTips.slice(0, 2).map((t) => ({ w: t.w, h: t.h, left: Math.round(t.left), top: Math.round(t.top) })));
+      const allInDock = visibleTips.every((t) => t.left >= hostDock.dockLeft - 1 && t.right <= hostDock.dockRight + 1 &&
+        t.top >= hostDock.dockTop - 1 && t.bottom <= hostDock.vh + 1);
+      check('释义卡有尺寸且落在右侧栏内', allSized && allInDock,
+        visibleTips.slice(0, 2).map((t) => ({ w: Math.round(t.w), h: Math.round(t.h), left: Math.round(t.left), top: Math.round(t.top) })));
       const allPass = visibleTips.every((t) => t.pointerEvents === 'none');
-      check('浮卡 pointer-events:none（不拦截阅读/划词）', allPass,
+      check('释义卡 pointer-events:none（不拦截阅读/划词）', allPass,
         visibleTips.slice(0, 1).map((t) => t.pointerEvents));
+      const sortedTips = visibleTips.slice().sort((a, b) => a.top - b.top);
+      const noOverlap = sortedTips.every((t, i) => i === 0 || t.top >= sortedTips[i - 1].top + sortedTips[i - 1].h - 0.5);
+      check('释义卡纵向错开互不重叠', noOverlap,
+        sortedTips.map((t) => ({ left: Math.round(t.left), top: Math.round(t.top), h: Math.round(t.h) })));
+      const workTips = visibleTips.filter((t) => /^work\b/i.test(String(t.text)));
+      check('同一单词同屏只显示一张释义卡', workTips.length === 1 && visibleTips.length === 3,
+        { visible: visibleTips.length, workTips: workTips.length, texts: visibleTips.map((t) => String(t.text).slice(0, 20)) });
 
       // ⑤ 宿主收到统计，按钮标题带命中数、呈按下态
       const hostState = JSON.parse(await win.webContents.executeJavaScript([
@@ -249,6 +281,10 @@ app.whenReady().then(async () => {
       check('关闭后标记与浮卡全部清除', afterOff.marks === 0 && afterOff.tips === 0,
         { marks: afterOff.marks, tips: afterOff.tips });
       check('关闭后正文还原（与开启前一致）', afterOff.text === before.text, { same: afterOff.text === before.text });
+      const hostOff = JSON.parse(await win.webContents.executeJavaScript(jsHostDock())) || {};
+      check('关闭后右侧释义栏隐藏并释放预留空间',
+        hostOff.dockOpen === false && hostOff.bodyClass === false && (hostOff.cards || []).length === 0,
+        { dockOpen: hostOff.dockOpen, bodyClass: hostOff.bodyClass, cards: (hostOff.cards || []).length });
 
       // ⑦ 再次打开 → 重新铺上（幂等，不叠加）
       await win.webContents.executeJavaScript(
