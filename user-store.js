@@ -111,20 +111,46 @@ function removeStore(name) {
   }
 }
 
+/** 界面设置被某个窗口改写后，广播给其它窗口刷新内存缓存（避免旧值写回覆盖）。 */
+function notifyStoreChanged(name, senderWc) {
+  if (name !== 'uiSettings') return;
+  try {
+    const { BrowserWindow } = require('electron');
+    if (!BrowserWindow || typeof BrowserWindow.getAllWindows !== 'function') return;
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (!w || w.isDestroyed() || !w.webContents || w.webContents.isDestroyed()) continue;
+      if (senderWc && w.webContents.id === senderWc.id) continue;
+      try { w.webContents.send('mb-user-store-changed', { name }); } catch (_) { /* ignore */ }
+    }
+  } catch (_) { /* 单测等非窗口环境忽略 */ }
+}
+
 function setupUserStoreIpc() {
   // 同步通道供渲染层启动时读取（主题需在首帧前套用）、beforeunload 时落盘。
   ipcMain.on('mb-user-store-get-sync', (event, name) => {
     event.returnValue = readStore(name);
   });
   ipcMain.on('mb-user-store-set-sync', (event, name, data) => {
-    event.returnValue = writeStore(name, data);
+    const r = writeStore(name, data);
+    if (r && r.ok) notifyStoreChanged(name, event.sender);
+    event.returnValue = r;
   });
   ipcMain.on('mb-user-store-remove-sync', (event, name) => {
-    event.returnValue = removeStore(name);
+    const r = removeStore(name);
+    if (r && r.ok) notifyStoreChanged(name, event.sender);
+    event.returnValue = r;
   });
   ipcMain.handle('mb-user-store-get', (_e, name) => readStore(name));
-  ipcMain.handle('mb-user-store-set', (_e, name, data) => writeStore(name, data));
-  ipcMain.handle('mb-user-store-remove', (_e, name) => removeStore(name));
+  ipcMain.handle('mb-user-store-set', (e, name, data) => {
+    const r = writeStore(name, data);
+    if (r && r.ok) notifyStoreChanged(name, e.sender);
+    return r;
+  });
+  ipcMain.handle('mb-user-store-remove', (e, name) => {
+    const r = removeStore(name);
+    if (r && r.ok) notifyStoreChanged(name, e.sender);
+    return r;
+  });
 }
 
 module.exports = {

@@ -24,38 +24,14 @@ const { ipcMain, webContents, BrowserWindow, app, desktopCapturer } = require('e
 
 const core = require('./video-fallback-core');
 const inject = require('./video-capture-inject');
-const { getSetting } = require('./settings-store');
-const { ffmpegCandidates, escapeConcatPath } = require('./video-ffmpeg');
+const { getDownloadDir } = require('./settings-store');
+const { findFfmpeg } = require('./ffmpeg-locate');
+const { escapeConcatPath } = require('./video-ffmpeg');
 const { uniquePath } = require('./downloads');
 
 const sessions = new Map(); // sessionId -> 捕获会话
 let pollTimer = null;
 let recorder = null; // 当前录屏会话
-
-function findFfmpeg() {
-  const isFile = (p) => {
-    try { return !!p && fs.existsSync(p) && fs.statSync(p).isFile(); } catch (_) { return false; }
-  };
-  const list = [];
-  try {
-    const configured = getSetting('ffmpegPath');
-    if (configured) list.push(configured);
-  } catch (_) {}
-  if (process.env && process.env.MB_FFMPEG) list.push(process.env.MB_FFMPEG);
-  try {
-    const p = require('ffmpeg-static');
-    if (p) list.push(p);
-  } catch (_) {}
-  ffmpegCandidates(process.platform).forEach((p) => list.push(p));
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] !== 'ffmpeg' && isFile(list[i])) return list[i];
-  }
-  return 'ffmpeg';
-}
-
-function downloadDir() {
-  try { return getSetting('downloadDir') || app.getPath('downloads'); } catch (_) { return os.homedir(); }
-}
 
 function push(win, payload) {
   if (win && win.webContents && !win.isDestroyed()) {
@@ -195,7 +171,7 @@ async function finishCapture(event, payload) {
   const plan = core.planFragmentMerge(buffers);
   const merged = core.concatFragments(buffers);
 
-  const dir = downloadDir();
+  const dir = getDownloadDir();
   try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
   const outName = String(rec.title || 'video').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 80) || 'video';
   const savePath = uniquePath(dir, (outName || 'video') + '.mp4');
@@ -406,7 +382,7 @@ async function stopRecording(event, payload) {
     return { ok: false, error: '生成帧列表失败：' + (e && e.message) };
   }
 
-  const dir = downloadDir();
+  const dir = getDownloadDir();
   try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
   const outName = String(rec.title || 'recording').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80) || 'recording';
   const savePath = uniquePath(dir, outName + '-录屏.mp4');
@@ -467,7 +443,7 @@ async function saveRecording(event, payload) {
     const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || []);
     if (!buf.length) return { ok: false, error: '录屏数据为空' };
 
-    const dir = downloadDir();
+    const dir = getDownloadDir();
     try { fs.mkdirSync(dir, { recursive: true }); } catch (_) {}
     const base = String(p.title || 'recording')
       .replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 80) || 'recording';

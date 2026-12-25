@@ -197,16 +197,6 @@ function onMouseMove(e) {
  */
 const ERASER_FLAG_ATTR = 'data-mb-eraser';
 
-/** 当前橡皮擦是否处于激活状态（供 webview-preload 查询）。 */
-function isEraserActiveOnPage() {
-  try {
-    const el = document.documentElement;
-    return !!(el && el.getAttribute(ERASER_FLAG_ATTR) === '1');
-  } catch (_) {
-    return false;
-  }
-}
-
 // mousedown 已删除顶层元素后，浏览器仍可能在共同祖先上派发 click，
 // 按坐标再命中一次会连删下层元素（一次点击删掉多层）。用短时间窗抑制这次 click。
 let suppressClickUntil = 0;

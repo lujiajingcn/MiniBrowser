@@ -28,6 +28,7 @@ const { ipcMain, dialog, BrowserWindow } = require('electron');
 const { writeZip } = require('./zip-writer');
 const settingsStore = require('./settings-store');
 const userStore = require('./user-store');
+const { createPollScheduler } = require('./poll-scheduler');
 
 const INTERVAL_CHOICES = [1, 7, 30]; // 天
 const DEFAULT_INTERVAL_DAYS = 7;
@@ -35,9 +36,6 @@ const KEEP_BACKUPS = 10;
 const BACKUP_RE = /^MiniBrowser-backup-(\d{8})-(\d{6})(?:-(\d+))?\.zip$/;
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // 每小时检查一次是否到期
 const STARTUP_DELAY_MS = 8000; // 启动后稍等再检查，避免拖慢首屏
-
-let timer = null;
-let startupTimer = null;
 
 function normalizeIntervalDays(v) {
   const n = parseInt(v, 10);
@@ -99,7 +97,9 @@ function collectBackupEntries() {
   addFileIfExists(entries, 'bookmarks.json', path.join(ud, userStore.STORE_FILES.bookmarks));
   addFileIfExists(entries, 'history.json', path.join(ud, userStore.STORE_FILES.history));
   addFileIfExists(entries, 'ui-settings.json', path.join(ud, userStore.STORE_FILES.uiSettings));
-  addFileIfExists(entries, 'settings.json', path.join(ud, 'settings.json'));
+  // settings.json 由 settings-store 固定写到 app.getPath('userData')，不能用 userStore.getStoreDir()
+  // （后者在设置 MB_USER_STORE_DIR 时会分叉成不同目录，导致备份里丢 settings.json）。
+  addFileIfExists(entries, 'settings.json', settingsStore.settingsFile());
   return entries;
 }
 
@@ -226,18 +226,15 @@ function checkDue() {
   return performBackup();
 }
 
-function reschedule() {
-  if (timer) clearInterval(timer);
-  timer = setInterval(() => {
-    try { checkDue(); } catch (_) { /* 备份失败不影响主流程 */ }
-  }, CHECK_INTERVAL_MS);
-  if (timer && typeof timer.unref === 'function') timer.unref();
-  if (startupTimer) clearTimeout(startupTimer);
-  startupTimer = setTimeout(() => {
-    startupTimer = null;
-    try { checkDue(); } catch (_) { /* ignore */ }
-  }, STARTUP_DELAY_MS);
-  if (startupTimer && typeof startupTimer.unref === 'function') startupTimer.unref();
+const scheduler = createPollScheduler({
+  intervalMs: CHECK_INTERVAL_MS,
+  startupDelayMs: STARTUP_DELAY_MS,
+  run: checkDue
+});
+
+/** 重建定时检查。只有显式 { startup: true }（应用启动）才额外安排启动延迟检查。 */
+function reschedule(opts) {
+  scheduler.reschedule(opts);
 }
 
 function setBackupConfig(patch) {
@@ -281,7 +278,7 @@ function setupAutoBackup() {
     return { ok: true, dir: String(picked[0]) };
   });
   ipcMain.handle('mb-backup-run', () => performBackup());
-  reschedule();
+  reschedule({ startup: true });
 }
 
 module.exports = {

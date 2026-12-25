@@ -30,6 +30,7 @@ const BOOK = require('./book-index.js');
 const SUMMARY = require('./book-summary.js');
 const KB = require('./knowledge-base.js');
 const TOOLS = require('./agent-tools-core.js');
+const ARTIFACT_TOOLS_API = require('./artifact-tools.js');
 const LOCALFILE = require('./local-file.js');
 const { McpClient } = require('./agent-mcp-client.js');
 
@@ -806,8 +807,12 @@ function getMcpClient() {
   if (!mcpClient) {
     mcpClient = new McpClient((ev) => {
       // MCP 事件（就绪 / 通知）广播给所有打开的窗口，供设置面板显示状态。
+      // 保留原 ev.type（ready / notification），用 kind:'mcp' 与带 requestId 的对话事件区分，
+      // 渲染层 onAgentEvent 按 kind 识别（不再被 requestId 过滤掉）。
       for (const win of BrowserWindow.getAllWindows()) {
-        sendToRenderer(win, 'mb-agent-event', Object.assign({}, ev, { type: 'mcp' }));
+        if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) continue;
+        if (win.__mbSidebarCover) continue;
+        sendToRenderer(win, 'mb-agent-event', Object.assign({}, ev, { kind: 'mcp' }));
       }
     });
   }
@@ -857,10 +862,9 @@ function requestRendererContext(win, ctrl) {
     // 中止钩子：用户点「停止」时立即返回，而不是干等满 CONTEXT_TIMEOUT_MS
     // （与 requestApproval / requestRendererSearch 同口径；没有它，
     // read_current_page 执行中点停止要等 20 秒超时才生效）。
-    const onAbort = () => finish({
-      url: '', title: '', selection: '', pageText: '',
-      pageTextError: '已取消（用户点了停止）',
-    });
+    // 与 requestRendererSearch / requestRendererDocCommand / requestApproval 同口径：
+    // 中止时返回 error 字段，executeTool 据此返回 ok:false，不会把取消显示/记录成成功。
+    const onAbort = () => finish({ error: '已取消（用户点了停止）' });
     const timer = setTimeout(() => {
       // 渲染层整体卡死才会走到这里（正常繁忙由其内部竞速降级提前回传）。
       // 不再直接判工具失败：带上说明交给模型，让它提示用户而非直接放弃。
@@ -1036,21 +1040,6 @@ function requestApproval(ctrl, request, requestId) {
     timer = setTimeout(() => finish({ approved: false, reason: 'timeout' }), P.TOOL_APPROVAL_TIMEOUT_MS);
     emit(ctrl, Object.assign({}, request, { requestId }));
   });
-}
-
-/**
- * 这次工具调用是否还需要弹确认。
- * 统一授权：用户在本任务里允许过一次之后，本次任务后续需要确认的工具调用
- * 直接放行，连续执行，不再逐次打断。拒绝/超时/取消不会设置该标记。
- * write_file 同一文件的复用键作为兜底：即使没有 blanket 标记，同一文件
- * 分块写入也只需确认一次。
- */
-function toolCallNeedsApproval(ctrl, name, args) {
-  if (!P.toolNeedsApproval(name)) return false;
-  if (ctrl && ctrl.taskApproved) return false;
-  const key = P.reusableApprovalKey(name, args);
-  if (key && ctrl && ctrl.approvedToolKeys && ctrl.approvedToolKeys.has(key)) return false;
-  return true;
 }
 
 /** 记录本次任务已获用户允许：后续工具调用统一放行，并记录可复用的具体键。 */
@@ -1558,18 +1547,11 @@ function bookNotReadyText(status) {
 
 // ---------- 工具白名单执行 ----------
 
-/** 会生成文件的工具：只有它们的成功结果才在对话里列为「可查看产物」。 */
-const ARTIFACT_TOOLS = new Set(['write_file', 'edit_file', 'save_text_clip', 'capture_window', 'screenshot_tab', 'screenshot_element']);
+const ARTIFACT_TOOLS = ARTIFACT_TOOLS_API.ARTIFACT_TOOLS;
 
-/** 从工具结果里取产物路径（与 agent-artifacts.js 的字段口径保持一致）。 */
+/** 从工具结果里取产物路径（与 agent-panel.js / agent-artifacts.js 共用 artifact-tools.js 口径）。 */
 function artifactPathOf(name, result) {
-  if (!ARTIFACT_TOOLS.has(String(name || ''))) return '';
-  if (!result || typeof result !== 'object' || result.ok === false) return '';
-  for (const key of ['path', 'file', 'filePath', 'outputPath', 'savedPath']) {
-    const v = result[key];
-    if (typeof v === 'string' && v.trim()) return v.trim();
-  }
-  return '';
+  return ARTIFACT_TOOLS_API.artifactPathOf(name, result);
 }
 
 /**

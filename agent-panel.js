@@ -587,20 +587,15 @@
   }
 
   // ---------- 对话里的产物入口 ----------
-  // 只有「会生成文件」的工具结果才在对话里列为产物；口径与主进程 agent-core.js 一致。
-  const ARTIFACT_TOOLS = new Set(['write_file', 'edit_file', 'save_text_clip', 'capture_window', 'screenshot_tab', 'screenshot_element']);
-  const ARTIFACT_PATH_KEYS = ['path', 'file', 'filePath', 'outputPath', 'savedPath'];
+  // 只有「会生成文件」的工具结果才在对话里列为产物；名单与提取规则由 artifact-tools.js
+  // 统一提供（index.html 在本脚本之前加载，挂到 window.MBArtifactTools）。
+  const artifactToolsApi = (typeof window !== 'undefined' && window.MBArtifactTools) || null;
 
   function artifactPathOf(name, content) {
-    if (!ARTIFACT_TOOLS.has(String(name || ''))) return '';
+    if (!artifactToolsApi) return '';
     let result = null;
     try { result = JSON.parse(String(content || '')); } catch (_) { return ''; }
-    if (!result || typeof result !== 'object' || result.ok === false) return '';
-    for (const key of ARTIFACT_PATH_KEYS) {
-      const v = result[key];
-      if (typeof v === 'string' && v.trim()) return v.trim();
-    }
-    return '';
+    return artifactToolsApi.artifactPathOf(name, result);
   }
 
   function baseNameOf(p) {
@@ -1441,6 +1436,12 @@
   }
 
   function onAgentEvent(ev) {
+    // MCP 客户端事件（ready / notification）不带 requestId，按 kind 识别：
+    // 就绪时刷新 MCP 状态显示，然后直接返回，不再被下面的 requestId 过滤掉。
+    if (ev && ev.kind === 'mcp') {
+      if (ev.type === 'ready') refreshMcpStatus();
+      return;
+    }
     // 标题可能在回答完成后才总结出来，不绑定 requestId；收到就刷新历史列表。
     if (ev && ev.type === 'title') { refreshSessions(); return; }
     if (!ev || !ev.requestId || ev.requestId !== streamingId) return;

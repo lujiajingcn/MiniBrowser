@@ -26,7 +26,15 @@ const DEFAULTS = {
 let cache = null;
 
 function settingsFile() {
-  return path.join(app.getPath('userData'), 'settings.json');
+  try {
+    if (app && typeof app.getPath === 'function') {
+      return path.join(app.getPath('userData'), 'settings.json');
+    }
+  } catch (_) { /* 非 Electron 环境（单元测试）走下面的回退 */ }
+  // 仅当 Electron app 不可用时（纯 Node 单测）才回退到测试数据目录，
+  // 正式运行时永远以 app.getPath('userData') 为准（与 auto-backup 备份读取同一路径）。
+  const dir = process.env.MB_USER_STORE_DIR || process.env.MB_USER_DATA_DIR || process.cwd();
+  return path.join(path.resolve(dir), 'settings.json');
 }
 
 function load() {
@@ -60,6 +68,15 @@ function setSetting(key, value) {
   return s[key];
 }
 
+/** 下载目录解析（主进程下载/录制共用）：未配置时用系统下载目录，失败回退用户主目录。 */
+function getDownloadDir() {
+  try {
+    return getSetting('downloadDir') || app.getPath('downloads');
+  } catch (_) {
+    return require('node:os').homedir();
+  }
+}
+
 /**
  * 注册主进程设置的 IPC 通道（供设置面板读写）。
  *
@@ -82,4 +99,4 @@ function setupSettingsIpc() {
   });
 }
 
-module.exports = { getSetting, setSetting, getAllSettings, setupSettingsIpc };
+module.exports = { getSetting, setSetting, getAllSettings, setupSettingsIpc, settingsFile, getDownloadDir };

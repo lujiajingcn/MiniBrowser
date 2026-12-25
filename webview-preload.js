@@ -1338,10 +1338,6 @@ function emitNewWindow(url, details = {}) {
   });
 }
 
-function normalizeHref(href) {
-  return det.normalizeUrl(href, location.href);
-}
-
 // 从当前选区反查其所在链接的 URL。
 // 与 findAnchor(e.composedPath()) 的区别：findAnchor 看的是「右键落点」所在的 <a>；
 // 用户拖选一段文字时落点未必在链接上（比如从标题文字中间拖到末尾），

@@ -850,8 +850,10 @@ app.whenReady().then(() => {
   // 解决：切换前把浏览器主体截图到一个置顶的无边框遮罩窗口（位置 = 切换后
   // 浏览器主体的屏幕位置，前后不变），切换完成且主窗口已绘制新帧后再隐藏遮罩。
   // 展开时侧边栏出现在窗口左侧新区域，额外用一个遮罩显示新侧边栏的截图。
-  let sidebarCovers = null; // { page, side, ownerId }
-  let sidebarCoverState = null; // 当前正在遮罩的切换上下文
+  // 每个窗口各自持有一对遮罩窗口与一次切换的上下文（按 win.id 隔离）：
+  // 多窗口同时切换侧边栏时互不覆盖状态、互不隐藏对方遮罩。
+  const sidebarCoversByWin = new Map(); // winId -> { page, side, ownerId, ready }
+  const sidebarCoverStateByWin = new Map(); // winId -> 切换上下文
   let sidebarCoverTopTimer = null; // 切换瞬间持续保持遮罩在最上层（防止主窗口被系统抬起）
 
   function createSidebarCoverWindow() {
@@ -896,12 +898,23 @@ app.whenReady().then(() => {
     return cover;
   }
 
-  /** 把当前可见的遮罩窗口重新抬到最上层，并在切换后的短时间内持续保持。 */
+  /** 当前所有存活的遮罩窗口（各窗口各自的一对）。 */
+  function liveSidebarCovers() {
+    const list = [];
+    for (const covers of sidebarCoversByWin.values()) {
+      if (!covers) continue;
+      for (const c of [covers.page, covers.side]) {
+        if (c && !c.isDestroyed()) list.push(c);
+      }
+    }
+    return list;
+  }
+
+  /** 把所有可见的遮罩窗口重新抬到最上层，并在切换后的短时间内持续保持。 */
   function liftSidebarCovers(durationMs) {
     const lift = () => {
-      if (!sidebarCovers) return;
-      for (const c of [sidebarCovers.page, sidebarCovers.side]) {
-        if (c && !c.isDestroyed() && c.isVisible() && c.getOpacity() > 0) {
+      for (const c of liveSidebarCovers()) {
+        if (c.isVisible() && c.getOpacity() > 0) {
           try { c.moveTop(); } catch (_) { /* ignore */ }
         }
       }
@@ -914,7 +927,7 @@ app.whenReady().then(() => {
     const duration = durationMs === undefined ? 220 : durationMs;
     const started = Date.now();
     sidebarCoverTopTimer = setInterval(() => {
-      if (!sidebarCovers || Date.now() - started > duration) {
+      if (!sidebarCoversByWin.size || Date.now() - started > duration) {
         clearInterval(sidebarCoverTopTimer);
         sidebarCoverTopTimer = null;
         return;
@@ -923,19 +936,22 @@ app.whenReady().then(() => {
     }, 4);
   }
 
-  function destroySidebarCovers() {
-    if (sidebarCoverTopTimer) {
+  /** 只销毁指定窗口自己的遮罩窗口与切换上下文，不影响其它窗口。 */
+  function destroySidebarCovers(winId) {
+    const covers = sidebarCoversByWin.get(winId) || null;
+    sidebarCoversByWin.delete(winId);
+    sidebarCoverStateByWin.delete(winId);
+    if (covers) {
+      for (const c of [covers.page, covers.side]) {
+        if (c && !c.isDestroyed()) {
+          try { c.destroy(); } catch (_) { /* ignore */ }
+        }
+      }
+    }
+    if (!sidebarCoversByWin.size && sidebarCoverTopTimer) {
       clearInterval(sidebarCoverTopTimer);
       sidebarCoverTopTimer = null;
     }
-    if (!sidebarCovers) return;
-    for (const c of [sidebarCovers.page, sidebarCovers.side]) {
-      if (c && !c.isDestroyed()) {
-        try { c.destroy(); } catch (_) { /* ignore */ }
-      }
-    }
-    sidebarCovers = null;
-    sidebarCoverState = null;
   }
 
   /** 预热遮罩窗口：窗口保持「已显示但完全不透明（opacity=0）」状态，
@@ -956,19 +972,21 @@ app.whenReady().then(() => {
   }
 
   async function ensureSidebarCovers(win) {
-    if (sidebarCovers) {
-      const dead = [sidebarCovers.page, sidebarCovers.side].some((c) => !c || c.isDestroyed());
+    const winId = win.id;
+    let covers = sidebarCoversByWin.get(winId) || null;
+    if (covers) {
+      const dead = [covers.page, covers.side].some((c) => !c || c.isDestroyed());
       if (!dead) {
-        if (sidebarCovers.ready) { try { await sidebarCovers.ready; } catch (_) { /* ignore */ } }
-        return sidebarCovers;
+        if (covers.ready) { try { await covers.ready; } catch (_) { /* ignore */ } }
+        return covers;
       }
-      destroySidebarCovers();
+      destroySidebarCovers(winId);
     }
-    const ownerId = win.id;
     const page = createSidebarCoverWindow();
     const side = createSidebarCoverWindow();
-    sidebarCovers = { page, side, ownerId, ready: null };
-    sidebarCovers.ready = (async () => {
+    covers = { page, side, ownerId: winId, ready: null };
+    sidebarCoversByWin.set(winId, covers);
+    covers.ready = (async () => {
       try {
         await Promise.all([
           new Promise((resolve) => { page.webContents.once('did-finish-load', resolve);
@@ -982,11 +1000,11 @@ app.whenReady().then(() => {
     if (!win.__mbSidebarCoverHook) {
       win.__mbSidebarCoverHook = true;
       win.once('closed', () => {
-        if (sidebarCovers && sidebarCovers.ownerId === ownerId) destroySidebarCovers();
+        destroySidebarCovers(winId);
       });
     }
-    await sidebarCovers.ready;
-    return sidebarCovers;
+    await covers.ready;
+    return covers;
   }
 
   async function showSidebarCover(cover, image, rect, bgColor) {
@@ -1030,18 +1048,16 @@ app.whenReady().then(() => {
     return true;
   }
 
-  function hideSidebarCovers() {
-    if (sidebarCoverTopTimer) {
-      clearInterval(sidebarCoverTopTimer);
-      sidebarCoverTopTimer = null;
-    }
-    if (!sidebarCovers) return;
-    for (const c of [sidebarCovers.page, sidebarCovers.side]) {
+  /** 隐藏指定窗口自己的遮罩（只清该窗口的切换上下文并归零 opacity，不影响其它窗口）。 */
+  function hideSidebarCovers(winId) {
+    sidebarCoverStateByWin.delete(winId);
+    const covers = sidebarCoversByWin.get(winId) || null;
+    if (!covers) return;
+    for (const c of [covers.page, covers.side]) {
       if (c && !c.isDestroyed()) {
         try { c.setOpacity(0); } catch (_) { /* ignore */ }
       }
     }
-    sidebarCoverState = null;
   }
 
   async function prepareSidebarCover(event, payload) {
@@ -1065,7 +1081,8 @@ app.whenReady().then(() => {
     const rh = Math.min(Math.round(Number(payload.rect.height) || 0), content.height - ry);
     if (!(rw > 0 && rh > 0)) return { ok: false };
     const covers = await ensureSidebarCovers(win);
-    hideSidebarCovers();
+    if (win.isDestroyed()) return { ok: false };
+    hideSidebarCovers(win.id);
     let image = null;
     try {
       image = await win.webContents.capturePage({ x: rx, y: ry, width: rw, height: rh });
@@ -1080,7 +1097,7 @@ app.whenReady().then(() => {
       payload.bgColor
     );
     if (!shown) return { ok: false };
-    sidebarCoverState = {
+    sidebarCoverStateByWin.set(win.id, {
       winId: win.id,
       mode: payload.mode === 'expand' ? 'expand' : 'collapse',
       delta,
@@ -1088,14 +1105,14 @@ app.whenReady().then(() => {
       prevWidth: bounds.width,
       oldContent: content,
       bounds
-    };
+    });
     return { ok: true };
   }
 
   async function showSidebarPanelCover(event, payload) {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return { ok: false };
-    if (!sidebarCoverState || sidebarCoverState.winId !== win.id) return { ok: false };
+    if (!sidebarCoverStateByWin.has(win.id)) return { ok: false };
     if (!payload || !payload.rect) return { ok: false };
     const content = win.getContentBounds();
     const rx = Math.max(0, Math.round(Number(payload.rect.x) || 0));
@@ -1111,7 +1128,9 @@ app.whenReady().then(() => {
     }
     if (!image || image.isEmpty()) return { ok: false };
     const covers = await ensureSidebarCovers(win);
-    const st = sidebarCoverState;
+    if (win.isDestroyed()) return { ok: false };
+    const st = sidebarCoverStateByWin.get(win.id);
+    if (!st) return { ok: false };
     // 最终窗口内容区在屏幕上的位置（内容区相对窗口外框可能有偏移）
     const offsetX = st.oldContent.x - st.bounds.x;
     const offsetY = st.oldContent.y - st.bounds.y;
@@ -1131,7 +1150,11 @@ app.whenReady().then(() => {
 
   ipcMain.handle('mb-sidebar-cover-prepare', prepareSidebarCover);
   ipcMain.handle('mb-sidebar-cover-sidebar', showSidebarPanelCover);
-  ipcMain.handle('mb-sidebar-cover-hide', () => { hideSidebarCovers(); return true; });
+  ipcMain.handle('mb-sidebar-cover-hide', (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (win) hideSidebarCovers(win.id);
+    return true;
+  });
 
   // 切换侧边栏时调整窗口尺寸：delta 为侧边栏可见宽度的变化量（展开为正、收起为负）。
   // 窗口同步增/减 delta 宽并保持右边缘不动，尽量让网页区大小不变；
@@ -1151,7 +1174,7 @@ app.whenReady().then(() => {
       win.setBounds(next, false);
     }
     // 窗口移动/缩放后系统可能把主窗口抬到遮罩之上，持续把遮罩置顶一小段时间
-    if (sidebarCovers) liftSidebarCovers(220);
+    if (sidebarCoversByWin.size) liftSidebarCovers(220);
     // 返回前后宽度：渲染层用「宽度变化量」判断窗口 resize 是否已生效
     // （window.innerWidth 与 BrowserWindow bounds.width 可能相差边框宽度）
     return { bounds: next, prevWidth: bounds.width };

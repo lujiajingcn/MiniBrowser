@@ -2934,10 +2934,29 @@ function lockSidebarLayoutUntilAdjusted() {
   void document.body.offsetWidth;
 }
 
-function setSidebarCollapsed(collapsed, opts) {
+/** 当前窗口是否满足「带遮罩切换侧边栏」的条件（桌面正式窗口、非透明模式）。 */
+function sidebarCoverEligible() {
+  const api = window.electronAPI;
+  const hasSyncApi = !!(api &&
+    typeof api.canAdjustWindowForSidebarSync === 'function' &&
+    typeof api.adjustWindowForSidebarSync === 'function');
+  const canSyncAdjust = hasSyncApi && !!api.canAdjustWindowForSidebarSync();
+  const isTransparentMode = document.body.classList.contains('transparent') ||
+    document.body.classList.contains('full-transparent');
+  return !!(canSyncAdjust && !isTransparentMode && appMainEl && api &&
+    typeof api.sidebarCoverPrepare === 'function' &&
+    typeof api.sidebarCoverHide === 'function');
+}
+
+// 侧边栏展开/收起统一入口（锁定布局 → 更新外观 → 调整窗口 → 等宽度生效 → 释放锁定）：
+//  - 默认无遮罩（启动初始化、透明模式、遮罩准备失败回退）；
+//  - opts.cover 为 true 且满足条件时，先盖置顶遮罩再调整窗口，待主窗口绘制完新帧后撤掉，
+//    避免 Windows 上窗口移动/缩放瞬间露出旧画面造成「闪一下」。
+async function setSidebarCollapsed(collapsed, opts) {
+  const o = opts || {};
   const on = !!collapsed;
   const wasCollapsed = document.body.classList.contains('sidebar-collapsed');
-  const allowAdjust = !(opts && opts.adjustWindow === false);
+  const allowAdjust = o.adjustWindow !== false;
   const delta = wasCollapsed !== on
     ? sidebarVisibleWidth(on) - sidebarVisibleWidth(wasCollapsed)
     : 0;
@@ -2950,11 +2969,16 @@ function setSidebarCollapsed(collapsed, opts) {
   const canSyncAdjust = hasSyncApi && api.canAdjustWindowForSidebarSync();
   const wantAdjust = !!(allowAdjust && delta && api &&
     (hasSyncApi ? canSyncAdjust : typeof api.adjustWindowForSidebar === 'function'));
-  if (wantAdjust) {
-    lockSidebarLayoutUntilAdjusted();
-  }
-  updateSidebarUiState(on);
-  if (wantAdjust) {
+  const wantCover = !!(o.cover && wantAdjust && canSyncAdjust && appMainEl && api &&
+    typeof api.sidebarCoverPrepare === 'function' &&
+    typeof api.sidebarCoverHide === 'function');
+
+  if (!wantCover) {
+    if (wantAdjust) {
+      lockSidebarLayoutUntilAdjusted();
+    }
+    updateSidebarUiState(on);
+    if (!wantAdjust) return;
     sidebarAdjustPending++;
     const innerWBefore = window.innerWidth;
     const finish = (res) => {
@@ -2970,49 +2994,20 @@ function setSidebarCollapsed(collapsed, opts) {
       } catch (_) {
         res = null;
       }
-      finish(res).catch(() => {}).then(() => {
-        sidebarAdjustPending--;
-        releaseSidebarHoldWhenSettled();
-      });
+      await finish(res).catch(() => {});
     } else {
-      Promise.resolve()
+      await Promise.resolve()
         .then(() => api.adjustWindowForSidebar(delta))
         .catch(() => null)
         .then(finish)
-        .catch(() => {})
-        .then(() => {
-          sidebarAdjustPending--;
-          releaseSidebarHoldWhenSettled();
-        });
+        .catch(() => {});
     }
-  }
-}
-
-// 点击按钮切换侧边栏：先用置顶遮罩窗口盖住浏览器主体（以及展开时左侧新增的
-// 侧边栏区域），再同步调整窗口，待主窗口绘制完新帧后撤掉遮罩，避免系统在
-// 窗口移动/缩放瞬间显示旧画面造成「闪一下」。
-let sidebarToggleBusy = false;
-
-async function toggleSidebarByClick() {
-  if (sidebarToggleBusy) return;
-  const wasCollapsed = document.body.classList.contains('sidebar-collapsed');
-  const on = !wasCollapsed;
-  const delta = sidebarVisibleWidth(on) - sidebarVisibleWidth(wasCollapsed);
-  const api = window.electronAPI;
-  const hasSyncApi = !!(api &&
-    typeof api.canAdjustWindowForSidebarSync === 'function' &&
-    typeof api.adjustWindowForSidebarSync === 'function');
-  const canSyncAdjust = hasSyncApi && !!api.canAdjustWindowForSidebarSync();
-  const isTransparentMode = document.body.classList.contains('transparent') ||
-    document.body.classList.contains('full-transparent');
-  const canCover = !!(canSyncAdjust && delta && !isTransparentMode && appMainEl && api &&
-    typeof api.sidebarCoverPrepare === 'function' &&
-    typeof api.sidebarCoverHide === 'function');
-  if (!canCover) {
-    setSidebarCollapsed(on);
+    sidebarAdjustPending--;
+    releaseSidebarHoldWhenSettled();
     return;
   }
-  sidebarToggleBusy = true;
+
+  // ---- 带遮罩路径 ----
   let coverOpen = false;
   let locked = false;
   let pendingAdded = false;
@@ -3026,9 +3021,8 @@ async function toggleSidebarByClick() {
       bgColor
     });
     if (!prep || !prep.ok) {
-      sidebarToggleBusy = false;
-      setSidebarCollapsed(on);
-      return;
+      // 遮罩准备失败：退回无遮罩路径
+      return setSidebarCollapsed(on, Object.assign({}, o, { cover: false }));
     }
     coverOpen = true;
     lockSidebarLayoutUntilAdjusted();
@@ -3070,6 +3064,24 @@ async function toggleSidebarByClick() {
     }
     if (pendingAdded) sidebarAdjustPending = Math.max(0, sidebarAdjustPending - 1);
     if (locked) releaseSidebarHoldWhenSettled();
+  }
+}
+
+// 点击按钮切换侧边栏：与 setSidebarCollapsed 共用同一套实现，桌面窗口启用遮罩路径，
+// 透明模式等不满足遮罩条件时退回无遮罩路径。
+let sidebarToggleBusy = false;
+
+async function toggleSidebarByClick() {
+  if (sidebarToggleBusy) return;
+  const wasCollapsed = document.body.classList.contains('sidebar-collapsed');
+  const on = !wasCollapsed;
+  if (!sidebarCoverEligible()) {
+    setSidebarCollapsed(on);
+    return;
+  }
+  sidebarToggleBusy = true;
+  try {
+    await setSidebarCollapsed(on, { cover: true });
   } finally {
     sidebarToggleBusy = false;
   }
@@ -3096,7 +3108,8 @@ window.mbSidebar = {
   width: () => currentSidebarWidth,
   max: () => maxSidebarWidth(),
   setWidth: (w) => setSidebarWidth(w, false),
-  setCollapsed: (on) => setSidebarCollapsed(!!on)
+  // 与点击切换同一路径（满足条件时同样使用遮罩），避免外部调用与点击行为不一致
+  setCollapsed: (on) => setSidebarCollapsed(!!on, { cover: sidebarCoverEligible() })
 };
 
 (function initSidebar() {
@@ -5951,6 +5964,18 @@ function saveSettings() {
   }
 }
 
+/** 磁盘上的界面设置更新后（云端同步 / 其它窗口修改）刷新内存副本与界面。 */
+function reloadUiSettingsFromDisk() {
+  settings = getSettings();
+  applyTheme();
+  if (settingsPanel && !settingsPanel.classList.contains('hidden')) {
+    setHomeInput.value = settings.homeUrl;
+    setEngineSel.value = SEARCH_ENGINES[settings.searchEngine] ? settings.searchEngine : 'bing';
+    setRestoreChk.checked = !!settings.restoreSession;
+    setNewTabChk.checked = !!settings.openLinksInNewTab;
+  }
+}
+
 let settings = getSettings();
 
 function homeUrl() {
@@ -6019,10 +6044,13 @@ function openUrlFromPage(url, referrer = '') {
   }
 }
 
+// 浮层面板统一清单：showPanel 互斥与外部点击关闭共用同一份，避免两处名单漂移
+const FLOATING_PANELS = [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel];
+
 // 浮层面板互斥：打开一个时收起其它
 function showPanel(panel) {
-  [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel].forEach((p) => {
-    if (p !== panel) p.classList.add('hidden');
+  FLOATING_PANELS.forEach((p) => {
+    if (p && p !== panel) p.classList.add('hidden');
   });
   panel.classList.toggle('hidden');
 }
@@ -6030,10 +6058,10 @@ function showPanel(panel) {
 // 网页内容区（guest 进程）左键点击时收起浮层面板。
 // 外壳区域的点击由各面板自己的 document click 监听处理；
 // <webview> 内的点击不冒泡到外壳，只能由 webview-preload 经
-// mb-page-pointer-down 转发到这里。三个面板共用 showPanel 做互斥，
-// 关闭行为也应一致（都只是加 hidden，不需要额外清理）。
+// mb-page-pointer-down 转发到这里。所有浮层面板共用 showPanel / FLOATING_PANELS，
+// 关闭行为一致（都只是加 hidden，不需要额外清理）。
 function closePanelsOnOutsideClick() {
-  [settingsPanel, historyPanel, downloadsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel].forEach((p) => {
+  FLOATING_PANELS.forEach((p) => {
     if (p) p.classList.add('hidden');
   });
 }
@@ -6327,18 +6355,18 @@ if (window.electronAPI && window.electronAPI.onSyncApplied) {
       _historyCache = null;
       if (!historyPanel.classList.contains('hidden')) renderHistory();
     }
-    if (changed.indexOf('ui-settings') >= 0) {
-      settings = getSettings();
-      applyTheme();
-      if (settingsPanel && !settingsPanel.classList.contains('hidden')) {
-        setHomeInput.value = settings.homeUrl;
-        setEngineSel.value = SEARCH_ENGINES[settings.searchEngine] ? settings.searchEngine : 'bing';
-        setRestoreChk.checked = !!settings.restoreSession;
-        setNewTabChk.checked = !!settings.openLinksInNewTab;
-      }
-    }
+    if (changed.indexOf('ui-settings') >= 0) reloadUiSettingsFromDisk();
     if (changed.length) toast('已从云端同步更新 ' + changed.length + ' 项数据');
     loadSyncStatus();
+  });
+}
+
+// 其它窗口修改界面设置后主进程广播：刷新本窗口的内存 settings 与界面，
+// 避免本窗口之后保存时把旧配置写回覆盖新值。
+if (window.electronAPI && window.electronAPI.onUserStoreChanged) {
+  window.electronAPI.onUserStoreChanged((info) => {
+    if (!info || info.name !== 'uiSettings') return;
+    reloadUiSettingsFromDisk();
   });
 }
 

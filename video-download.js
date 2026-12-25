@@ -48,7 +48,8 @@ const { app, BrowserWindow, session, shell, ipcMain, net } = require('electron')
 const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
-const { getSetting } = require('./settings-store');
+const { getDownloadDir } = require('./settings-store');
+const { findFfmpeg } = require('./ffmpeg-locate');
 const { uniquePath } = require('./downloads');
 const vimeo = require('./video-vimeo');
 const kernelProxy = require('./video-proxy');
@@ -64,8 +65,7 @@ const {
   buildConcatArgs,
   buildConcatCopyArgs,
   withSegmentArgs,
-  resumePointFrom,
-  ffmpegCandidates
+  resumePointFrom
 } = require('./video-ffmpeg');
 const dash = require('./video-dash');
 
@@ -94,50 +94,6 @@ function trimOutputTail(args) {
  */
 const active = new Map();
 
-/**
- * 解析 ffmpeg 可执行文件路径，优先级：
- *   ① 设置项 ffmpegPath（userData/settings.json，可由用户自定义）
- *   ② 环境变量 MB_FFMPEG
- *   ③ ffmpeg-static（随 npm 安装，随应用分发）
- *   ④ 常见安装目录（Windows 含 D:\ffmpeg\ffmpeg.exe；类 Unix 含 /usr/local/bin 等）
- *   ⑤ 兜底 'ffmpeg'，交给 PATH 解析
- * 找不到时返回 'ffmpeg'，由 spawn 抛 ENOENT 并在下载面板给出明确提示（不崩溃）。
- */
-function findFfmpeg() {
-  const isFile = (p) => {
-    try {
-      return !!p && fs.existsSync(p) && fs.statSync(p).isFile();
-    } catch (_) {
-      return false;
-    }
-  };
-
-  const list = [];
-  // ① 显式配置（设置项）
-  try {
-    const configured = getSetting('ffmpegPath');
-    if (configured) list.push(configured);
-  } catch (_) {
-    /* settings 不可用时忽略 */
-  }
-  // ② 环境变量
-  if (process.env && process.env.MB_FFMPEG) list.push(process.env.MB_FFMPEG);
-  // ③ 随应用分发的 ffmpeg-static
-  try {
-    const p = require('ffmpeg-static');
-    if (p) list.push(p);
-  } catch (_) {
-    /* 未安装 ffmpeg-static */
-  }
-  // ④⑤ 常见安装目录 + PATH 兜底
-  ffmpegCandidates(process.platform).forEach((p) => list.push(p));
-
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] !== 'ffmpeg' && isFile(list[i])) return list[i];
-  }
-  return 'ffmpeg';
-}
-
 /** ffprobe 通常与 ffmpeg 同目录；找不到就退回 PATH 里的 'ffprobe'。 */
 function findFfprobe() {
   const ffmpeg = findFfmpeg();
@@ -151,10 +107,6 @@ function findFfprobe() {
   }
   if (process.env && process.env.MB_FFPROBE) return process.env.MB_FFPROBE;
   return 'ffprobe';
-}
-
-function downloadDir() {
-  return getSetting('downloadDir') || app.getPath('downloads');
 }
 
 function send(win, payload) {
@@ -548,7 +500,7 @@ async function startVideoDownload(event, descriptor) {
     return { ok: false, error: '该 DASH 流带加密（DRM），无法下载' };
   }
 
-  const dir = downloadDir();
+  const dir = getDownloadDir();
   try {
     fs.mkdirSync(dir, { recursive: true });
   } catch (_) {

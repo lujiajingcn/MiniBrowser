@@ -27,14 +27,13 @@ const path = require('node:path');
 const { ipcMain, app, safeStorage, shell, net, BrowserWindow } = require('electron');
 const userStore = require('./user-store');
 const core = require('./webdav-core');
+const { createPollScheduler } = require('./poll-scheduler');
 
 const SYNC_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟检查一次
 const STARTUP_DELAY_MS = 6000; // 启动后稍等再同步，避免拖慢首屏
 const REMOTE_DIRS = ['clips', 'annotations', 'progress'];
 
 let running = false;
-let timer = null;
-let startupTimer = null;
 
 // ---------------- 配置与状态文件 ----------------
 
@@ -259,7 +258,10 @@ async function syncJsonDataset(ds, ctx) {
     }
 
     if (!remoteExists || !core.sameJson(merged, remote)) {
-      const pr = await client.put(ds.remote, JSON.stringify(merged, null, 2), { ifMatch: etag });
+      // 首次创建用 If-None-Match: *（远端若已被另一设备并发创建则 412 → 重新 GET 合并）；
+      // 已存在的文件用 If-Match 做乐观并发控制。
+      const putOpts = remoteExists ? { ifMatch: etag } : { ifNoneMatch: '*' };
+      const pr = await client.put(ds.remote, JSON.stringify(merged, null, 2), putOpts);
       if (!pr.ok && pr.conflict) continue; // 远端被并发修改：重新 GET 后按同一 base 再合并
       if (!pr.ok) { errors.push(ds.label + '：' + pr.error); return; }
     }
@@ -303,7 +305,9 @@ async function syncOneDoc(dc, name, baseDoc, localInfo, remoteInfo, ctx) {
     }
 
     if (!remoteExists || !core.sameJson(merged, remoteDoc)) {
-      const pr = await ctx.client.put(remotePath, JSON.stringify(merged, null, 2), { ifMatch: etag });
+      // 首次创建用 If-None-Match: *，并发创建时返回 412 并重新拉取合并；已存在则用 If-Match。
+      const putOpts = remoteExists ? { ifMatch: etag } : { ifNoneMatch: '*' };
+      const pr = await ctx.client.put(remotePath, JSON.stringify(merged, null, 2), putOpts);
       if (!pr.ok && pr.conflict) {
         const rr = await ctx.client.get(remotePath);
         if (!rr.ok) return { error: dc.label + '：' + rr.error };
@@ -692,6 +696,15 @@ async function runSync(opts) {
   }
 }
 
+// 调度：启动后延迟首轮同步一次，之后每 10 分钟轮询；保存配置只重建轮询定时器，
+// 不再顺带安排“6 秒后同步”，避免改地址/密码时与手动「立即同步」抢跑。
+const scheduler = createPollScheduler({
+  intervalMs: SYNC_INTERVAL_MS,
+  startupDelayMs: STARTUP_DELAY_MS,
+  shouldRun: () => !!readConfigFile().enabled,
+  run: () => { runSync().catch(() => {}); }
+});
+
 // ---------------- 调度与 IPC ----------------
 
 function getStatus() {
@@ -740,40 +753,23 @@ function setConfig(patch) {
   const w = writeConfigFile(cfg);
   if (!w.ok) return Object.assign({}, getStatus(), { ok: false, error: w.error });
   reschedule();
-  // 仅「关闭 → 开启」时立即试同步一次；改地址/密码由用户点「立即同步」触发，避免与手动同步抢跑
+  // 仅「关闭 → 开启」时立即试同步一次；改地址/密码不再自动定时同步，
+  // 由用户点「立即同步」触发，避免与手动同步抢跑。
   if (cfg.enabled && !wasEnabled) {
     setTimeout(() => { runSync().catch(() => {}); }, 500);
   }
   return getStatus();
 }
 
-function reschedule() {
-  if (timer) clearInterval(timer);
-  timer = setInterval(() => {
-    try {
-      if (readConfigFile().enabled) runSync().catch(() => {});
-    } catch (_) { /* ignore */ }
-  }, SYNC_INTERVAL_MS);
-  if (timer && typeof timer.unref === 'function') timer.unref();
-
-  if (startupTimer) clearTimeout(startupTimer);
-  startupTimer = null;
-  if (readConfigFile().enabled) {
-    startupTimer = setTimeout(() => {
-      startupTimer = null;
-      try {
-        if (readConfigFile().enabled) runSync().catch(() => {});
-      } catch (_) { /* ignore */ }
-    }, STARTUP_DELAY_MS);
-    if (startupTimer && typeof startupTimer.unref === 'function') startupTimer.unref();
-  }
+function reschedule(opts) {
+  scheduler.reschedule(opts);
 }
 
 function setupWebdavSync() {
   ipcMain.handle('mb-sync-status', () => getStatus());
   ipcMain.handle('mb-sync-set', (_e, patch) => setConfig(patch));
   ipcMain.handle('mb-sync-run', () => runSync());
-  reschedule();
+  reschedule({ startup: true });
 }
 
 module.exports = {

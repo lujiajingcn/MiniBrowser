@@ -127,6 +127,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-set-sync', name, data) : { ok: false, disabled: true },
   userStoreRemoveSync: (name) =>
     SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-remove-sync', name) : { ok: false, disabled: true },
+  // 其它窗口修改了用户数据（目前仅界面设置）时主进程广播，渲染层刷新内存缓存避免被旧值覆盖
+  onUserStoreChanged: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-user-store-changed', listener);
+    return () => ipcRenderer.removeListener('mb-user-store-changed', listener);
+  },
   // 自动备份：状态 / 配置 / 选择目录 / 立即备份
   backupStatus: () => ipcRenderer.invoke('mb-backup-status'),
   backupSet: (patch) => ipcRenderer.invoke('mb-backup-set', patch),
@@ -384,259 +390,54 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.send('mb-agent-doc-command-response', { token, payload })
 });
 
+// 以下独立脚本按顺序注入宿主页面：不改 index.html / styles.css / renderer.js，
+// 由 preload 在页面主世界插入 <script>（通过 contextBridge 暴露的 electronAPI 访问 IPC）。
+// 顺序有依赖：guest-coords 最先（标注/词典/点读共用）；词典在点读之前；单词本在悬浮释义之前。
+function injectUiScript(id, src) {
+  try {
+    const add = () => {
+      if (!document || document.getElementById(id)) return;
+      const s = document.createElement('script');
+      s.id = id;
+      s.src = src;
+      s.async = false;
+      (document.body || document.documentElement).appendChild(s);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', add, { once: true });
+    } else {
+      add();
+    }
+  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
+}
+
 // guest 坐标换算层：先注入，供标注工具栏/词典卡/右键菜单/点读卡共用。
 // 页面被宿主放大（setZoomLevel）后，guest 的 CSS 像素与宿主像素不再 1:1，
 // 浮层若直接相加坐标会整体偏到左上角。
-(function injectGuestCoords() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-guest-coords-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-guest-coords-script';
-      s.src = 'guest-coords.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 本地文档 UI 判定层：先注入，供标注/索引/摘要/词典/进度共用。
-// 只有当前激活标签是本地文档时，这些伴读按钮和卡片才显示。
-(function injectLocalDocUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-local-doc-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-local-doc-ui-script';
-      s.src = 'local-doc-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 文档标注 UI 由独立脚本注入宿主页面。
-// 之所以不在 index.html 里加 <script>：工作树里该文件有他人进行中的改动，
-// 聚在 preload 里可以做到零侵入；script 元素由 preload 插入后在主世界执行，
-// 通过 contextBridge 暴露的 electronAPI 访问标注 IPC。
-(function injectAnnotationsUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-annotations-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-annotations-ui-script';
-      s.src = 'annotations-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 阅读进度 UI 同样独立注入：不改 index.html / styles.css / renderer.js，
-// 避免与工作树里他人进行中的改动冲突。
-(function injectReadingProgressUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-reading-progress-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-reading-progress-ui-script';
-      s.src = 'reading-progress-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 全文索引状态 UI 独立注入：打开本地 PDF 时显示后台索引的构建进度与就绪状态。
-(function injectBookIndexUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-book-index-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-book-index-ui-script';
-      s.src = 'book-index-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 摘要状态 UI 独立注入：打开本地 PDF 时显示后台摘要的构建进度与缓存就绪状态。
-(function injectBookSummaryUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-book-summary-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-book-summary-ui-script';
-      s.src = 'book-summary-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 划词翻译 UI 独立注入：选中文字时弹词典卡片，不改任何他人 WIP 文件。
-(function injectDictionaryUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-dictionary-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-dictionary-ui-script';
-      s.src = 'dictionary-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 点读 UI 独立注入：工具栏「点读」开关 + 单击单词查词并朗读，不改任何他人 WIP 文件。
-// 注入顺序在词典 UI 之后 —— 点读复用同一张词典卡片。
-(function injectPointReadUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-point-read-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-point-read-ui-script';
-      s.src = 'point-read-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 会话-文档归属 UI 独立注入：给历史会话补「某书笔记」徽标，不改 agent-panel.js。
-(function injectSessionDocUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-session-doc-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-session-doc-ui-script';
-      s.src = 'session-doc-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 个人知识库 UI 独立注入：工具栏入口 + 检索/标签/笔记面板，不改 index.html / styles.css / renderer.js。
-(function injectKnowledgeBaseUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-knowledge-base-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-knowledge-base-ui-script';
-      s.src = 'knowledge-base-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 单词本 UI 独立注入：工具栏入口 + 收藏单词列表/定位面板，不改 index.html / styles.css / renderer.js。
-(function injectWordbookUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-wordbook-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-wordbook-ui-script';
-      s.src = 'wordbook-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 单词本悬浮释义 UI 独立注入：工具栏「悬浮释义」开关 —— 本地文档里收藏的单词
-// 在原文对应词附近悬浮显示音标与释义，不改 index.html / styles.css / renderer.js。
-// 注入顺序在单词本 UI 之后 —— 两者共用同一份单词本数据（electronAPI.wordbookList）。
-(function injectWordbookFloatUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-wordbook-float-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-wordbook-float-ui-script';
-      s.src = 'wordbook-float-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
-
-// 执行产物面板独立注入：在智能体侧边栏内、对话右侧加一栏产物列表/预览，不改 agent-panel.js / styles.css。
-(function injectAgentArtifactsUI() {
-  try {
-    const add = () => {
-      if (!document || document.getElementById('mb-agent-artifacts-ui-script')) return;
-      const s = document.createElement('script');
-      s.id = 'mb-agent-artifacts-ui-script';
-      s.src = 'agent-artifacts-ui.js';
-      s.async = false;
-      (document.body || document.documentElement).appendChild(s);
-    };
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', add, { once: true });
-    } else {
-      add();
-    }
-  } catch (_) { /* 注入失败不影响浏览器主流程 */ }
-})();
+injectUiScript('mb-guest-coords-script', 'guest-coords.js');
+// 本地文档 UI 判定层：供标注/索引/摘要/词典/进度共用。
+injectUiScript('mb-local-doc-ui-script', 'local-doc-ui.js');
+// 文档标注 UI。
+injectUiScript('mb-annotations-ui-script', 'annotations-ui.js');
+// 阅读进度 UI。
+injectUiScript('mb-reading-progress-ui-script', 'reading-progress-ui.js');
+// 全文索引状态 UI：打开本地 PDF 时显示后台索引的构建进度与就绪状态。
+injectUiScript('mb-book-index-ui-script', 'book-index-ui.js');
+// 摘要状态 UI：打开本地 PDF 时显示后台摘要的构建进度与缓存就绪状态。
+injectUiScript('mb-book-summary-ui-script', 'book-summary-ui.js');
+// 划词翻译 UI：选中文字时弹词典卡片。
+injectUiScript('mb-dictionary-ui-script', 'dictionary-ui.js');
+// 点读 UI：工具栏「点读」开关 + 单击单词查词并朗读。
+// 必须在词典 UI 之后 —— 点读复用同一张词典卡片。
+injectUiScript('mb-point-read-ui-script', 'point-read-ui.js');
+// 会话-文档归属 UI：给历史会话补「某书笔记」徽标。
+injectUiScript('mb-session-doc-ui-script', 'session-doc-ui.js');
+// 个人知识库 UI：工具栏入口 + 检索/标签/笔记面板。
+injectUiScript('mb-knowledge-base-ui-script', 'knowledge-base-ui.js');
+// 单词本 UI：工具栏入口 + 收藏单词列表/定位面板。
+injectUiScript('mb-wordbook-ui-script', 'wordbook-ui.js');
+// 单词本悬浮释义 UI：本地文档里收藏的单词在原文对应词附近悬浮显示音标与释义。
+// 必须在单词本 UI 之后 —— 两者共用同一份单词本数据（electronAPI.wordbookList）。
+injectUiScript('mb-wordbook-float-ui-script', 'wordbook-float-ui.js');
+// 执行产物面板：在智能体侧边栏内、对话右侧加一栏产物列表/预览。
+injectUiScript('mb-agent-artifacts-ui-script', 'agent-artifacts-ui.js');
