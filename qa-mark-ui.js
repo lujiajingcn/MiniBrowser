@@ -15,7 +15,9 @@
  *
  * 约束（与 annotations-ui 同约定）：
  *  - 无 Node 能力，只经 window.electronAPI / window.MbLocalDocUI 访问宿主能力
- *  - 只服务当前激活的本地文档标签；PDF 等文本层全部就绪（mb-anno-text-ready）后再下发
+ *  - 只服务当前激活的本地文档标签
+ *  - PDF 不等全书文本层建完（书级 PDF 全量要数分钟）：页面一就绪就尝试下发，
+ *    未命中的标记在 mb-anno-text-progress（逐页建好）到达时重试，直到全部落地
  *  - 不改 index.html / styles.css / renderer.js，样式与 DOM 全内联
  */
 (function () {
@@ -35,7 +37,10 @@
   let currentKey = '';         // 对应的文档 docKey
   let currentMarkers = [];     // 最近一次取到的 markers
   let loadSeq = 0;             // 请求序号：并发/切文档时丢弃过期响应
-  const pdfTextReady = new WeakMap(); // wv -> 已就绪的 docKey（PDF 文本层建齐信号）
+  // 最近一次下发/回报的应用结果：{ wv, total, applied, failed }。
+  // failed > 0 表示还有标记没在文本层里找到（PDF 目标页文本层还没建），
+  // 等 mb-anno-text-progress 逐页建好时再重试。
+  let lastApply = { wv: null, total: 0, applied: 0, failed: 0 };
   const boundWvs = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
 
   function isWebview(wv) {
@@ -74,28 +79,13 @@
     return !document.querySelector('webview.active');
   }
 
-  function isPdfViewUrl(url) {
-    if (typeof LD.isPdfViewUrl === 'function') return !!LD.isPdfViewUrl(url);
-    return /^mb-view:\/\/pdf\//i.test(String(url || ''));
-  }
-
-  function markPdfTextReady(wv) {
-    if (!wv) return;
-    const key = docKeyOf(safeUrl(wv));
-    if (key) pdfTextReady.set(wv, key);
-  }
-
-  /** 文档是否可安全铺标记：PDF 需等全部页文本层建齐，其余本地文档照旧。 */
-  function isDocReady(wv) {
-    const url = safeUrl(wv);
-    if (!isPdfViewUrl(url)) return true;
-    const key = docKeyOf(url);
-    return !!key && pdfTextReady.get(wv) === key;
-  }
-
   function pushMarkers(wv, markers) {
     if (!wv) return;
-    try { wv.send(APPLY_CHANNEL, { markers: markers || [] }); } catch (_) { /* ignore */ }
+    const list = markers || [];
+    // 下发即视作「还没落地完」：等 guest 回报 mb-qa-applied 再更新；
+    // 期间若收到 mb-anno-text-progress（PDF 逐页建好）会继续重试。
+    lastApply = { wv, total: list.length, applied: 0, failed: list.length };
+    try { wv.send(APPLY_CHANNEL, { markers: list }); } catch (_) { /* ignore */ }
   }
 
   async function loadAndApply(wv) {
@@ -119,8 +109,8 @@
     // 等待期间切到了别的文档/网页：丢弃这份过期结果。
     if (!isActiveDocWv(wv)) return;
     currentMarkers = markers;
-    // PDF 文本层未齐：等 mb-anno-text-ready 到达后由事件重新触发下发。
-    if (!isDocReady(wv)) return;
+    // PDF 不等全书文本层建齐：先下发一次（当前页/邻近页通常已建，多数标记
+    // 立刻落地）；还没找到原文的标记等 mb-anno-text-progress 逐页建好时重试。
     pushMarkers(wv, markers);
   }
 
@@ -153,9 +143,16 @@
     const ch = e && e.channel;
     const payload = (e && e.args && e.args[0]) || {};
     if (ch === 'mb-anno-text-ready') {
-      // PDF 文本层全部建齐（宿主侧标注/标记共用这个信号）。
-      markPdfTextReady(wv);
+      // PDF 文本层全部建齐（宿主侧标注/标记共用这个信号）：再铺一次兜底。
       if (isActiveDocWv(wv)) loadAndApply(wv);
+      return;
+    }
+    if (ch === 'mb-anno-text-progress') {
+      // PDF 文本层逐页建好：上一轮还有没落地的标记就再试一次（大书全量
+      // 文本层要数分钟，不能等 mb-anno-text-ready 才显示问答标记）。
+      if (!isActiveDocWv(wv)) return;
+      if (lastApply.wv === wv && lastApply.failed === 0) return;
+      scheduleRefresh();
       return;
     }
     if (ch === 'mb-qa-click') {
@@ -163,7 +160,13 @@
       return;
     }
     if (ch === 'mb-qa-applied') {
-      // 渲染完成：诊断可经 window.mbQaMarks 观察，不打扰用户。
+      // 渲染结果：记下还有多少条没找到原文（未命中项等文本层继续建再重试）。
+      lastApply = {
+        wv,
+        total: Number(payload.total) || 0,
+        applied: Number(payload.applied) || 0,
+        failed: Number(payload.failed) || 0
+      };
       return;
     }
   }
@@ -173,9 +176,8 @@
     if (boundWvs && boundWvs.has(wv)) return;
     if (boundWvs) boundWvs.add(wv);
     wv.addEventListener('ipc-message', (e) => onGuestMessage(wv, e));
-    // 主框架导航 = 换文档或重载：文本层重来，就绪标记作废，重新取标记。
+    // 主框架导航 = 换文档或重载：重新取标记并下发。
     wv.addEventListener('did-navigate', () => {
-      pdfTextReady.delete(wv);
       if (isActiveDocWv(wv)) loadAndApply(wv);
     });
     wv.addEventListener('did-navigate-in-page', () => {

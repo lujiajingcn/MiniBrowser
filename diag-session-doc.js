@@ -24,6 +24,7 @@ const SESSIONS_DIR = path.join(OUT_DIR, 'sessions');
 const RESULT_FILE = path.join(OUT_DIR, 'result.json');
 
 process.env.MB_SESSIONS_DIR = SESSIONS_DIR;
+process.env.MB_DOC_LIBRARY_DIR = path.join(OUT_DIR, 'doclibrary');
 
 // 清空隔离目录，保证幂等
 try { fs.rmSync(SESSIONS_DIR, { recursive: true, force: true }); } catch (_) {}
@@ -87,12 +88,42 @@ function run() {
   const legacyInList = list.find((s) => s.id === legacy.id);
   check(!!legacyInList && legacyInList.docKey === '', '老会话 docKey 应为空（全局）');
 
+  // 7. 文档库副本（?mbKey=原 docKey）：新口径统一 + 旧会话归一化
+  const libDir = path.join(OUT_DIR, 'doclibrary');
+  const libId = 'b'.repeat(32);
+  const copyDir = path.join(libDir, 'docs', libId);
+  fs.mkdirSync(copyDir, { recursive: true });
+  const copyPath = path.join(copyDir, 'C++Primer.pdf');
+  fs.writeFileSync(copyPath, 'dummy');
+  fs.writeFileSync(path.join(libDir, 'index.json'), JSON.stringify({
+    version: 1,
+    docs: [{
+      id: libId, name: 'C++Primer.pdf', ext: 'pdf', kind: 'pdf', size: 5, sha256: 'x',
+      originalPath: 'D:\\books\\C++Primer.pdf', docKey: k1,
+      storedRel: path.join('docs', libId, 'C++Primer.pdf'), createdAt: '', lastOpenedAt: ''
+    }]
+  }, null, 2));
+  const copyUrl = require('node:url').pathToFileURL(copyPath).href;
+  const libViewerUrl = 'mb-view://pdf/' + encodeURIComponent(copyPath) + '?mbKey=' + encodeURIComponent(k1);
+  const k4 = A.docKeyOfUrl(libViewerUrl);
+  check(k4 === k1, '文档库副本 URL 的 docKey 应为原文档 docKey，实际 ' + k4);
+  // 旧口径会话：docKey 误存为副本 file URL → 读取时归一化回原 docKey，且能被接上
+  const oldLib = A.createSession({ docKey: copyUrl, docTitle: 'C++ Primer' });
+  oldLib.updatedAt = Date.now() + 60000;
+  A.saveSession(oldLib, { touch: false });
+  const loadedOld = A.loadSession(oldLib.id);
+  check(A.sessionDocKey(loadedOld) === k1, '旧会话（docKey=副本路径）应归一化为原 docKey，实际 ' + A.sessionDocKey(loadedOld));
+  const pickedOld = A.sessionForDoc(null, k1, 'C++ Primer');
+  check(pickedOld.session.id === oldLib.id, 'sessionForDoc 应接上旧口径会话，实际 ' + pickedOld.session.id);
+
   result.binding = {
     p1: { id: p1.sessionId, created: p1.created, key: p1.docKey },
     p2: { id: p2.sessionId, created: p2.created },
     p3: { id: p3.sessionId, created: p3.created, key: p3.docKey },
     p4Switched: p4.session.id !== legacy.id,
-    p4bKept: p4b.session.id === legacy.id
+    p4bKept: p4b.session.id === legacy.id,
+    libKey: k4,
+    oldLibNormalized: A.sessionDocKey(loadedOld) === k1
   };
 
   result.pass = result.errors.length === 0;

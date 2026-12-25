@@ -206,10 +206,54 @@ function sessionSource(s) {
 // 同一本书/同一文档的追问应落在同一个会话，形成「某书笔记」；
 // 切换文档时语境随之切换，不再把所有文档混进一条全局历史。
 
-/** 由 URL 得到稳定 docKey：本地 PDF 统一回落 file:// 形式（与其它模块同口径）。 */
+// 文档库模块按需加载：旧会话 docKey 归一化（副本路径 → 原文档身份）才用到，
+// 诊断/单测窗口不一定装配文档库。
+let docLibModule = null;
+function docLibrary() {
+  if (docLibModule === null) {
+    try { docLibModule = require('./doc-library.js'); } catch (_) { docLibModule = false; }
+  }
+  return docLibModule || null;
+}
+
+/** 从 URL 查询参数取文档库副本携带的原 docKey（?mbKey=）。 */
+function mbKeyOfUrl(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.searchParams.get('mbKey') || '';
+  } catch (_) { return ''; }
+}
+
+/**
+ * 旧会话 docKey 归一化：文档库副本路径 → 原文档 docKey。
+ * 旧版本未识别文档库副本 URL 的 ?mbKey=，把副本 file URL 写成了会话 docKey；
+ * 而选区锚点（anchor.docKey）、标注、进度一直用原文档 docKey。读取时归一化，
+ * 让旧会话继续接得上当前文档（问答标记、某书笔记归属不丢）。
+ */
+function normalizeStoredDocKey(key) {
+  const k = String(key || '');
+  if (!k) return '';
+  if (!/DocLibrary/i.test(k)) return k;
+  const lib = docLibrary();
+  if (lib && typeof lib.originalDocKeyOf === 'function') {
+    try {
+      const orig = lib.originalDocKeyOf(k);
+      if (orig) return orig;
+    } catch (_) { /* 回落原值 */ }
+  }
+  return k;
+}
+
+/**
+ * 由 URL 得到稳定 docKey：本地 PDF 统一回落 file:// 形式（与其它模块同口径）。
+ * 文档库副本带 ?mbKey=原 docKey：优先沿用原文档身份，与选区锚点
+ * （MbLocalDocUI.docKeyOf）/ preload.pdfDocKeyOf 一致，否则会话与问答标记对不上。
+ */
 function docKeyOfUrl(url) {
   const s = String(url || '').trim();
   if (!s) return '';
+  const mb = mbKeyOfUrl(s);
+  if (mb) return mb;
   if (PDF.isPdfUrl(s)) {
     const mapped = PDFURL.docKeyOf(s);
     if (mapped) return mapped;
@@ -220,7 +264,7 @@ function docKeyOfUrl(url) {
 /** 会话归属的 docKey；老会话（无字段）返回空串，视作全局会话。 */
 function sessionDocKey(s) {
   if (!s || typeof s !== 'object') return '';
-  if (s.docKey) return String(s.docKey);
+  if (s.docKey) return normalizeStoredDocKey(String(s.docKey));
   // 兜底：早期会话虽无 docKey，但有 sourceUrl，可推断归属（只读，不改盘）。
   if (s.sourceUrl) return docKeyOfUrl(s.sourceUrl);
   return '';
@@ -268,7 +312,7 @@ function sessionForDoc(candidateId, docKey, docTitle) {
 /** 浏览器 tab 切到某文档时，预取/建立该文档的会话（幂等）。 */
 function sessionForDocApi(payload) {
   const p = (payload && typeof payload === 'object') ? payload : {};
-  const key = p.docKey || docKeyOfUrl(p.url);
+  const key = docKeyOfUrl(p.docKey || p.url);
   if (!key) return { ok: false, error: '缺少 docKey 或 url' };
   const r = sessionForDoc(p.sessionId, key, p.docTitle);
   // 仅在新建时落盘，避免「只是看看」就改变已有会话的 updatedAt 与列表顺序。

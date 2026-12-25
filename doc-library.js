@@ -21,7 +21,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 const { ipcMain, app, shell } = require('electron');
 const contentConvert = require('./content-convert.js');
 const PDFURL = require('./pdf-url.js');
@@ -115,6 +115,71 @@ function loadIndex() {
   } catch (_) {
     return { version: 1, docs: [] };
   }
+}
+
+// 索引读取缓存（给 originalDocKeyOf 用：会话列表逐个归一化旧 docKey 时不反复读盘）。
+let indexCache = null; // { file, mtimeMs, size, docs }
+
+function loadIndexCached() {
+  const file = indexFilePath();
+  try {
+    const st = fs.statSync(file);
+    if (indexCache && indexCache.file === file &&
+        indexCache.mtimeMs === st.mtimeMs && indexCache.size === st.size) {
+      return { version: 1, docs: indexCache.docs };
+    }
+    const raw = fs.readFileSync(file, 'utf8');
+    const obj = JSON.parse(raw);
+    const docs = Array.isArray(obj && obj.docs) ? obj.docs.map(normalizeEntry).filter(Boolean) : [];
+    indexCache = { file, mtimeMs: st.mtimeMs, size: st.size, docs };
+    return { version: 1, docs };
+  } catch (_) {
+    return { version: 1, docs: [] };
+  }
+}
+
+/**
+ * 由文档库副本的地址 / 路径反查原文档 docKey（索引里记录的 entry.docKey）。
+ * 旧版会话曾把文档库副本的 file URL 当作 docKey（未识别 ?mbKey=），读取旧会话
+ * 时用它将副本身份归一化回原文档，避免会话绑定与问答标记断链。
+ * 非文档库副本或索引中查不到时返回 ''。
+ */
+function originalDocKeyOf(url) {
+  const s = String(url || '').trim();
+  if (!s) return '';
+  let filePath = '';
+  try {
+    if (/^mb-view:\/\//i.test(s)) {
+      const parsed = contentConvert.parseViewUrl(s);
+      filePath = parsed && parsed.filePath ? parsed.filePath : PDFURL.filePathOf(s);
+    } else if (/^file:\/\//i.test(s)) {
+      filePath = fileURLToPath(s.split('#')[0].split('?')[0]);
+    } else if (path.isAbsolute(s)) {
+      filePath = s;
+    }
+  } catch (_) { filePath = ''; }
+  if (!filePath) return '';
+  const target = realKeyPath(filePath);
+  const index = loadIndexCached();
+  for (const entry of index.docs) {
+    if (!entry || !entry.docKey) continue;
+    const stored = entryFilePath(entry);
+    if (!stored) continue;
+    if (realKeyPath(stored) === target) return String(entry.docKey);
+  }
+  return '';
+}
+
+/**
+ * 路径比较用的规范化：解开 8.3 短名（如 LUJIAJ~1）与符号链接；
+ * Windows 下大小写不敏感，统一小写。文件不存在时退回 path.resolve。
+ */
+function realKeyPath(p) {
+  let s = path.resolve(String(p || ''));
+  try {
+    s = fs.realpathSync.native ? fs.realpathSync.native(s) : fs.realpathSync(s);
+  } catch (_) { /* 文件可能已删除，保留 resolve 结果 */ }
+  return process.platform === 'win32' ? s.toLowerCase() : s;
 }
 
 function saveIndex(index) {
@@ -413,5 +478,6 @@ module.exports = {
   revealDoc,
   viewerUrlForEntry,
   setupDocLibrary,
-  mbKeyOfUrl
+  mbKeyOfUrl,
+  originalDocKeyOf
 };

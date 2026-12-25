@@ -1299,9 +1299,18 @@
         if (!used[i]) { used[i] = true; order.push(i); }
       }
       let built = 0;
+      let lastTextProgressAt = 0;
       const schedule = (fn) => {
         if (typeof requestIdleCallback === 'function') requestIdleCallback(fn, { timeout: 500 });
         else setTimeout(fn, 0);
+      };
+      // 每建好一页文本层就通知宿主（节流 ≥1 秒）：书级 PDF 全量文本层要数分钟，
+      // 宿主据此让问答标记等「不等全书建完」先落地。
+      const notifyTextProgress = () => {
+        const now = Date.now();
+        if (now - lastTextProgressAt < 1000) return;
+        lastTextProgressAt = now;
+        try { window.dispatchEvent(new Event('mb-pdf-text-progress')); } catch (_) { /* ignore */ }
       };
       const buildNext = () => {
         if (built >= order.length) {
@@ -1310,7 +1319,7 @@
           try { window.dispatchEvent(new Event('mb-pdf-text-ready')); } catch (_) { /* ignore */ }
           return;
         }
-        buildTextLayer(pages[order[built++]]).then(() => schedule(buildNext));
+        buildTextLayer(pages[order[built++]]).then(() => { notifyTextProgress(); schedule(buildNext); });
       };
       schedule(buildNext);
     } catch (e) {

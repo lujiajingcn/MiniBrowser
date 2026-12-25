@@ -2431,6 +2431,10 @@ if (typeof window !== 'undefined' && window.addEventListener) {
   window.addEventListener('mb-pdf-text-ready', () => {
     try { ipcRenderer.sendToHost('mb-anno-text-ready', {}); } catch (_) { /* ignore */ }
   });
+  // 文本层逐页建好（阅读器内已节流 ≥1 秒）：宿主据此让问答标记不等全书建完先落地。
+  window.addEventListener('mb-pdf-text-progress', () => {
+    try { ipcRenderer.sendToHost('mb-anno-text-progress', {}); } catch (_) { /* ignore */ }
+  });
 }
 
 // PDF 阅读器顶部工具栏：缩放/查找/打开文件按钮 → 宿主执行
