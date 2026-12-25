@@ -160,6 +160,19 @@ function clickMenuItem(wc, needle) {
   `);
 }
 
+/** 侧栏（智能体面板）深浅色快照：跟随类、底色、标题前景色。 */
+function sidebarSnap(wc) {
+  return hostEval(wc, `JSON.stringify((() => {
+    const sb = document.getElementById('sidebar');
+    const title = document.querySelector('.sidebar-title');
+    return {
+      follow: document.body.classList.contains('sidebar-doc-dark'),
+      bg: sb ? getComputedStyle(sb).backgroundColor : '',
+      title: title ? getComputedStyle(title).color : ''
+    };
+  })())`).then((s) => JSON.parse(s));
+}
+
 // ---------------- 主流程 ----------------
 
 app.whenReady().then(async () => {
@@ -182,6 +195,20 @@ app.whenReady().then(async () => {
   const firstTabId = await hostEval(wc, 'activeTab() ? activeTab().id : -1');
 
   try {
+    // 侧栏跟随断言要求外壳主题为浅色：整页深色时侧栏本来就是深色，会掩盖跟随效果。
+    await hostEval(wc, `(() => {
+      const s = document.getElementById('set-theme');
+      s.value = 'light';
+      s.dispatchEvent(new Event('change'));
+      return document.documentElement.dataset.theme;
+    })()`);
+    await wait(200);
+    const sidebarLight = 'rgb(247, 247, 247)'; // --sidebar-bg 浅色 #F7F7F7
+    const sidebarDark = 'rgb(34, 39, 46)';     // --sidebar-bg 深色 #22272e
+    const s0 = await sidebarSnap(wc);
+    log.push(['F0 初始侧栏', JSON.stringify(s0)]);
+    exp(s0.follow === false && s0.bg === sidebarLight, 'F0：普通标签下侧栏不应跟随深色，实际 ' + JSON.stringify(s0));
+
     // ---------- E. 普通网页标签没有「夜间阅读」菜单项 ----------
     const blankId = await hostEval(wc, `(() => { const t = createTab('about:blank', false); return t.id; })()`);
     await hostEval(wc, `setActiveTab(${blankId})`);
@@ -219,6 +246,21 @@ app.whenReady().then(async () => {
     exp(/invert\(1\)/.test(String(st.filter)), 'A2：canvas 反色滤镜未生效，filter=' + st.filter);
     exp(st.pageBg === 'rgb(13, 17, 23)', 'A2：页面底色应为深色，实际 ' + st.pageBg);
 
+    // F1：PDF 开启夜间阅读 → 左侧智能体侧栏同步深色；body 下的智能体弹层也走深色变量表
+    let s = await sidebarSnap(wc);
+    const popBg = await hostEval(wc, `(() => {
+      const d = document.createElement('div');
+      d.className = 'ag-session-menu';
+      document.body.appendChild(d);
+      const bg = getComputedStyle(d).backgroundColor;
+      d.remove();
+      return bg;
+    })()`);
+    log.push(['F1 PDF 深色侧栏', JSON.stringify({ ...s, popBg })]);
+    exp(s.follow === true && s.bg === sidebarDark, 'F1：PDF 夜间阅读时侧栏应为深色，实际 ' + JSON.stringify(s));
+    exp(s.title === 'rgb(228, 231, 235)', 'F1：侧栏标题应为浅色文字，实际 ' + s.title);
+    exp(popBg === 'rgb(34, 39, 46)', 'F1：body 下智能体弹层应同步深色，实际 ' + popBg);
+
     // A3：右键菜单项存在且带选中态，点击可切回
     menu = await menuSnapshot(wc);
     const darkLi = menu.items.find((x) => x.label.includes('夜间阅读'));
@@ -232,6 +274,11 @@ app.whenReady().then(async () => {
       'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark"),pressed:document.getElementById("mbTbDark").getAttribute("aria-pressed")})'));
     exp(st.cls === false && st.pressed === 'false', 'A3：菜单点击后应退出夜间阅读');
 
+    // F2：关闭夜间阅读 → 侧栏回到外壳浅色
+    s = await sidebarSnap(wc);
+    log.push(['F2 关闭后侧栏', JSON.stringify(s)]);
+    exp(s.follow === false && s.bg === sidebarLight, 'F2：退出夜间阅读后侧栏应恢复浅色，实际 ' + JSON.stringify(s));
+
     // A4：reload 后按文档记忆恢复深色
     exp(await clickMenuItem(wc, '夜间阅读') === true, 'A4：重新打开菜单切换');
     await wait(900);
@@ -243,6 +290,22 @@ app.whenReady().then(async () => {
     log.push(['A4 reload 后', JSON.stringify(st)]);
     exp(st.cls === true && st.pressed === 'true', 'A4：reload 后应按文档记忆恢复夜间阅读');
 
+    // F3：切到普通网页标签侧栏跟随回浅色，切回深色文档再变深
+    s = await sidebarSnap(wc);
+    exp(s.follow === true && s.bg === sidebarDark, 'F3：reload 后侧栏应保持深色，实际 ' + JSON.stringify(s));
+    const webTabId = await hostEval(wc, `(() => { const t = createTab('about:blank', false); return t.id; })()`);
+    await hostEval(wc, `setActiveTab(${webTabId})`);
+    await wait(400);
+    s = await sidebarSnap(wc);
+    log.push(['F3 切到网页标签', JSON.stringify(s)]);
+    exp(s.follow === false && s.bg === sidebarLight, 'F3：切到网页标签后侧栏应回浅色，实际 ' + JSON.stringify(s));
+    await hostEval(wc, `setActiveTab(${firstTabId})`);
+    await wait(400);
+    s = await sidebarSnap(wc);
+    exp(s.follow === true && s.bg === sidebarDark, 'F3：切回深色文档后侧栏应变深，实际 ' + JSON.stringify(s));
+    await hostEval(wc, `closeTab(${webTabId})`);
+    await wait(300);
+
     // A5：另一份 PDF 不受记忆影响（按文档独立）
     await navTo(wc, PDF2_VIEW_URL);
     await waitGuest(wc, PDF_READY, 25000, 'PDF-B 就绪');
@@ -251,6 +314,8 @@ app.whenReady().then(async () => {
       'JSON.stringify(document.documentElement.classList.contains("mb-pdf-dark"))'));
     log.push(['A5 PDF-B 初始', String(st)]);
     exp(st === false, 'A5：另一份 PDF 不应继承第一份的夜间记忆');
+    s = await sidebarSnap(wc);
+    exp(s.follow === false && s.bg === sidebarLight, 'F4：浅色 PDF 标签下侧栏不应跟随深色，实际 ' + JSON.stringify(s));
 
     // ---------- B. 转换文档（md） ----------
     await navTo(wc, MD_VIEW_URL);
@@ -271,6 +336,9 @@ app.whenReady().then(async () => {
     exp(b.attr === '1', 'B2：应挂 data-mb-dark="1"');
     exp(b.bg === 'rgb(13, 17, 23)', 'B2：body 底色应为深色，实际 ' + b.bg);
     exp(b.color === 'rgb(230, 237, 243)', 'B2：文字应为浅色，实际 ' + b.color);
+    s = await sidebarSnap(wc);
+    log.push(['F5 md 深色侧栏', JSON.stringify(s)]);
+    exp(s.follow === true && s.bg === sidebarDark, 'F5：转换文档夜间阅读时侧栏应为深色，实际 ' + JSON.stringify(s));
 
     // B3：reload 后保持
     await hostEval(wc, 'activeTab().webview.reload(); true');
@@ -289,6 +357,9 @@ app.whenReady().then(async () => {
     await wait(700);
     attr = await guestEval(wc, 'document.documentElement.getAttribute("data-mb-dark")');
     exp(attr === null, 'B4：全局关闭后属性应移除，实际 ' + attr);
+    s = await sidebarSnap(wc);
+    log.push(['F6 md 关闭后侧栏', JSON.stringify(s)]);
+    exp(s.follow === false && s.bg === sidebarLight, 'F6：全局关闭夜间阅读后侧栏应恢复浅色，实际 ' + JSON.stringify(s));
 
     // ---------- C. file:// 纯文本 + D. 纯文本视图联动 ----------
     await navTo(wc, TXT_URL);
@@ -306,6 +377,14 @@ app.whenReady().then(async () => {
       exp(c1.bg === 'rgba(0, 0, 0, 0)' || c1.bg === 'rgb(255, 255, 255)',
         'C1：系统浅色下底色应保持原样，实际 ' + c1.bg);
     }
+    // F7：txt 未开夜间阅读时，侧栏跟随实际显示深浅（系统深色下 txt 会补黑底，侧栏同样变深）
+    s = await sidebarSnap(wc);
+    log.push(['F7 txt 关闭态侧栏', JSON.stringify({ osDark, ...s })]);
+    if (osDark) {
+      exp(s.follow === true && s.bg === sidebarDark, 'F7：系统深色下 txt 补黑底时侧栏也应深色，实际 ' + JSON.stringify(s));
+    } else {
+      exp(s.follow === false && s.bg === sidebarLight, 'F7：系统浅色下 txt 未开夜间阅读时侧栏应浅色，实际 ' + JSON.stringify(s));
+    }
 
     exp(await clickMenuItem(wc, '进入夜间阅读') === true, 'C2：txt 菜单应有「进入夜间阅读」');
     await wait(700);
@@ -316,6 +395,8 @@ app.whenReady().then(async () => {
     log.push(['C2 txt 开启后', JSON.stringify(c2)]);
     exp(c2.bg === 'rgb(13, 17, 23)', 'C2：html 底色应为深色，实际 ' + c2.bg);
     exp(c2.pre === 'rgb(230, 237, 243)', 'C2：pre 文字应为浅色，实际 ' + c2.pre);
+    s = await sidebarSnap(wc);
+    exp(s.follow === true && s.bg === sidebarDark, 'F8：txt 开启夜间阅读时侧栏应为深色，实际 ' + JSON.stringify(s));
 
     // D：纯文本视图覆盖层跟随深色
     await hostEval(wc, 'togglePlainText(); true');

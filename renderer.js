@@ -503,6 +503,8 @@ function setActiveTab(id) {
     if (te) te.classList.toggle('active', isActive);
   });
   if (tileMode) updateTilePanesActiveState();
+  // 切到另一篇文档/网页时，智能体侧栏的夜间跟随态要跟着当前阅读窗口走。
+  syncSidebarDocDark();
   // 标签多到显示不全时，切到视野外的标签要自动滚动到可见位置（block:'nearest'
   // 避免连带滚动页面），否则用户看不到当前标签是哪一个。
   const activeEl = document.getElementById('tab-' + id);
@@ -2046,6 +2048,9 @@ function applyDocDarkToTab(tab, force) {
   if (!tab || !tab.webview) return;
   const wv = tab.webview;
   const url = String(tab.url || '');
+  // 阅读窗口的深浅色状态无论哪条路径变化（工具栏月亮按钮 / 右键菜单 / 全局开关 /
+  // 导航 / 切标签）最终都会经过这里，顺手把智能体侧栏的跟随态刷新一次。
+  syncSidebarDocDark();
   if (isPdfViewerDocUrl(url)) {
     const on = effectiveDocDark(url);
     // 双通道保底：executeJavaScript 直调用阅读器 API（dom-ready 起即可用）；
@@ -2085,6 +2090,40 @@ function applyDocDarkToTab(tab, force) {
 /** 对所有标签重新应用（全局开关切换后；PDF 有按文档记忆的各自保持不变）。 */
 function applyDocDarkToAllTabs(force) {
   for (const t of tabs) applyDocDarkToTab(t, force);
+}
+
+/** 系统当前是否偏好深色（与主题模块的 matchMedia 同口径，单独取避免初始化顺序耦合）。 */
+function osPrefersDark() {
+  try {
+    return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 当前阅读窗口是否处于深色（夜间阅读）。
+ * 仅本地文档适用：PDF 看按文档记忆、转换文档/纯文本看全局开关；
+ * 纯文本在关闭夜间阅读时仍会于系统深色下补黑底（见 DOC_DARK_TEXT_CSS_OS），
+ * 这种「实际显示为深色」的情况同样算作深色，避免阅读区与侧栏黑白割裂。
+ * 普通网页 / 无标签返回 false，侧栏回到外壳主题。
+ */
+function activeDocIsDark() {
+  const tab = activeTab();
+  if (!tab) return false;
+  const url = String(tab.url || '');
+  if (!isDocDarkTargetUrl(url)) return false;
+  if (effectiveDocDark(url)) return true;
+  return isFileTextDocUrl(url) && osPrefersDark();
+}
+
+/**
+ * 把「智能体侧栏跟随阅读窗口夜间模式」同步到 body 上的类。
+ * 样式表里 body.sidebar-doc-dark 下的 #sidebar / 智能体弹层复用深色变量表，
+ * 与外壳主题（data-theme）互不干扰：关掉夜间阅读即恢复外壳主题配色。
+ */
+function syncSidebarDocDark() {
+  document.body.classList.toggle('sidebar-doc-dark', activeDocIsDark());
 }
 
 /** 设置 PDF 标签的夜间阅读态并按文档记忆。 */
@@ -6039,6 +6078,8 @@ function applyTheme() {
 if (systemDarkQuery) {
   const onSystemThemeChange = () => {
     if (themeMode() === 'system') applyTheme();
+    // 纯文本在系统深色下即使没开夜间阅读也显示黑底，侧栏要跟着系统主题变化。
+    syncSidebarDocDark();
   };
   if (systemDarkQuery.addEventListener) {
     systemDarkQuery.addEventListener('change', onSystemThemeChange);
@@ -7007,6 +7048,9 @@ if (lastRead) {
 } else if (!restored) {
   createTab(launchUrl);
 }
+// 启动时活动标签可能已是开启夜间阅读的本地文档（如上次阅读的 PDF）：
+// 不等 guest 就绪，先按 URL 与记忆把侧栏深色态对齐一次。
+syncSidebarDocDark();
 
 // 退出前把当前标签页写回 localStorage，避免导航后还没等到保存事件就被关闭。
 window.addEventListener('beforeunload', () => {

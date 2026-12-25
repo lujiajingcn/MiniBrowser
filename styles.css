@@ -93,8 +93,16 @@
   --frameless2-corner-color: rgba(80, 88, 96, 0.75);
 }
 
-/* 深色：只覆盖颜色变量，不改布局/尺寸，保证两套主题结构完全一致 */
-html[data-theme='dark'] {
+/* 深色：只覆盖颜色变量，不改布局/尺寸，保证两套主题结构完全一致。
+   除整页深色主题外，阅读本地文档夜间模式时智能体侧栏也复用这份变量表
+   （body.sidebar-doc-dark 由 renderer.js 按当前阅读窗口的深浅色切换）：
+   侧栏本体在 #sidebar 上覆盖变量，挂在 body 下的智能体弹层各自覆盖。 */
+html[data-theme='dark'],
+body.sidebar-doc-dark #sidebar,
+body.sidebar-doc-dark .ag-session-menu,
+body.sidebar-doc-dark .ag-sel-menu,
+body.sidebar-doc-dark .ag-sel-toast,
+body.sidebar-doc-dark .sidebar-resizer-grip {
   color-scheme: dark;
 
   --bg-app: #1a1d21;
