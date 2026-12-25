@@ -12,6 +12,7 @@ ReadingProgress/
 Annotations/
 BookIndex/
 BookSummary/
+KnowledgeBase/
 
 # 单词本数据（用户数据，非源码）
 WordBook/
