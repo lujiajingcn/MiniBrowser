@@ -130,6 +130,12 @@ assert.deepEqual(DOM.anLocateByContext(mockRoot, {
   text: '市场这只看不见的手', prefix: '', suffix: ' 价格机制'
 }), [4, 13]);
 
+// ---------- 问答方位定位：输入校验（成功路径需真实 DOM，见 diag-qa-locate.js） ----------
+assert.equal(DOM.anLocateAnchor(null, anchor).ok, false);
+assert.equal(DOM.anLocateAnchor(mockRoot, null).ok, false);
+assert.equal(DOM.anLocateAnchor(mockRoot, { start: 5, end: 3, text: 'x' }).ok, false);
+assert.equal(typeof DOM.anPageNear, 'function');
+
 // ---------- 渲染 / PDF 写回共用的范围解析 ----------
 // 选区书签：整段范围
 assert.deepEqual(DOM.anResolveAnnoOffsets(mockRoot, {
@@ -146,6 +152,25 @@ assert.deepEqual(DOM.anResolveAnnoOffsets(mockRoot, {
   id: 'cm1', type: 'comment', text: '市场这只看不见的手',
   anchor: { start: 4, end: 13 }
 }), [4, 13]);
+
+// ---------- 问答标记：偏移解析（成功包裹需真实 DOM，见 diag-qa-marks.js） ----------
+assert.equal(DOM.anApplyQaMarks(null, []).applied, 0);
+assert.equal(DOM.anClearQaMarks(null), 0);
+assert.equal(DOM.anResolveQaOffsets(mockRoot, null), null);
+assert.deepEqual(DOM.anResolveQaOffsets(mockRoot, {
+  start: 4, end: 13, text: '市场这只看不见的手', prefix: '第一章 ', suffix: ' 价格机制'
+}), [4, 13]);
+// 偏移被写坏时靠前后文重定位（与标注同一口径）
+assert.deepEqual(DOM.anResolveQaOffsets(mockRoot, {
+  start: 9999, end: 10008, text: '市场这只看不见的手', prefix: '第一章 ', suffix: ' 价格机制'
+}), [4, 13]);
+// 只有 text 没有合法偏移：仍能按前后文命中
+assert.deepEqual(DOM.anResolveQaOffsets(mockRoot, {
+  text: '市场这只看不见的手', prefix: '第一章 ', suffix: ' 价格机制'
+}), [4, 13]);
+assert.equal(DOM.anResolveQaOffsets(mockRoot, { text: '不存在的句子' }), null);
+assert.equal(DOM.QA_MARK_ATTR, 'data-qa-mark');
+assert.equal(DOM.QA_MARK_CLASS, 'mb-qa-mark');
 
 // ---------- 内联块同步 ----------
 const preloadSrc = fs.readFileSync(path.join(__dirname, 'webview-preload.js'), 'utf8');

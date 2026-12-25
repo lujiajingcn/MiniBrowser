@@ -318,6 +318,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   agentPasteImage: (payload) => ipcRenderer.invoke('mb-agent-paste-image', payload),
   agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
+  // 文档内问答标记：扫该文档会话里有原文锚点的提问（点标记回到对应问答）
+  agentQaMarkers: (docKey) => ipcRenderer.invoke('mb-agent-qa-markers', docKey),
   agentSessionForDoc: (payload) => ipcRenderer.invoke('mb-agent-session-for-doc', payload),
   agentSessionLoad: (id) => ipcRenderer.invoke('mb-agent-session-load', id),
   agentSessionDelete: (id) => ipcRenderer.invoke('mb-agent-session-delete', id),
@@ -419,6 +421,9 @@ injectUiScript('mb-guest-coords-script', 'guest-coords.js');
 injectUiScript('mb-local-doc-ui-script', 'local-doc-ui.js');
 // 文档标注 UI。
 injectUiScript('mb-annotations-ui-script', 'annotations-ui.js');
+// 文档内常驻问答标记 UI：带原文锚点的提问在正文对应位置可点击高亮，点标记回到问答。
+// 依赖 local-doc-ui（LD）与 annotations-ui 同口径的 PDF 文本层就绪信号。
+injectUiScript('mb-qa-mark-ui-script', 'qa-mark-ui.js');
 // 阅读进度 UI。
 injectUiScript('mb-reading-progress-ui-script', 'reading-progress-ui.js');
 // 全文索引状态 UI：打开本地 PDF 时显示后台索引的构建进度与就绪状态。

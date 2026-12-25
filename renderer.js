@@ -2447,6 +2447,25 @@ function showSelectionContextMenu(x, y, payload) {
   // 同时带上「当前网页 URL」与「选中文字所在链接 URL」，让模型知道这段文字的出处。
   if (text.trim()) {
     const meta = { url, title, selectionUrl };
+    // 本地文档：带上选区锚点，问答落盘后可在侧栏「定位原文」跳回该位置。
+    // 普通网页的文本偏移离开页面就失效，不带（也不会出现定位按钮）。
+    const rawAnchor = payload && payload.anchor && typeof payload.anchor === 'object' ? payload.anchor : null;
+    if (rawAnchor && url) {
+      let isLocal = false;
+      try {
+        isLocal = !!(window.MbLocalDocUI && window.MbLocalDocUI.isLocalDocumentUrl &&
+          window.MbLocalDocUI.isLocalDocumentUrl(url));
+      } catch (_) { isLocal = false; }
+      if (isLocal) {
+        let docKey = '';
+        try { docKey = window.MbLocalDocUI.docKeyOf(url) || ''; } catch (_) { docKey = ''; }
+        meta.anchor = Object.assign({}, rawAnchor, {
+          docKey,
+          docTitle: title || '',
+          text: String(rawAnchor.text || text)
+        });
+      }
+    }
     const hasSource = !!(url || selectionUrl);
     item('在智能体中解释选中内容' + (hasSource ? '（附带来源链接）' : ''), () => {
       if (window.mbAgentAsk) window.mbAgentAsk(text, meta);
@@ -10113,6 +10132,8 @@ window.mbAgentHost = {
       title: String(meta.title || (tab ? tab.title : '') || ''),
       selectionUrl: String(meta.selectionUrl || ''),
       selection: String(window.mbAgentPendingSelection || ''),
+      // 本地文档选区锚点（页码 + 文本偏移）：问答落盘后用于「定位原文」。
+      anchor: (meta.anchor && typeof meta.anchor === 'object') ? meta.anchor : null,
       pageText: ''
     };
     if (!wv || typeof wv.executeJavaScript !== 'function') {
@@ -10189,6 +10210,106 @@ window.mbAgentHost = {
   readSearch: (query, kind) => searchViaHiddenWebview(query, kind),
   // 文档控制（control_document 工具 / PDF 工具栏共用调度器）
   docCommand: (args) => mbDocCommand(args),
+  // 智能体问答「定位原文」：按消息里保存的选区锚点切到对应文档标签，
+  // 让 guest 反解析偏移（必要时按前后文重定位）并滚动 + 闪烁高亮。
+  locateAnchor: async (anchor) => {
+    const a = anchor && typeof anchor === 'object' ? anchor : null;
+    if (!a) return { ok: false, error: '缺少原文位置信息' };
+    const start = Number(a.start);
+    const end = Number(a.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+      return { ok: false, error: '原文位置信息无效' };
+    }
+    const keyOf = (u) => {
+      const s = String(u || '');
+      try {
+        if (window.MbLocalDocUI && typeof window.MbLocalDocUI.docKeyOf === 'function') {
+          const k = window.MbLocalDocUI.docKeyOf(s);
+          if (k) return k;
+        }
+      } catch (_) { /* 回落 URL 口径 */ }
+      return s.split('#')[0].split('?')[0];
+    };
+    const wantKey = String(a.docKey || '');
+    const active = activeTab();
+    let target = null;
+    if (active && (!wantKey || keyOf(active.url) === wantKey)) target = active;
+    if (!target && wantKey) {
+      target = tabs.find((t) => t.url && keyOf(t.url) === wantKey) || null;
+    }
+    if (!target) {
+      const title = String(a.docTitle || '').slice(0, 60);
+      return {
+        ok: false,
+        error: '对应文档已关闭' + (title ? '，请先打开《' + title + '》' : '，请先打开文档')
+      };
+    }
+    if (!target.webview) return { ok: false, error: '目标标签页不可用' };
+    // 并排视图下也要切到目标标签，保证 guest 处于激活状态（隐藏标签的滚动不生效）。
+    if (target.id !== activeTabId) {
+      try { setActiveTab(target.id); } catch (_) { /* ignore */ }
+    }
+    const wv = target.webview;
+    // 刚切过去/刚打开时页面或文本层可能还在加载：等 did-finish-load 或最多 3 秒。
+    const waitLoaded = () => new Promise((resolve) => {
+      let loaded = true;
+      try { loaded = !(typeof wv.isLoading === 'function' && wv.isLoading()); } catch (_) { loaded = true; }
+      if (loaded) { resolve(); return; }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        try {
+          wv.removeEventListener('did-finish-load', finish);
+          wv.removeEventListener('did-fail-load', finish);
+        } catch (_) { /* ignore */ }
+        resolve();
+      };
+      const t = setTimeout(finish, 3000);
+      try {
+        wv.addEventListener('did-finish-load', finish);
+        wv.addEventListener('did-fail-load', finish);
+      } catch (_) { finish(); }
+    });
+    await waitLoaded();
+    const reqId = 'loc-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (r) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { wv.removeEventListener('ipc-message', onMsg); } catch (_) { /* ignore */ }
+        resolve(r);
+      };
+      const onMsg = (e) => {
+        if (!e || e.channel !== 'mb-anno-anchor-jumped') return;
+        const p = (e.args && e.args[0]) || {};
+        if (p.reqId !== reqId) return;
+        if (p.ok) {
+          finish({
+            ok: true,
+            page: Number(p.page) || 0,
+            rough: !!p.rough,
+            note: p.rough
+              ? '已定位到大致位置（原文内容可能已变化）'
+              : ('已定位到原文' + (Number(p.page) > 0 ? '（第 ' + Number(p.page) + ' 页）' : ''))
+          });
+        } else {
+          finish({ ok: false, error: String(p.error || '未能在文档中定位这段原文') });
+        }
+      };
+      // 阅读器侧会重试最多 ~3 秒，宿主这里给 8 秒，覆盖加载 + 重试。
+      const timer = setTimeout(() => finish({ ok: false, error: '定位超时（阅读器未响应）' }), 8000);
+      try {
+        wv.addEventListener('ipc-message', onMsg);
+        wv.send('mb-anno-jump-anchor', { reqId, anchor: a });
+      } catch (err) {
+        finish({ ok: false, error: '发送定位指令失败：' + ((err && err.message) || String(err)) });
+      }
+    });
+  },
   // 网页端登录：复用浏览器里已登录的网页版会话，无需 API key。
   webChat: {
     providers: () => (webProviders() ? webProviders().listProviders() : []),

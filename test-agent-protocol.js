@@ -228,6 +228,67 @@ test('formatContextBlock：截断与可选正文', () => {
   assert.equal(P.formatContextBlock(null), '');
 });
 
+test('cleanAskAnchor：问答锚点归一化与页码上下文', () => {
+  assert.equal(P.cleanAskAnchor(null), null);
+  assert.equal(P.cleanAskAnchor({ start: 5, end: 3 }), null);
+  assert.equal(P.cleanAskAnchor({ start: 'x', end: 3 }), null);
+  const a = P.cleanAskAnchor({
+    docKey: 'file:///C:/book.pdf', docTitle: 'C++ Primer', page: 373.9,
+    start: 10.8, end: 20, prefix: '前', suffix: '后', scrollY: 100.7, heading: 'h', text: '原文'
+  });
+  assert.equal(a.docKey, 'file:///C:/book.pdf');
+  assert.equal(a.docTitle, 'C++ Primer');
+  assert.equal(a.page, 373);
+  assert.equal(a.start, 10);
+  assert.equal(a.end, 20);
+  assert.equal(a.scrollY, 100);
+  assert.equal(a.text, '原文');
+  const block = P.formatContextBlock({ url: 'mb-view://pdf/x', selection: '选中', anchor: { page: 12 } });
+  assert.ok(block.includes('选中文字位置：文档第 12 页'));
+  assert.ok(!P.formatContextBlock({ url: 'x', anchor: { page: 0 } }).includes('选中文字位置'));
+});
+
+test('collectQaMarkers：按提问收集带锚点的问答标记（文档常驻高亮用）', () => {
+  const sessions = [
+    {
+      id: 'sess-1798179994563-0ef30e', title: 'C++ Primer 笔记',
+      messages: [
+        { role: 'user', content: '第一章讲了什么？', displayText: '第一章 引用', at: 100,
+          anchor: { start: 290, end: 328, text: '引用是别名', prefix: '前', suffix: '后', page: 7 } },
+        { role: 'assistant', content: '回答', at: 200 },
+        // 无锚点 / 非法锚点 / 非 user 消息都不产生标记
+        { role: 'user', content: '没有原点的问题', displayText: '普通问题', at: 300 },
+        { role: 'user', content: '坏锚点', displayText: '坏的', at: 400, anchor: { start: 9, end: 3, text: 'x' } },
+        { role: 'tool', name: 'read_file', content: 'x', anchor: { start: 1, end: 2, text: 'y' }, at: 500 }
+      ]
+    },
+    {
+      id: 'sess-1798179994563-6f7a1b', title: '其他书',
+      messages: [
+        { role: 'user', content: '第二问', displayText: '第二问  换行\t问题', at: 150,
+          anchor: { start: 5, end: 9, text: '第二段', page: 2.9 } }
+      ]
+    },
+    { id: 'sess-1798179994563-aaaaaa', title: '坏会话', messages: null }
+  ];
+  const ms = P.collectQaMarkers(sessions);
+  assert.equal(ms.length, 2, '只收带合法锚点的 user 消息');
+  // 按 at 升序（旧 → 新）
+  assert.equal(ms[0].key, 'sess-1798179994563-0ef30e:0');
+  assert.equal(ms[0].sessionId, 'sess-1798179994563-0ef30e');
+  assert.equal(ms[0].index, 0);
+  assert.equal(ms[0].question, '第一章 引用');
+  assert.equal(ms[0].anchor.page, 7);
+  assert.equal(ms[0].anchor.start, 290);
+  assert.equal(ms[0].sessionTitle, 'C++ Primer 笔记');
+  assert.equal(ms[1].key, 'sess-1798179994563-6f7a1b:0');
+  assert.equal(ms[1].question, '第二问 换行 问题');
+  assert.equal(ms[1].anchor.page, 2);
+  // limit 生效
+  assert.equal(P.collectQaMarkers(sessions, { limit: 1 }).length, 1);
+  assert.deepEqual(P.collectQaMarkers(null), []);
+});
+
 test('renderMarkdownSafe：丢原始 HTML、禁 javascript: 链接', () => {
   const html = P.renderMarkdownSafe('# 标题\n\n<script>alert(1)</script>\n\n[x](javascript:alert(2))\n\n[y](https://a.com)');
   assert.ok(html.includes('<h1>标题</h1>'));

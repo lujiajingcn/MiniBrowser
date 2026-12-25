@@ -1391,6 +1391,28 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 }
 .ag-msg { display: flex; }
 .ag-msg.user { justify-content: flex-end; }
+/* 从文档内问答标记跳回时，对应消息气泡短暂闪烁（与文档侧标记同色系） */
+.ag-msg.ag-msg-flash .ag-msg-body { animation: ag-msg-flash 1.8s ease-out; border-radius: 10px; }
+@keyframes ag-msg-flash {
+  0%, 35% { box-shadow: 0 0 0 2px rgba(124, 58, 237, 0.85); }
+  100% { box-shadow: 0 0 0 2px rgba(124, 58, 237, 0); }
+}
+/* 带「定位原文」按钮的用户消息：气泡与按钮上下排列，整体靠右 */
+.ag-msg.user.ag-msg-has-locate { flex-direction: column; align-items: flex-end; gap: 3px; }
+.ag-locate-btn {
+  max-width: 92%;
+  padding: 1px 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--accent);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: right;
+}
+.ag-locate-btn:hover { text-decoration: underline; }
+.ag-locate-btn:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
 .ag-msg-body {
   max-width: 92%;
   padding: 7px 9px;

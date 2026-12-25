@@ -367,6 +367,10 @@ const AN_STYLE_ID = 'mb-annotation-style';
 const AN_SPAN_ATTR = 'data-anno-id';
 const AN_PREFIX_LEN = 40;
 const AN_MAX_TEXT_LEN = 200000;
+// 文档内常驻「问答标记」：会话里有原文锚点的提问在正文对应位置的可点击高亮。
+// 与标注 span 互不清理（各自只认自己的属性），可同时叠加在同一段文字上。
+const QA_MARK_ATTR = 'data-qa-mark';
+const QA_MARK_CLASS = 'mb-qa-mark';
 
 const AN_STYLE_CSS = [
   '.mb-anno { border-radius: 2px; }',
@@ -375,7 +379,12 @@ const AN_STYLE_CSS = [
   '.mb-anno-comment { background-color: rgba(59, 130, 246, 0.25); border-bottom: 2px dotted #3b82f6; cursor: help; }',
   '.mb-anno-bookmark { background-color: rgba(139, 92, 246, 0.22); border-left: 3px solid #8b5cf6; padding-left: 2px; }',
   '.mb-anno-flash { animation: mb-anno-flash 1.2s ease-out; }',
-  '@keyframes mb-anno-flash { 0% { background-color: rgba(255, 120, 0, 0.75); } 100% { background-color: transparent; } }'
+  '@keyframes mb-anno-flash { 0% { background-color: rgba(255, 120, 0, 0.75); } 100% { background-color: transparent; } }',
+  // 问答标记配色取紫色，与黄色高亮/红色下划线/蓝色批注/紫色书签都能区分（虚线可点）。
+  '.mb-qa-mark { background-color: rgba(124, 58, 237, 0.12); border-bottom: 2px dotted rgba(124, 58, 237, 0.85); border-radius: 2px; cursor: pointer; }',
+  '.mb-qa-mark:hover { background-color: rgba(124, 58, 237, 0.24); }',
+  '.mb-qa-mark.mb-qa-flash { animation: mb-qa-flash 1.1s ease-out; }',
+  '@keyframes mb-qa-flash { 0% { background-color: rgba(124, 58, 237, 0.55); } 100% { background-color: rgba(124, 58, 237, 0.12); } }'
 ].join('\n');
 
 /** 取 root 的纯文本（与 TreeWalker 遍历顺序一致，保证偏移可比）。 */
@@ -414,7 +423,7 @@ function anOffsetOf(root, node, offset) {
 
 /**
  * 把当前 window.getSelection() 序列化成锚点。
- * @returns {null|{start:number,end:number,text:string,prefix:string,suffix:string,scrollY:number,heading:string}}
+ * @returns {null|{start:number,end:number,text:string,prefix:string,suffix:string,scrollY:number,heading:string,page:number}}
  */
 function anSerializeSelection(root) {
   const doc = (root && root.ownerDocument) || (typeof document !== 'undefined' ? document : null);
@@ -440,8 +449,26 @@ function anSerializeSelection(root) {
     prefix: full.slice(Math.max(0, start - AN_PREFIX_LEN), start),
     suffix: full.slice(end, end + AN_PREFIX_LEN),
     scrollY: (typeof window !== 'undefined' && window.scrollY) || 0,
-    heading: anHeadingNear(root, range.startContainer)
+    heading: anHeadingNear(root, range.startContainer),
+    // PDF 自建阅读器：选区所在页（.page[data-page-number]）；网页/转换文档通常为 0。
+    page: anPageNear(root, range.startContainer)
   };
+}
+
+/** 选区起点所在的页码（PDF 文本层每页包在 .page[data-page-number] 里），取不到返回 0。 */
+function anPageNear(root, node) {
+  let el = node && node.nodeType === 3 ? node.parentElement : node;
+  let guard = 0;
+  while (el && root && el !== root && guard++ < 80) {
+    try {
+      if (el.getAttribute && Number(el.getAttribute('data-page-number')) > 0 &&
+          el.classList && el.classList.contains('page')) {
+        return Number(el.getAttribute('data-page-number')) || 0;
+      }
+    } catch (_) { /* ignore */ }
+    el = el.parentElement;
+  }
+  return 0;
 }
 
 /** 取选区附近最近的标题文字，供书签/标注列表显示位置。 */
@@ -657,11 +684,12 @@ function anResolveAnnoOffsets(root, anno) {
   return offsets;
 }
 
-/** 包裹一条标注；成功返回 span 数组（可能跨多个文本节点）。 */
-function anWrapAnnotation(root, anno) {
-  if (!anno || !anno.id) return [];
-  const offsets = anResolveAnnoOffsets(root, anno);
-  if (!offsets || offsets[1] <= offsets[0]) return [];
+/**
+ * 按文本偏移范围 [start,end) 给正文包一层 span（逐文本节点包裹，跨节点安全）。
+ * 标注与问答标记共用：调用方给出 className / data 属性 / title。
+ */
+function anWrapRange(root, offsets, className, attrs, title) {
+  if (!root || !offsets || offsets[1] <= offsets[0]) return [];
   const range = anRangeFromOffsets(root, offsets[0], offsets[1]);
   if (!range) return [];
 
@@ -689,9 +717,13 @@ function anWrapAnnotation(root, anno) {
       r.setStart(n, s);
       r.setEnd(n, e);
       const span = doc.createElement('span');
-      span.className = 'mb-anno mb-anno-' + String(anno.type || 'highlight');
-      span.setAttribute(AN_SPAN_ATTR, String(anno.id));
-      if (anno.type === 'comment' && anno.note) span.title = String(anno.note);
+      span.className = className;
+      if (attrs) {
+        for (const k of Object.keys(attrs)) {
+          if (attrs[k] !== undefined && attrs[k] !== null) span.setAttribute(k, String(attrs[k]));
+        }
+      }
+      if (title) span.title = title;
       r.surroundContents(span);
       spans.push(span);
     }
@@ -700,6 +732,16 @@ function anWrapAnnotation(root, anno) {
   }
   anEnsureStyle(doc);
   return spans;
+}
+
+/** 包裹一条标注；成功返回 span 数组（可能跨多个文本节点）。 */
+function anWrapAnnotation(root, anno) {
+  if (!anno || !anno.id) return [];
+  const offsets = anResolveAnnoOffsets(root, anno);
+  const attrs = {};
+  attrs[AN_SPAN_ATTR] = String(anno.id);
+  const title = (anno.type === 'comment' && anno.note) ? String(anno.note) : '';
+  return anWrapRange(root, offsets, 'mb-anno mb-anno-' + String(anno.type || 'highlight'), attrs, title);
 }
 
 /** 移除一条标注的包裹，并 normalize 合并文本节点（保证偏移锚点继续有效）。 */
@@ -819,6 +861,149 @@ function anScrollTo(root, id) {
     for (const s of spans) {
       s.classList.add('mb-anno-flash');
       setTimeout(() => { try { s.classList.remove('mb-anno-flash'); } catch (_) {} }, 1300);
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 按锚点定位原文：滚动到该段文字并短暂高亮闪烁（智能体问答的「定位原文」用）。
+ * 复用标注同一套偏移校验 + 前后文重定位；临时包裹的 span 结束后移除，不落盘。
+ * 返回 { ok, page?, error? }。
+ */
+function anLocateAnchor(root, anchor, opts) {
+  if (!root || !anchor || typeof anchor !== 'object') return { ok: false, error: '缺少原文位置信息' };
+  const start = Number(anchor.start);
+  const end = Number(anchor.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    return { ok: false, error: '原文位置信息无效' };
+  }
+  const text = String(anchor.text || anchor.quote || '');
+  const full = anTextOf(root);
+  // 1) 先用保存偏移校验原文；不一致时用前后文重定位（与标注同一口径）。
+  let pos = null;
+  if (text) {
+    pos = anResolveOffsets(root, { start, end, prefix: anchor.prefix, suffix: anchor.suffix }, text);
+  }
+  if (!pos && !text && end <= full.length) pos = [start, end];
+  if (!pos || pos[1] <= pos[0]) return { ok: false, error: '文档内容已变化，未找到这段原文' };
+  const range = anRangeFromOffsets(root, pos[0], pos[1]);
+  if (!range) return { ok: false, error: '无法恢复原文位置' };
+  const id = (opts && opts.id) || ('mb-qa-locate-' + Date.now());
+  let spans = [];
+  try {
+    spans = anWrapAnnotation(root, {
+      id,
+      type: 'highlight',
+      text,
+      anchor: { start: pos[0], end: pos[1], prefix: anchor.prefix || '', suffix: anchor.suffix || '' }
+    });
+  } catch (_) { spans = []; }
+  if (!spans.length) return { ok: false, error: '无法在原文档中标记这段文字' };
+  try { anEnsureStyle(root.ownerDocument); } catch (_) { /* ignore */ }
+  let scrolled = false;
+  try { scrolled = anScrollTo(root, id); } catch (_) { scrolled = false; }
+  setTimeout(() => {
+    try { anUnwrapAnnotation(root, id); } catch (_) { /* ignore */ }
+  }, 1800);
+  return { ok: scrolled, page: Number(anchor.page) || 0, error: scrolled ? '' : '滚动到原文失败' };
+}
+
+/**
+ * 解析问答标记的原文范围：与标注共享「偏移校验 + 前后文重定位」。
+ * 锚点来自会话文件（cleanAskAnchor），字段不全或偏移被写坏时直接走前后文搜索。
+ */
+function anResolveQaOffsets(root, anchor) {
+  if (!root || !anchor || typeof anchor !== 'object') return null;
+  const text = String(anchor.text || anchor.quote || '');
+  const prefix = String(anchor.prefix || '');
+  const suffix = String(anchor.suffix || '');
+  const start = Number(anchor.start);
+  const end = Number(anchor.end);
+  if (text && Number.isFinite(start) && Number.isFinite(end)) {
+    const r = anResolveOffsets(root, { start, end, prefix, suffix }, text);
+    if (r) return r;
+  }
+  if (text) return anLocateByContext(root, { text, prefix, suffix });
+  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+    const full = anTextOf(root);
+    if (end <= full.length) return [start, end];
+  }
+  return null;
+}
+
+/** 清掉所有问答标记包裹（保留标注 span，反之亦然）。 */
+function anClearQaMarks(root) {
+  if (!root) return 0;
+  const doc = root.ownerDocument || root;
+  let removed = 0;
+  try {
+    const spans = Array.prototype.slice.call(doc.querySelectorAll('[' + QA_MARK_ATTR + ']'));
+    for (const span of spans) {
+      const parent = span.parentNode;
+      if (!parent) continue;
+      while (span.firstChild) parent.insertBefore(span.firstChild, span);
+      parent.removeChild(span);
+      removed++;
+    }
+    if (removed) root.normalize();
+  } catch (_) { /* ignore */ }
+  return removed;
+}
+
+/**
+ * 在正文里铺「问答标记」：把会话里带原文锚点的提问标成可点击的常驻高亮。
+ * markers: [{ key, sessionId, index, question, anchor }]（主进程 listQaMarkers 产出）。
+ * 与标注共用同一套文本偏移基准、各自只清理自己的 span，所以可以同时叠加。
+ */
+function anApplyQaMarks(root, markers) {
+  if (!root) return { applied: 0, failed: 0, total: 0 };
+  // 重铺会拆/包文本节点，先记下当前选区（偏移）再恢复，避免用户选中的文字被清掉。
+  const savedSelection = anSelectionOffsets(root);
+  anClearQaMarks(root);
+  const list = Array.isArray(markers) ? markers : [];
+  const sorted = list.slice().sort((a, b) => {
+    const sa = a && a.anchor ? Number(a.anchor.start) || 0 : 0;
+    const sb = b && b.anchor ? Number(b.anchor.start) || 0 : 0;
+    return sb - sa;
+  });
+  let applied = 0, failed = 0;
+  for (const mk of sorted) {
+    if (!mk || !mk.key || !mk.anchor) { failed++; continue; }
+    const offsets = anResolveQaOffsets(root, mk.anchor);
+    if (!offsets || offsets[1] <= offsets[0]) { failed++; continue; }
+    const question = String(mk.question || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    const title = '来自一次智能体问答' + (question ? '：' + question : '') +
+      '（点击定位到这条问答）';
+    const attrs = {};
+    attrs[QA_MARK_ATTR] = String(mk.key);
+    attrs['data-qa-session'] = String(mk.sessionId || '');
+    attrs['data-qa-index'] = String(Number(mk.index) || 0);
+    const spans = anWrapRange(root, offsets, QA_MARK_CLASS, attrs, title);
+    if (spans.length) applied++;
+    else failed++;
+  }
+  try { anEnsureStyle(root.ownerDocument); } catch (_) { /* ignore */ }
+  anRestoreSelection(root, savedSelection);
+  return { applied, failed, total: list.length };
+}
+
+/** 滚动到某条问答标记并闪烁（反查/诊断用）。 */
+function anScrollToQaMark(root, key) {
+  if (!root || !key) return false;
+  const doc = root.ownerDocument || root;
+  try {
+    const spans = doc.querySelectorAll(
+      '[' + QA_MARK_ATTR + '="' + String(key).replace(/"/g, '\\"') + '"]'
+    );
+    if (!spans.length) return false;
+    const first = spans[0];
+    if (first.scrollIntoView) first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    for (const s of spans) {
+      s.classList.add('mb-qa-flash');
+      setTimeout(() => { try { s.classList.remove('mb-qa-flash'); } catch (_) { /* ignore */ } }, 1100);
     }
     return true;
   } catch (_) {
@@ -982,7 +1167,7 @@ function anCollectRectHints(root, items) {
 }
 
 
-const anDom = { AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS, anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear, anLocateByContext, anResolveOffsets, anHasIntactContext, anRangeFromOffsets, anEnsureStyle, anWrapAnnotation, anUnwrapAnnotation, anClearAll, anApplyAnnotations, anScrollTo, anCaptureBookmark, anValidAnchor, anPointAt, anCollectRectHints, anResolveAnnoOffsets };
+const anDom = { AN_STYLE_ID, AN_SPAN_ATTR, AN_PREFIX_LEN, AN_STYLE_CSS, QA_MARK_ATTR, QA_MARK_CLASS, anTextOf, anOffsetOf, anSerializeSelection, anHeadingNear, anPageNear, anLocateByContext, anResolveOffsets, anHasIntactContext, anRangeFromOffsets, anEnsureStyle, anWrapRange, anWrapAnnotation, anUnwrapAnnotation, anClearAll, anApplyAnnotations, anScrollTo, anLocateAnchor, anCaptureBookmark, anValidAnchor, anResolveQaOffsets, anApplyQaMarks, anClearQaMarks, anScrollToQaMark, anPointAt, anCollectRectHints, anResolveAnnoOffsets };
 // <<< END INLINED annotation-dom.js <<<
 // >>> BEGIN INLINED wordbook-float-core.js (由 tools/inline-wordbook-float.js 生成，请勿手改) >>>
 // 本段由 tools/inline-wordbook-float.js 从 wordbook-float-core.js 自动生成。
@@ -1555,6 +1740,15 @@ function onContextMenuInner(e) {
     selection = '';
     selectionUrl = '';
   }
+  // 本地文档选区：带上文本锚点，供「在智能体中解释」问答事后定位回原文。
+  // 普通网页不序列化（锚点离开页面即失效，也避免大页面右键时多一次全文扫描）。
+  let anchor = null;
+  if (selection && String(selection).trim()) {
+    try {
+      const localDoc = /^mb-view:$/i.test(location.protocol) || /^file:$/i.test(location.protocol);
+      if (localDoc) anchor = anDom.anSerializeSelection(document.body) || anPendingAnchor || null;
+    } catch (_) { anchor = anPendingAnchor || null; }
+  }
   ipcRenderer.sendToHost('mb-context-menu', {
     x: e.clientX,
     y: e.clientY,
@@ -1564,6 +1758,7 @@ function onContextMenuInner(e) {
     link,
     selection,
     selectionUrl,
+    anchor,
     // 页面来源信息随右键一起带给外壳，收藏时写进 JSON 便于日后辨认出处
     pageUrl: (typeof location !== 'undefined' && location.href) || '',
     pageTitle: (typeof document !== 'undefined' && document.title) || ''
@@ -2193,6 +2388,23 @@ function anOnClick(e) {
   try {
     const el = e && e.target;
     if (!el || !el.closest) return;
+    // 问答标记优先于标注：标记可能嵌在标注 span 内，点它要回到智能体问答，
+    // 而不是弹批注气泡或跳转标注。
+    const qa = el.closest('[' + anDom.QA_MARK_ATTR + ']');
+    if (qa) {
+      const sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && String(sel).trim()) return; // 正在划词，不当作点击
+      try {
+        qa.classList.add('mb-qa-flash');
+        setTimeout(() => { try { qa.classList.remove('mb-qa-flash'); } catch (_) { /* ignore */ } }, 1100);
+      } catch (_) { /* ignore */ }
+      ipcRenderer.sendToHost('mb-qa-click', {
+        key: qa.getAttribute(anDom.QA_MARK_ATTR) || '',
+        sessionId: qa.getAttribute('data-qa-session') || '',
+        index: Number(qa.getAttribute('data-qa-index')) || 0
+      });
+      return;
+    }
     const span = el.closest('[' + anDom.AN_SPAN_ATTR + ']');
     if (!span) return;
     ipcRenderer.sendToHost('mb-anno-click', {
@@ -2279,6 +2491,24 @@ ipcRenderer.on('mb-anno-apply', (_e, payload) => {
   }
 });
 
+// 宿主下发「文档内问答标记」：会话里带原文锚点的提问在正文对应位置铺常驻高亮。
+// 与标注共用文本偏移基准，各自只清理自己的 span；宿主每次整批下发（先清再铺）。
+ipcRenderer.on('mb-qa-apply', (_e, payload) => {
+  try {
+    const markers = (payload && payload.markers) || [];
+    const r = anDom.anApplyQaMarks(document.body, markers);
+    ipcRenderer.sendToHost('mb-qa-applied', r);
+  } catch (err) {
+    ipcRenderer.sendToHost('mb-qa-applied', {
+      applied: 0, failed: 0, total: 0, error: (err && err.message) || String(err)
+    });
+  }
+});
+
+ipcRenderer.on('mb-qa-clear', () => {
+  try { anDom.anClearQaMarks(document.body); } catch (_) { /* ignore */ }
+});
+
 // 宿主下发跳转请求
 ipcRenderer.on('mb-anno-jump', (_e, payload) => {
   const id = payload && payload.id;
@@ -2293,6 +2523,46 @@ ipcRenderer.on('mb-anno-jump', (_e, payload) => {
     }
   }
   ipcRenderer.sendToHost('mb-anno-jumped', { id: id || '', ok });
+});
+
+// 宿主下发「按问答锚点定位原文」：滚动到该段文字并短暂高亮。
+// PDF 文本层是后台逐页构建的，刚打开/重载时目标页可能还没建好 → 重试几次；
+// 仍失败时退回保存时的 scrollY 近似滚动（至少到大致位置）。
+ipcRenderer.on('mb-anno-jump-anchor', (_e, payload) => {
+  const reqId = (payload && payload.reqId) || '';
+  const anchor = (payload && payload.anchor) || null;
+  const MAX_TRIES = 8;
+  let tries = 0;
+  const report = (obj) => {
+    try { ipcRenderer.sendToHost('mb-anno-anchor-jumped', Object.assign({ reqId }, obj)); } catch (_) { /* ignore */ }
+  };
+  const attempt = () => {
+    tries++;
+    let r = null;
+    try {
+      r = anDom.anLocateAnchor(document.body, anchor, { id: 'mb-qa-locate-' + Date.now() });
+    } catch (err) {
+      r = { ok: false, error: (err && err.message) || String(err) };
+    }
+    if (r && r.ok) {
+      report({ ok: true, page: r.page || 0 });
+      return;
+    }
+    if (tries < MAX_TRIES) {
+      setTimeout(attempt, 350);
+      return;
+    }
+    try {
+      const sy = Number(anchor && anchor.scrollY) || 0;
+      if (sy > 0) {
+        window.scrollTo(0, sy);
+        report({ ok: true, page: Number(anchor && anchor.page) || 0, rough: true });
+        return;
+      }
+    } catch (_) { /* ignore */ }
+    report({ ok: false, error: (r && r.error) || '未能在文档中定位这段原文' });
+  };
+  attempt();
 });
 
 // 宿主下发清空请求（切换文档时）

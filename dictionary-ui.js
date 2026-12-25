@@ -259,6 +259,26 @@
     }
   }
 
+  /**
+   * 「在智能体中解释」附带的上下文：当前文档地址/标题 + 选区文本锚点。
+   * 锚点随问答消息落盘，侧栏里的「定位原文」据此跳回文档对应位置。
+   */
+  function askMetaOfSelection(text) {
+    const doc = currentDoc || {};
+    const meta = {};
+    if (doc.url) meta.url = doc.url;
+    if (doc.docTitle) meta.title = doc.docTitle;
+    const a = currentAnchor && typeof currentAnchor === 'object' ? currentAnchor : null;
+    if (a) {
+      meta.anchor = Object.assign({}, a, {
+        docKey: doc.docKey || '',
+        docTitle: doc.docTitle || '',
+        text: String(text || a.text || '')
+      });
+    }
+    return meta;
+  }
+
   /** 句子选区：不查词，复用卡片上的「AI 翻译 / 在智能体中解释」两个动作。 */
   function renderSentenceCard(text, seq) {
     if (seq !== reqSeq) return;
@@ -279,7 +299,7 @@
     const askBtn = document.createElement('button');
     askBtn.textContent = '在智能体中解释';
     askBtn.addEventListener('click', () => {
-      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {}, { autoSend: true });
+      if (window.mbAgentAsk) window.mbAgentAsk(currentText, askMetaOfSelection(currentText), { autoSend: true });
     });
     actions.appendChild(askBtn);
     body.appendChild(actions);
@@ -393,7 +413,7 @@
     askBtn.addEventListener('click', () => {
       // 文档划词卡片的「在智能体中解释」：写入输入框后直接发送，
       // 省去用户再点一次发送；右键菜单入口仍保持只预填不自动发。
-      if (window.mbAgentAsk) window.mbAgentAsk(currentText, {}, { autoSend: true });
+      if (window.mbAgentAsk) window.mbAgentAsk(currentText, askMetaOfSelection(currentText), { autoSend: true });
     });
     actions.appendChild(askBtn);
     const favBtn = document.createElement('button');

@@ -346,6 +346,32 @@ function listSessions() {
 }
 
 /**
+ * 列出某文档的「问答标记」：扫该文档绑定的会话，取带原文锚点的用户提问。
+ * 文档侧常驻高亮与点标记回到问答都以此为准；会话是唯一真源，不另存副本。
+ */
+function listQaMarkers(docKey) {
+  const key = docKeyOfUrl(docKey);
+  if (!key) return { ok: true, docKey: '', markers: [] };
+  const dir = sessionsDir();
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (_) {
+    return { ok: true, docKey: key, markers: [] };
+  }
+  const sessions = [];
+  for (const name of names) {
+    if (!/\.json$/i.test(name)) continue;
+    const id = name.replace(/\.json$/i, '');
+    if (!isValidSessionId(id)) continue;
+    const s = loadSession(id);
+    if (!s || sessionDocKey(s) !== key) continue;
+    sessions.push(s);
+  }
+  return { ok: true, docKey: key, markers: P.collectQaMarkers(sessions) };
+}
+
+/**
  * 直接落盘一个会话（网页端登录模式专用）。
  * 网页端对话不经过模型接口，因此这里把渲染层攒好的消息直接写成会话文件，
  * 让它同样出现在「历史对话」里；id 为空时新建一个会话。
@@ -394,8 +420,11 @@ function saveRawSession(payload) {
           at: Number(m && m.at) || now
         });
       }
+      const askAnchor = role === 'user' && m ? P.cleanAskAnchor(m.anchor) : null;
       return Object.assign(base, {
         displayText: String((m && m.content) || '').replace(/\s+/g, ' ').slice(0, 200),
+        // 本地文档选区锚点（问答关联原文位置）：续写一次会话不能丢。
+        ...(askAnchor ? { anchor: askAnchor } : {}),
         // 网页端模式的收尾原因：排查「工具块没执行」时用来区分
         // 「模型压根没输出工具块」和「我们提前收尾了」。
         ...(m && m.webEnd ? { webEnd: String(m.webEnd) } : {}),
@@ -2651,12 +2680,16 @@ async function startChat(payload, win) {
     }
   }
   const block = P.formatContextBlock(ctx, ctxOpts);
-  session.messages.push({
+  // 选中原文的位置锚点（本地文档选区）：随消息落盘，侧栏「定位原文」据此跳回文档。
+  const askAnchor = P.cleanAskAnchor(ctx.anchor);
+  const userMsg = {
     role: 'user',
     content: block + text,
     displayText: text,
     at: Date.now()
-  });
+  };
+  if (askAnchor) userMsg.anchor = askAnchor;
+  session.messages.push(userMsg);
   // 只在首条消息记录来源；后续追问不覆盖，导出时可直接引用。
   const userCount = session.messages.filter((m) => m && m.role === 'user').length;
   if (userCount === 1 && !session.sourceUrl) Object.assign(session, sourceMetaFromContext(ctx));
@@ -2871,6 +2904,7 @@ function setupAgent() {
   ipcMain.handle('mb-agent-render-markdown', (_e, src) => P.renderMarkdownSafe(src));
 
   ipcMain.handle('mb-agent-sessions-list', () => listSessions());
+  ipcMain.handle('mb-agent-qa-markers', (_e, docKey) => listQaMarkers(docKey));
   ipcMain.handle('mb-agent-session-for-doc', (_e, payload) => sessionForDocApi(payload));
   ipcMain.handle('mb-agent-session-load', (_e, id) => loadSession(id));
   ipcMain.handle('mb-agent-session-delete', (_e, id) => deleteSession(id));
@@ -2936,6 +2970,7 @@ module.exports = {
   loadConfig,
   saveConfig,
   listSessions,
+  listQaMarkers,
   loadSession,
   saveSession,
   saveRawSession,

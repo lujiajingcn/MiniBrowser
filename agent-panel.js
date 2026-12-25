@@ -1021,6 +1021,7 @@
       if (r && r.ok) {
         if (id === currentId) { currentId = ''; renderWelcome(); }
         selectedIds.delete(id);
+        notifyQaMarksChanged(); // 会话删了：文档里属于它的问答标记一并撤掉
         await refreshSessions();
       } else {
         note('删除失败：' + ((r && r.error) || '未知错误'), 'error');
@@ -1045,13 +1046,54 @@
     return null;
   }
 
-  function bubble(role, text, asHtml, container) {
+  /** 有选区锚点的用户消息：气泡下方挂「定位原文」按钮，点击回跳文档对应位置。 */
+  function attachLocateBtn(wrap, anchor) {
+    if (!wrap || !anchor || typeof anchor !== 'object') return;
+    const start = Number(anchor.start);
+    const end = Number(anchor.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+    wrap.classList.add('ag-msg-has-locate');
+    const page = Number(anchor.page) > 0 ? Math.floor(Number(anchor.page)) : 0;
+    const btn = h('button', 'ag-locate-btn', '定位原文' + (page ? ' · 第 ' + page + ' 页' : ''));
+    btn.type = 'button';
+    const quote = String(anchor.text || '').replace(/\s+/g, ' ').trim();
+    btn.title = '在文档中定位并高亮这段原文' + (quote ? '：' + quote.slice(0, 80) : '');
+    btn.addEventListener('click', async () => {
+      if (btn.dataset.busy === '1') return;
+      btn.dataset.busy = '1';
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '定位中…';
+      let r = null;
+      try {
+        r = window.mbAgentHost && typeof window.mbAgentHost.locateAnchor === 'function'
+          ? await window.mbAgentHost.locateAnchor(anchor)
+          : { ok: false, error: '当前环境不支持定位原文' };
+      } catch (e) {
+        r = { ok: false, error: (e && e.message) || String(e) };
+      }
+      delete btn.dataset.busy;
+      btn.disabled = false;
+      btn.textContent = label;
+      if (r && r.ok) {
+        note(r.rough ? '已定位到大致位置（原文内容可能有变化）' : (r.note || '已定位到原文'), 'muted');
+      } else {
+        note('定位失败：' + ((r && r.error) || '未知原因'), 'error');
+      }
+    });
+    wrap.appendChild(btn);
+  }
+
+  function bubble(role, text, asHtml, container, meta) {
     const target = container || el.messages;
     const wrap = h('div', 'ag-msg ' + role);
+    // 历史消息的原始下标：文档内问答标记点进来时据此滚动到对应气泡。
+    if (meta && Number.isFinite(meta.index)) wrap.setAttribute('data-msg-index', String(meta.index));
     const content = h('div', 'ag-msg-body');
     if (asHtml) content.innerHTML = text;
     else content.textContent = text;
     wrap.appendChild(content);
+    if (role === 'user' && meta && meta.anchor) attachLocateBtn(wrap, meta.anchor);
     target.appendChild(wrap);
     if (target === el.messages) target.scrollTop = target.scrollHeight;
     return content;
@@ -1118,6 +1160,8 @@
           const out = { role: m.role, content: String(m.content || '') };
           if (m.role === 'tool' && m.name) out.name = m.name;
           if (m.at) out.at = m.at;
+          // 本地文档选区锚点：续写/再落盘时保留（网页端模式的「定位原文」依赖它）。
+          if (m.role === 'user' && m.anchor && typeof m.anchor === 'object') out.anchor = m.anchor;
           // assistant 的 tool_calls / webEnd 也要带上：saveRawSession 依赖它们
           // 原样落盘，加载时丢掉的话一次续写就把工具记录抹掉了。
           if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
@@ -1132,16 +1176,19 @@
       const allMsgs = s.messages || [];
       const HISTORY_PAGE = 200;
       let shown = allMsgs.length;
-      const renderOne = async (m, container) => {
-        if (m.role === 'user') bubble('user', m.displayText || m.content || '', false, container);
-        else if (m.role === 'assistant') {
+      const renderOne = async (m, container, index) => {
+        // 原始下标写到气泡 data-msg-index：文档内问答标记点进来按它定位气泡。
+        const idx = Number.isFinite(index) ? index : undefined;
+        if (m.role === 'user') {
+          bubble('user', m.displayText || m.content || '', false, container, { anchor: m.anchor, index: idx });
+        } else if (m.role === 'assistant') {
           const text = String(m.content || '');
           const hasToolCalls = Array.isArray(m.toolCalls) && m.toolCalls.length > 0;
           // 只调用工具的中间轮次没有正文：跳过空占位气泡，紧跟其后的工具行
           // 已经表达这一步，避免历史里又出现文字/工具分组错位。
           if (!text.trim() && hasToolCalls) return;
           const html = text ? await htmlOf(text) : null;
-          bubble('assistant', html || text || '(空回答)', !!html, container);
+          bubble('assistant', html || text || '(空回答)', !!html, container, { index: idx });
         } else if (m.role === 'tool') {
           toolItem(toolInfoFromMessage(m), container);
         }
@@ -1157,9 +1204,9 @@
         const frag = document.createDocumentFragment();
         const tmp = h('div');
         (async () => {
-          for (const m of page) {
+          for (let i = 0; i < page.length; i++) {
             tmp.innerHTML = '';
-            await renderOne(m, tmp);
+            await renderOne(page[i], tmp, start + i);
             while (tmp.firstChild) frag.appendChild(tmp.firstChild);
           }
           el.messages.insertBefore(frag, olderBtn.nextSibling);
@@ -1173,15 +1220,109 @@
         countTip = h('div', 'ag-note muted', '仅显示最近 ' + HISTORY_PAGE + ' 条，共 ' + allMsgs.length + ' 条');
         el.messages.appendChild(countTip);
         el.messages.appendChild(olderBtn);
-        shown = allMsgs.length;
+        // shown 是「已渲染窗口的最旧消息下标」，首屏渲染的是最后 HISTORY_PAGE 条。
+        // 原实现写成 allMsgs.length（总条数）→ 首点「加载更早」会再取一遍最后 200 条，
+        // 气泡成对重复；这里按窗口起点初始化。
+        shown = Math.max(0, allMsgs.length - HISTORY_PAGE);
       }
-      for (const m of allMsgs.slice(-HISTORY_PAGE)) await renderOne(m);
+      const firstShown = Math.max(0, allMsgs.length - HISTORY_PAGE);
+      for (let i = firstShown; i < allMsgs.length; i++) await renderOne(allMsgs[i], undefined, i);
       if (!el.messages.children.length) renderWelcome();
       el.messages.scrollTop = el.messages.scrollHeight;
       renderSessions();
     } catch (e) {
       note('读取会话失败：' + ((e && e.message) || e), 'error');
     }
+  }
+
+  /** 轮询等待条件成立（最多 ms 毫秒）。 */
+  function waitUntil(cond, ms) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const tick = () => {
+        let ok = false;
+        try { ok = !!cond(); } catch (_) { ok = false; }
+        if (ok || Date.now() - t0 >= ms) { resolve(ok); return; }
+        setTimeout(tick, 40);
+      };
+      tick();
+    });
+  }
+
+  /**
+   * 定位到会话里的一条消息（文档内问答标记点击用）。
+   * 历史默认只渲染最近 200 条：目标更早时自动点「加载更早」直到气泡出现；
+   * 新发出的气泡没经过历史渲染（没有 data-msg-index），按提问文字兜底并整页重读。
+   */
+  async function openMessage(sessionId, index, question) {
+    if (window.setSidebarCollapsed) {
+      try { window.setSidebarCollapsed(false); } catch (_) { /* ignore */ }
+    }
+    const sid = String(sessionId || '');
+    if (!sid) return { ok: false, error: '缺少会话标识' };
+    const idx = Number(index);
+    if (currentId !== sid) {
+      await loadChat(sid);
+      if (currentId !== sid) return { ok: false, error: '对应的历史会话不存在（可能已删除）' };
+    }
+    const findIdx = () => {
+      if (!Number.isFinite(idx)) return null;
+      const nodes = el.messages.querySelectorAll('.ag-msg[data-msg-index]');
+      for (const n of nodes) {
+        if (Number(n.getAttribute('data-msg-index')) === idx) return n;
+      }
+      return null;
+    };
+    const findByQuestion = () => {
+      const q = String(question || '').replace(/\s+/g, ' ').trim();
+      if (!q) return null;
+      const probe = q.slice(0, 120);
+      const nodes = el.messages.querySelectorAll('.ag-msg.user');
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const txt = String(nodes[i].textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt === q || (probe.length >= 8 && txt.indexOf(probe) >= 0)) return nodes[i];
+      }
+      return null;
+    };
+    let target = findIdx();
+    let guard = 0;
+    while (!target && guard++ < 100) {
+      const olderBtn = el.messages.querySelector('.ag-load-older');
+      if (!olderBtn) break;
+      const beforeCount = el.messages.querySelectorAll('.ag-msg').length;
+      const beforeText = String(olderBtn.textContent || '');
+      olderBtn.click();
+      // 「加载更早」是异步分页（每页 200 条，渲染完才插入/更新按钮文案）：
+      // 等按钮文案变化、按钮消失或气泡数增加，避免连点把同一页加载两遍。
+      await waitUntil(() => {
+        const b = el.messages.querySelector('.ag-load-older');
+        if (!b) return true;
+        if (String(b.textContent || '') !== beforeText) return true;
+        return el.messages.querySelectorAll('.ag-msg').length > beforeCount;
+      }, 2500);
+      target = findIdx();
+    }
+    // 本次刚发出的气泡没有下标：先按文字找；找不到且不在流式中则整页重读历史一次。
+    if (!target) target = findByQuestion();
+    if (!target && !streamingId) {
+      await loadChat(sid);
+      target = findIdx() || findByQuestion();
+    }
+    if (!target) return { ok: false, error: '未在对话中找到这条提问' };
+    try { target.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {
+      try { target.scrollIntoView(); } catch (_) { /* ignore */ }
+    }
+    target.classList.add('ag-msg-flash');
+    setTimeout(() => { try { target.classList.remove('ag-msg-flash'); } catch (_) { /* ignore */ } }, 1800);
+    return { ok: true };
+  }
+
+  // 文档内问答标记点击入口（qa-mark-ui.js 调用）。
+  window.mbAgentOpenMessage = openMessage;
+
+  /** 会话里的问答锚点有变化（新提问落盘 / 删除会话）：通知文档侧刷新标记。 */
+  function notifyQaMarksChanged() {
+    try { window.dispatchEvent(new CustomEvent('mb-qa-markers-changed')); } catch (_) { /* ignore */ }
   }
 
   function finishStream() {
@@ -1335,6 +1476,8 @@
         if (!ctx[k] && meta[k]) ctx[k] = meta[k];
       }
       if (!ctx.selection && meta.selection) ctx.selection = meta.selection;
+      // 本地文档选区锚点：随问题一起送去落盘与「定位原文」。
+      if (!ctx.anchor && meta.anchor && typeof meta.anchor === 'object') ctx.anchor = meta.anchor;
     }
     if (pendingSelection) ctx.selection = pendingSelection;
     // 用户在信息流标题等链接上选中文字时，把该链接的正文也读出来一起给模型，
@@ -1405,7 +1548,9 @@
         if (waitingNote && waitingNote.parentNode) waitingNote.parentNode.removeChild(waitingNote);
       }
     }
-    bubble('user', text);
+    // 本地文档选区定位信息：气泡下挂「定位原文」，随问题一起进上下文落盘。
+    const askAnchor = context && context.anchor && typeof context.anchor === 'object' ? context.anchor : null;
+    bubble('user', text, false, null, { anchor: askAnchor });
     el.input.value = '';
     syncSendState();
     updateContextChip('');
@@ -1422,9 +1567,12 @@
         text,
         context
       });
-      if (r && r.ok && r.sessionId && r.sessionId !== currentId) {
-        currentId = r.sessionId;
-        refreshSessions();
+      if (r && r.ok) {
+        notifyQaMarksChanged(); // 本次提问（带锚点）已落盘：文档侧刷新问答标记
+        if (r.sessionId && r.sessionId !== currentId) {
+          currentId = r.sessionId;
+          refreshSessions();
+        }
       } else if (!r || !r.ok) {
         if (answerEl) answerEl.textContent = '发送失败：' + ((r && r.error) || '未知错误');
         finishStream();
@@ -1766,6 +1914,7 @@
     const parts = [];
     if (c.url) parts.push('当前网页：' + (c.title || '') + '（' + c.url + '）');
     if (c.pageText) parts.push('当前网页正文（已截断）：\n' + String(c.pageText).slice(0, 6000));
+    if (c.anchor && Number(c.anchor.page) > 0) parts.push('我选中的文字位于第 ' + Math.floor(Number(c.anchor.page)) + ' 页');
     if (c.selection) parts.push('我选中的文字：\n' + String(c.selection).slice(0, 2000));
     if (!parts.length) return text;
     return parts.join('\n\n') + '\n\n【我的问题】\n' + text;
@@ -1801,6 +1950,7 @@
         messages: webMessages
       });
       if (r && r.ok) {
+        notifyQaMarksChanged(); // 网页端会话落盘后同样刷新文档问答标记
         if (r.sessionId && r.sessionId !== currentId) currentId = r.sessionId;
         refreshSessions();
       }
@@ -1843,7 +1993,15 @@
       return;
     }
     const requestId = 'web-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
-    bubble('user', text);
+    // 上下文必须在清空待发送元数据之前采集：gatherContext 读的是当前选区和来源信息。
+    let ctx = null;
+    if (el.webPageChk.checked) {
+      try { ctx = await gatherContext(); } catch (_) { ctx = null; }
+    }
+    const askAnchor = ctx && ctx.anchor && typeof ctx.anchor === 'object'
+      ? ctx.anchor
+      : ((window.mbAgentPendingMeta && window.mbAgentPendingMeta.anchor) || null);
+    bubble('user', text, false, null, { anchor: askAnchor });
     el.input.value = '';
     syncSendState();
     updateContextChip('');
@@ -1851,15 +2009,10 @@
     window.mbAgentPendingSelection = '';
     setStreaming(requestId);
     answerEl = bubble('assistant', '正在通过网页端思考…');
-    webMessages.push({ role: 'user', content: text });
+    webMessages.push(Object.assign({ role: 'user', content: text }, askAnchor ? { anchor: askAnchor } : {}));
 
     let question = text;
-    if (el.webPageChk.checked) {
-      try {
-        const ctx = await gatherContext();
-        question = buildWebQuestion(text, ctx);
-      } catch (_) { /* 上下文失败不阻断提问 */ }
-    }
+    if (ctx) question = buildWebQuestion(text, ctx);
 
     // 工具提示词：网页版聊天没有 system 提示位，只能拼在本次会话的第一条消息前面。
     let prompt = '';
@@ -2179,6 +2332,7 @@
           if (r && r.ok) {
             if (selectedIds.has(currentId)) { currentId = ''; renderWelcome(); }
             note('已删除 ' + (r.changed || 0) + ' 个对话', 'muted');
+            notifyQaMarksChanged();
             await refreshSessions();
           } else note('批量删除失败：' + ((r && r.error) || '未知错误'), 'error');
         } catch (err) {
