@@ -478,7 +478,9 @@ function headerOf(headers, name) {
 
 function authError(status) {
   if (status === 401) return 'WebDAV 认证失败（HTTP 401），请检查用户名和应用密码';
-  if (status === 403) return 'WebDAV 拒绝访问（HTTP 403），请检查目录权限';
+  if (status === 403) {
+    return 'WebDAV 拒绝访问（HTTP 403）：请确认同步目录已在云端建好且有读写权限；坚果云还需在网页端「账户信息 → 安全选项」关闭微信二次验证，并使用「第三方应用管理」生成的应用密码';
+  }
   return 'WebDAV 请求失败：HTTP ' + status;
 }
 
@@ -525,9 +527,10 @@ function createWebdavClient(opts) {
   const transport = o.transport || nodeTransport;
   const timeoutMs = o.timeoutMs || 20000;
 
-  function urlOf(p) {
+  function urlOf(p, withSlash) {
     const segs = String(p == null ? '' : p).split('/').filter(Boolean).map(encodeURIComponent);
-    return baseUrl + (segs.length ? '/' + segs.join('/') : '');
+    // 目录类请求（MKCOL/PROPFIND）带尾斜杠：部分服务（如坚果云）对不带斜杠的目录直接拒绝或重定向
+    return baseUrl + (segs.length ? '/' + segs.join('/') : '') + (withSlash ? '/' : '');
   }
 
   async function call(method, p, reqOpts) {
@@ -539,7 +542,7 @@ function createWebdavClient(opts) {
     let timer = null;
     try {
       const result = await Promise.race([
-        transport({ url: urlOf(p), method, headers, body: body == null ? undefined : body }),
+        transport({ url: urlOf(p, ro.slash), method, headers, body: body == null ? undefined : body }),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error('请求超时（' + Math.round(timeoutMs / 1000) + ' 秒）')), timeoutMs);
         })
@@ -589,12 +592,17 @@ function createWebdavClient(opts) {
       return { ok: false, status: r.status, error: '上传失败：HTTP ' + r.status };
     },
 
-    /** 创建集合（目录）。已存在（405/301）视为成功。 */
+    /**
+     * 创建集合（目录）。已存在（RFC 为 405，部分服务返回 301/403）视为成功。
+     * 注意：403 不在这里当成权限错误上报，由调用方用 PROPFIND 复核目录是否其实已存在
+     * （坚果云对已存在目录/受限位置 MKCOL 会返回 403）。
+     */
     async mkcol(p) {
-      const r = await call('MKCOL', p);
+      const r = await call('MKCOL', p, { slash: true });
       if (r.__netError) return { ok: false, error: netErr(r) };
       if (r.status === 200 || r.status === 201 || r.status === 204 || r.status === 405 || r.status === 301) return { ok: true };
-      if (r.status === 401 || r.status === 403) return { ok: false, status: r.status, error: authError(r.status) };
+      if (r.status === 401) return { ok: false, status: 401, error: authError(401) };
+      if (r.status === 403) return { ok: false, status: 403, error: '创建远端目录被拒绝（HTTP 403）' };
       if (r.status === 409) return { ok: false, status: 409, error: '上级目录不存在，请检查 WebDAV 地址' };
       return { ok: false, status: r.status, error: '创建远端目录失败：HTTP ' + r.status };
     },
@@ -607,7 +615,10 @@ function createWebdavClient(opts) {
       return { ok: false, status: r.status, error: '删除远端文件失败：HTTP ' + r.status };
     },
 
-    /** 列出目录下的 .json 文件名（PROPFIND Depth:1）。 */
+    /**
+     * 列出目录下的 .json 文件名（PROPFIND Depth:1）。
+     * 返回 { ok, exists, names }：404 表示目录不存在（ok 为真、exists 为假）。
+     */
     async list(p) {
       const body = Buffer.from(
         '<?xml version="1.0" encoding="utf-8"?>' +
@@ -616,13 +627,14 @@ function createWebdavClient(opts) {
       );
       const r = await call('PROPFIND', p, {
         headers: { depth: '1', 'content-type': 'application/xml; charset=utf-8' },
-        body
+        body,
+        slash: true
       });
-      if (r.__netError) return { ok: false, error: netErr(r) };
-      if (r.status === 404) return { ok: true, names: [] };
-      if (r.status === 401 || r.status === 403) return { ok: false, status: r.status, error: authError(r.status) };
-      if (r.status !== 207 && r.status !== 200) return { ok: false, status: r.status, error: '列出远端目录失败：HTTP ' + r.status };
-      return { ok: true, names: parsePropfindNames(r.body) };
+      if (r.__netError) return { ok: false, exists: false, error: netErr(r) };
+      if (r.status === 404) return { ok: true, exists: false, names: [] };
+      if (r.status === 401 || r.status === 403) return { ok: false, exists: false, status: r.status, error: authError(r.status) };
+      if (r.status !== 207 && r.status !== 200) return { ok: false, exists: false, status: r.status, error: '列出远端目录失败：HTTP ' + r.status };
+      return { ok: true, exists: true, names: parsePropfindNames(r.body) };
     }
   };
 }

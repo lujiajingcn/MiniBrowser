@@ -194,8 +194,10 @@ test('文件名校验与 PROPFIND 解析', () => {
 
 // ================= 二、假 WebDAV 服务器 =================
 
-function startFakeWebdav(authUser, authPass) {
+function startFakeWebdav(authUser, authPass, opts) {
+  const option = opts || {};
   const dirs = new Set(['/dav']);
+  if (option.baseExists) dirs.add('/dav/MiniBrowser');
   const files = new Map(); // path -> { buf, etag }
   let seq = 0;
   const authHeader = 'Basic ' + Buffer.from(authUser + ':' + authPass, 'utf8').toString('base64');
@@ -223,7 +225,8 @@ function startFakeWebdav(authUser, authPass) {
       const method = req.method;
 
       if (method === 'MKCOL') {
-        if (dirs.has(urlPath)) { res.writeHead(405); res.end(); return; }
+        if (option.mkcolForbidden) { res.writeHead(403); res.end(); return; }
+        if (dirs.has(urlPath)) { res.writeHead(option.mkcolExistingStatus || 405); res.end(); return; }
         const parent = urlPath.slice(0, urlPath.lastIndexOf('/')) || '/';
         if (!dirs.has(parent)) { res.writeHead(409); res.end(); return; }
         dirs.add(urlPath);
@@ -233,6 +236,7 @@ function startFakeWebdav(authUser, authPass) {
       }
 
       if (method === 'PROPFIND') {
+        if (option.propfindForbidden) { res.writeHead(403); res.end(); return; }
         if (!dirs.has(urlPath)) { res.writeHead(404); res.end(); return; }
         const entries = ['<d:response><d:href>' + xmlEsc(encodeURI(urlPath) + '/') + '</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>'];
         for (const [fp, f] of files) {
@@ -514,6 +518,106 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
     const wrong = await SYNC.runSync({ config: { url: dav.baseUrl, username: 'alice', password: 'nope' }, transport: core.nodeTransport });
     assert.equal(wrong.ok, false);
     assert.match(wrong.error, /认证失败/);
+  } finally {
+    await dav.close();
+  }
+});
+
+// ================= 五、坚果云等服务的目录兼容 =================
+
+test('兼容：基础目录已存在 + 对已存在目录 MKCOL 返回 403（坚果云行为）仍能同步', async () => {
+  const dav = await startFakeWebdav('alice', 'secret', { baseExists: true, mkcolExistingStatus: 403 });
+  const A = makeDevice('devCompatA');
+  const clipName = '20261224-120000-0-兼容.json';
+  try {
+    const SYNC = require('./webdav-sync.js');
+    useDevice(A);
+    fs.writeFileSync(path.join(A.clips, clipName), JSON.stringify({ type: 'text-clip', schemaVersion: 1, text: 'x', title: '兼容', savedAt: '2026-12-24T12:00:00.000Z' }));
+    const r = await SYNC.runSync({ config: { url: dav.baseUrl, username: 'alice', password: 'secret' }, transport: core.nodeTransport });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(dav.dirs.has('/dav/MiniBrowser/clips'), true);
+    assert.equal(dav.files.has('/dav/MiniBrowser/clips/' + clipName), true);
+  } finally {
+    await dav.close();
+  }
+});
+
+test('兼容：服务端完全禁止 MKCOL（始终 403）时降级扁平布局并完成双设备同步', async () => {
+  const dav = await startFakeWebdav('alice', 'secret', { baseExists: true, mkcolForbidden: true });
+  const A = makeDevice('devFlatA');
+  const B = makeDevice('devFlatB');
+  const clipName = '20261224-120100-0-扁平.json';
+  const hash = 'c'.repeat(24) + '.json';
+  const phash = 'd'.repeat(24) + '.json';
+  try {
+    const SYNC = require('./webdav-sync.js');
+    const config = { url: dav.baseUrl, username: 'alice', password: 'secret' };
+    const run = (dev) => {
+      useDevice(dev);
+      return SYNC.runSync({ config, transport: core.nodeTransport });
+    };
+
+    useDevice(A);
+    fs.writeFileSync(path.join(A.clips, clipName), JSON.stringify({ type: 'text-clip', schemaVersion: 1, text: '扁平布局', title: '扁平', savedAt: '2026-12-24T12:01:00.000Z' }));
+    fs.writeFileSync(path.join(A.annotations, hash), JSON.stringify({
+      type: 'annotations-doc', schemaVersion: 1, docKey: 'file:///flat.pdf', title: '扁平',
+      items: [{ id: 'f1', type: 'highlight', text: '重点', updatedAt: '2026-01-01T00:00:00.000Z' }]
+    }));
+    fs.writeFileSync(path.join(A.progress, phash), JSON.stringify({
+      type: 'reading-progress-doc', docKey: 'file:///flat.pdf', title: '扁平', mode: 'page', page: 8,
+      createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z'
+    }));
+
+    let r = await run(A);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(dav.files.has('/dav/MiniBrowser/clips~' + clipName), true);
+    assert.equal(dav.files.has('/dav/MiniBrowser/annotations~' + hash), true);
+    assert.equal(dav.files.has('/dav/MiniBrowser/progress~' + phash), true);
+    assert.equal(dav.dirs.has('/dav/MiniBrowser/clips'), false);
+    const st = JSON.parse(fs.readFileSync(A.stateFile, 'utf8'));
+    assert.equal(st.layout, 'flat');
+
+    r = await run(A);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    assert.equal(r.changed.length, 0);
+
+    r = await run(B);
+    assert.equal(r.ok, true, JSON.stringify(r));
+    useDevice(B);
+    assert.equal(fs.existsSync(path.join(B.clips, clipName)), true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(B.annotations, hash), 'utf8')).items.length, 1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(B.progress, phash), 'utf8')).page, 8);
+  } finally {
+    await dav.close();
+  }
+});
+
+test('兼容：基础目录不可访问（403）时报错包含坚果云二次验证指引且不写入任何文件', async () => {
+  const dav = await startFakeWebdav('alice', 'secret', { propfindForbidden: true, mkcolForbidden: true });
+  const A = makeDevice('devForbidden');
+  try {
+    const SYNC = require('./webdav-sync.js');
+    useDevice(A);
+    const r = await SYNC.runSync({ config: { url: dav.baseUrl, username: 'alice', password: 'secret' }, transport: core.nodeTransport });
+    assert.equal(r.ok, false);
+    assert.match(String(r.error), /HTTP 403/);
+    assert.match(String(r.error), /微信二次验证/);
+    assert.equal(dav.files.size, 0);
+  } finally {
+    await dav.close();
+  }
+});
+
+test('兼容：同步目录不存在且禁止自动创建时报错引导先建文件夹', async () => {
+  const dav = await startFakeWebdav('alice', 'secret', { mkcolForbidden: true });
+  const A = makeDevice('devNoBase');
+  try {
+    const SYNC = require('./webdav-sync.js');
+    useDevice(A);
+    const r = await SYNC.runSync({ config: { url: dav.baseUrl, username: 'alice', password: 'secret' }, transport: core.nodeTransport });
+    assert.equal(r.ok, false);
+    assert.match(String(r.error), /先在坚果云等云端的网页端手动创建/);
+    assert.equal(dav.files.size, 0);
   } finally {
     await dav.close();
   }

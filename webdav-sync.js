@@ -102,10 +102,14 @@ function readState() {
   try {
     const obj = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
     if (obj && typeof obj === 'object') {
-      return { version: 1, base: obj.base && typeof obj.base === 'object' ? obj.base : {} };
+      return {
+        version: 1,
+        base: obj.base && typeof obj.base === 'object' ? obj.base : {},
+        layout: obj.layout === 'flat' ? 'flat' : 'dirs'
+      };
     }
   } catch (_) { /* 首次同步或状态文件损坏：按无 base 做并集 */ }
-  return { version: 1, base: {} };
+  return { version: 1, base: {}, layout: 'dirs' };
 }
 
 function saveState(state) {
@@ -285,7 +289,7 @@ async function syncOneDoc(dc, name, baseDoc, localInfo, remoteInfo, ctx) {
   let remoteDoc = remoteInfo.doc;
   let remoteExists = remoteInfo.exists;
   let etag = remoteInfo.etag || '';
-  const remotePath = dc.remoteDir + '/' + name;
+  const remotePath = ctx.remotePath(dc, name);
   const localPath = path.join(dc.dir, name);
 
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -350,9 +354,9 @@ async function syncDocDir(dc, ctx) {
   } catch (e) {
     if (!e || e.code !== 'ENOENT') { errors.push(dc.label + '：无法读取本地目录'); return; }
   }
-  const lr = await client.list(dc.remoteDir);
+  const lr = await ctx.listDataset(dc);
   if (!lr.ok) { errors.push(dc.label + '：' + lr.error); return; }
-  const remoteNames = new Set(lr.names.filter((n) => dc.accept(n)));
+  const remoteNames = lr.names;
 
   const baseObj = (state.base[dc.id] && typeof state.base[dc.id] === 'object') ? state.base[dc.id] : {};
   const names = new Set([...Object.keys(baseObj), ...localNames, ...remoteNames]);
@@ -379,7 +383,7 @@ async function syncDocDir(dc, ctx) {
     let remoteDoc = null;
     let etag = '';
     if (remoteExists) {
-      const rr = await client.get(dc.remoteDir + '/' + name);
+      const rr = await client.get(ctx.remotePath(dc, name));
       if (!rr.ok) {
         errors.push(dc.label + '：' + rr.error);
         if (hadBase) nextBase[name] = baseDoc;
@@ -425,9 +429,9 @@ async function syncClips(dc, ctx) {
   } catch (e) {
     if (!e || e.code !== 'ENOENT') { errors.push(dc.label + '：无法读取本地目录'); return; }
   }
-  const lr = await client.list(dc.remoteDir);
+  const lr = await ctx.listDataset(dc);
   if (!lr.ok) { errors.push(dc.label + '：' + lr.error); return; }
-  const remoteNames = new Set(lr.names.filter((n) => dc.accept(n)));
+  const remoteNames = lr.names;
 
   const baseObj = (state.base[dc.id] && typeof state.base[dc.id] === 'object') ? state.base[dc.id] : {};
   const plan = core.planFileSet(baseObj, localNames, remoteNames);
@@ -442,7 +446,7 @@ async function syncClips(dc, ctx) {
       if (hasOwn(baseObj, n)) nextBase[n] = true;
       continue;
     }
-    const r = await client.put(dc.remoteDir + '/' + n, buf, { contentType: 'application/json; charset=utf-8' });
+    const r = await client.put(ctx.remotePath(dc, n), buf, { contentType: 'application/json; charset=utf-8' });
     if (!r.ok) {
       errors.push(dc.label + '：' + n + ' 上传失败：' + r.error);
       if (hasOwn(baseObj, n)) nextBase[n] = true;
@@ -452,7 +456,7 @@ async function syncClips(dc, ctx) {
   }
 
   for (const n of plan.download) {
-    const r = await client.get(dc.remoteDir + '/' + n);
+    const r = await client.get(ctx.remotePath(dc, n));
     if (!r.ok) {
       errors.push(dc.label + '：' + r.error);
       if (hasOwn(baseObj, n)) nextBase[n] = true;
@@ -473,7 +477,7 @@ async function syncClips(dc, ctx) {
   }
 
   for (const n of plan.deleteRemote) {
-    const r = await client.del(dc.remoteDir + '/' + n);
+    const r = await client.del(ctx.remotePath(dc, n));
     if (!r.ok) {
       errors.push(dc.label + '：' + n + ' 删除失败：' + r.error);
       if (hasOwn(baseObj, n)) nextBase[n] = true;
@@ -536,18 +540,18 @@ function buildDatasets(dirs, ctx) {
     ],
     docs: [
       {
-        id: 'annotations', label: '文档标注', dir: dirs.annotations, remoteDir: 'annotations',
+        id: 'annotations', label: '文档标注', dir: dirs.annotations, remoteDir: 'annotations', prefix: 'annotations~',
         accept: (name) => /^[0-9a-f]{24}\.json$/i.test(name),
         merge: core.mergeAnnotationsDoc
       },
       {
-        id: 'progress', label: '阅读进度', dir: dirs.progress, remoteDir: 'progress',
+        id: 'progress', label: '阅读进度', dir: dirs.progress, remoteDir: 'progress', prefix: 'progress~',
         accept: (name) => /^[0-9a-f]{24}\.json$/i.test(name),
         merge: core.mergeProgress
       }
     ],
     clips: {
-      id: 'clips', label: '文字收藏', dir: dirs.clips, remoteDir: 'clips',
+      id: 'clips', label: '文字收藏', dir: dirs.clips, remoteDir: 'clips', prefix: 'clips~',
       accept: (name) => core.isSafeSyncName(name)
     }
   };
@@ -555,27 +559,96 @@ function buildDatasets(dirs, ctx) {
 
 // ---------------- 同步主流程 ----------------
 
+/**
+ * 确保远端目录可用，兼容坚果云等服务对 MKCOL 的非常规返回：
+ *  - 先 PROPFIND 探测：目录已存在就直接用，不做多余的 MKCOL（有的服务对已存在目录 MKCOL 返回 403）；
+ *  - 不存在再 MKCOL；MKCOL 失败后用 PROPFIND 复核（目录可能已被别的设备建好）；
+ *  - 仍不可用返回 { ok:false, status, error }，status 为 401/0 表示认证或网络问题（不该降级布局）。
+ */
+async function ensureRemoteDir(client, p) {
+  const first = await client.list(p);
+  if (first.ok && first.exists) return { ok: true };
+  if (first.ok) {
+    const mk = await client.mkcol(p);
+    if (mk.ok) return { ok: true };
+    if (mk.status === 401) return { ok: false, status: 401, error: mk.error };
+    const again = await client.list(p);
+    if (again.ok && again.exists) return { ok: true };
+    if (mk.status === 403 || mk.status === 405) {
+      const what = p ? '子目录「' + p + '」' : '同步目录';
+      return {
+        ok: false,
+        status: mk.status,
+        error: '远端' + what + '不存在，且无法通过 WebDAV 自动创建（HTTP ' + mk.status + '）：请先在坚果云等云端的网页端手动创建该文件夹，并把 WebDAV 地址填为它的完整路径'
+      };
+    }
+    return { ok: false, status: mk.status || 0, error: mk.error };
+  }
+  if (first.status === 401) return { ok: false, status: 401, error: first.error };
+  const mk = await client.mkcol(p);
+  if (mk.ok) return { ok: true };
+  const again = await client.list(p);
+  if (again.ok && again.exists) return { ok: true };
+  if (!mk.status) return { ok: false, status: 0, error: mk.error };
+  return { ok: false, status: mk.status, error: mk.status === 403 ? first.error : mk.error };
+}
+
 async function syncWithClient(client, opts) {
   const o = opts || {};
   const changed = new Set();
   const errors = [];
 
-  // 确保远端目录存在（已存在返回 405，客户端按成功处理）
-  const mkBase = await client.mkcol('');
-  if (!mkBase.ok) return { ok: false, error: mkBase.error, changed: [], errors: [mkBase.error] };
+  // ---- 远端目录准备 ----
+  // 基础目录：先探测是否存在，不存在再创建；都不行就按失败返回（403 已带排查指引）。
+  const baseDir = await ensureRemoteDir(client, '');
+  if (!baseDir.ok) return { ok: false, error: baseDir.error, changed: [], errors: [baseDir.error] };
+
+  // 子目录：支持创建就用「子目录布局」；服务端禁止 MKCOL（如返回 403）时降级为
+  // 「全部放基础目录 + 文件名前缀」的扁平布局，避免整个同步被目录创建卡死。
+  let layout = 'dirs';
   for (const d of REMOTE_DIRS) {
-    const r = await client.mkcol(d);
-    if (!r.ok) return { ok: false, error: r.error, changed: [], errors: [r.error] };
+    const r = await ensureRemoteDir(client, d);
+    if (r.ok) continue;
+    if (r.status === 401 || r.status === 0) {
+      return { ok: false, error: r.error, changed: [], errors: [r.error] };
+    }
+    layout = 'flat';
+    break;
   }
 
   const state = readState();
+  if (state.layout !== layout) {
+    // 布局变化会整体改变远端文件路径：这些数据集按首次同步做并集，避免把旧布局文件误判成被删除
+    for (const id of ['annotations', 'progress', 'clips']) delete state.base[id];
+    state.layout = layout;
+  }
   const dirs = getLocalDirs();
   const ctx = {
     client,
     state,
     changed,
     errors,
-    removeLocal: o.removeLocal || trashLocalFile
+    layout,
+    removeLocal: o.removeLocal || trashLocalFile,
+    remotePath(dc, name) {
+      return layout === 'flat' ? dc.prefix + name : dc.remoteDir + '/' + name;
+    },
+    /** 列出某个数据集的远端文件名（集合），扁平布局下按前缀过滤并还原原始文件名。 */
+    async listDataset(dc) {
+      const lr = await client.list(layout === 'flat' ? '' : dc.remoteDir);
+      if (!lr.ok) return { ok: false, error: lr.error };
+      const names = new Set();
+      for (const n of lr.names) {
+        if (layout === 'flat') {
+          if (!n.startsWith(dc.prefix)) continue;
+          const raw = n.slice(dc.prefix.length);
+          if (dc.accept(raw)) names.add(raw);
+        } else if (dc.accept(n)) {
+          names.add(n);
+        }
+      }
+      return { ok: true, names };
+    }
   };
   const sets = buildDatasets(dirs, ctx);
 

@@ -2779,6 +2779,15 @@ body.tile-resizing .tile-drag-shield {
   accent-color: var(--accent);
 }
 
+/* 同步配置说明：小号辅助文字 */
+.settings-note {
+  padding: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-secondary);
+  word-break: break-all;
+}
+
 /* 下载目录：路径可能很长，单行截断，完整路径放 title */
 .dl-dir {
   max-width: 150px;
