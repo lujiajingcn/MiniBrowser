@@ -2934,22 +2934,23 @@ function lockSidebarLayoutUntilAdjusted() {
   void document.body.offsetWidth;
 }
 
-/** 当前窗口是否满足「带遮罩切换侧边栏」的条件（桌面正式窗口、非透明模式）。 */
+/** 当前窗口是否满足「带遮罩切换侧边栏」的条件（桌面正式窗口）。
+ *  透明 / 完全透明模式同样走遮罩：遮罩窗口本身是透明窗口、按截图的 alpha
+ *  通道显示，切换期间主窗口由主进程临时隐藏（opacity=0），遮罩透明处直接
+ *  透出桌面（见 sidebar-cover.js），避免透明模式下 resize 中间帧裸露。 */
 function sidebarCoverEligible() {
   const api = window.electronAPI;
   const hasSyncApi = !!(api &&
     typeof api.canAdjustWindowForSidebarSync === 'function' &&
     typeof api.adjustWindowForSidebarSync === 'function');
   const canSyncAdjust = hasSyncApi && !!api.canAdjustWindowForSidebarSync();
-  const isTransparentMode = document.body.classList.contains('transparent') ||
-    document.body.classList.contains('full-transparent');
-  return !!(canSyncAdjust && !isTransparentMode && appMainEl && api &&
+  return !!(canSyncAdjust && appMainEl && api &&
     typeof api.sidebarCoverPrepare === 'function' &&
     typeof api.sidebarCoverHide === 'function');
 }
 
 // 侧边栏展开/收起统一入口（锁定布局 → 更新外观 → 调整窗口 → 等宽度生效 → 释放锁定）：
-//  - 默认无遮罩（启动初始化、透明模式、遮罩准备失败回退）；
+//  - 默认无遮罩（启动初始化、遮罩准备失败回退）；
 //  - opts.cover 为 true 且满足条件时，先盖置顶遮罩再调整窗口，待主窗口绘制完新帧后撤掉，
 //    避免 Windows 上窗口移动/缩放瞬间露出旧画面造成「闪一下」。
 async function setSidebarCollapsed(collapsed, opts) {
@@ -3018,7 +3019,9 @@ async function setSidebarCollapsed(collapsed, opts) {
       mode: on ? 'collapse' : 'expand',
       delta,
       rect: { x: ar.x, y: ar.y, width: ar.width, height: ar.height },
-      bgColor
+      bgColor,
+      // 透明模式：遮罩按截图 alpha 显示、主窗口切换期间临时隐藏（见 sidebar-cover.js）
+      transparent: isTransparent() || isFullTransparent()
     });
     if (!prep || !prep.ok) {
       // 遮罩准备失败：退回无遮罩路径
@@ -3067,8 +3070,8 @@ async function setSidebarCollapsed(collapsed, opts) {
   }
 }
 
-// 点击按钮切换侧边栏：与 setSidebarCollapsed 共用同一套实现，桌面窗口启用遮罩路径，
-// 透明模式等不满足遮罩条件时退回无遮罩路径。
+// 点击按钮切换侧边栏：与 setSidebarCollapsed 共用同一套实现，桌面窗口（含透明模式）启用遮罩路径，
+// 最大化/全屏等不能调整窗口的场景退回无遮罩路径。
 let sidebarToggleBusy = false;
 
 async function toggleSidebarByClick() {
