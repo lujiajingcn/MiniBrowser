@@ -10293,6 +10293,15 @@ window.mbAgentHost = {
       // 现在：innerText 足够长就用它；否则用去掉 script/style 后的 textContent。
       const read = wv.executeJavaScript(
         '(function(){var b=document.body;' +
+        // PDF 必须先判类型再决定要不要读 DOM：自带阅读器的文本层是**全书**文本，
+        // innerText / cloneNode(true) / innerHTML.length 这一次遍历要好几秒，而结果
+        // 在下面又会被丢弃（PDF 正文交给主进程按「当前页」解析）。这段同步遍历期间
+        // 外壳输入框有焦点也敲不进字——正是「在智能体中解释」后短暂无法输入的原因。
+        'var isPdf0=!!document.querySelector(\'embed[type="application/pdf"]\');' +
+        'var isPdfViewer0=!!window.__mbPdfViewer;' +
+        'if(isPdf0||isPdfViewer0){return JSON.stringify({text:"",aLen:0,cLen:0,bodyLen:0,' +
+        'ready:document.readyState,url:location.href,title:document.title||"",' +
+        'isPdf:isPdf0,isPdfViewer:isPdfViewer0});}' +
         'var a=b&&b.innerText?b.innerText:"";' +
         'var c="";' +
         'if(b&&b.textContent){' +
