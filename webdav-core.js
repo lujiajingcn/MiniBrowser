@@ -350,7 +350,7 @@ function mergeKbMeta(base, local, remote) {
   return { version: Number(src.version) || 1, entries };
 }
 
-const UI_MAP_KEYS = ['zoomLevels', 'fitWidthDocs', 'docDarkDocs'];
+const UI_MAP_KEYS = ['zoomLevels', 'fitWidthDocs'];
 
 function mergeUiSettings(base, local, remote) {
   if (base == null && local == null && remote == null) return null;
@@ -370,6 +370,8 @@ function mergeUiSettings(base, local, remote) {
     const v = choose3(hasOwn(b, k), b[k], hasOwn(l, k), l[k], hasOwn(r, k), r[k]);
     if (v !== undefined) out[k] = v;
   }
+  // 旧版本遗留字段：PDF 按文档夜间记忆已移除（统一跟随全局开关），不再同步传播。
+  delete out.docDarkDocs;
   return out;
 }
 

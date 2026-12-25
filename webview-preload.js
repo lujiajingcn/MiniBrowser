@@ -2464,7 +2464,7 @@ ipcRenderer.on('mb-pdf-fit-push', (_e, payload) => {
   } catch (_) { /* ignore */ }
 });
 
-// 宿主下发夜间阅读状态（PDF canvas 反色 + 工具栏按钮高亮）→ 转成页面 DOM 事件
+// 宿主下发夜间阅读状态（PDF canvas 反色）→ 转成页面 DOM 事件
 ipcRenderer.on('mb-pdf-dark-push', (_e, payload) => {
   try {
     window.dispatchEvent(new CustomEvent('mb-pdf-dark', {

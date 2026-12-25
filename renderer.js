@@ -38,6 +38,7 @@ const zoomBtn = document.getElementById('zoom');
 const pinBtn = document.getElementById('pin');
 const deboldBtn = document.getElementById('debold');
 const grayscaleBtn = document.getElementById('grayscale');
+const nightModeBtn = document.getElementById('night-mode');
 const plainTextBtn = document.getElementById('plain-text');
 const zoomMenu = document.getElementById('zoom-menu');
 const zoomMenuList = document.getElementById('zoom-menu-list');
@@ -522,6 +523,7 @@ function setActiveTab(id) {
   updateZoomIndicator();
   updateDeboldButton();
   updateGrayscaleButton();
+  updateNightModeButton();
   updatePlainTextButton();
   // 切标签后缩放菜单里的档位就不再对应当前标签了，直接收起。
   hideZoomMenu();
@@ -1964,8 +1966,8 @@ function applyPagePlainText(webview, on, dark) {
 //
 // 三类本地文档渲染路径不同，反色手段按路径分派：
 //  1. 自带 PDF 阅读器（mb-view://pdf/）：guest <html> 挂 mb-pdf-dark 类，
-//     canvas 由 pdf-viewer.css 的 filter 反色。状态按文档记忆
-//     （docDarkDocs[docKey]），PDF 工具栏按钮与右键菜单共用同一套切换。
+//     canvas 由 pdf-viewer.css 的 filter 反色。跟随全局夜间模式开关
+//     （阅读器内不再单独放按钮，也没有按文档记忆的局部例外）。
 //  2. 内容转换文档（mb-view:// 非 pdf，md/epub/docx 等）：guest <html> 挂
 //     data-mb-dark，content-convert.js DOC_STYLE 的显式深色覆盖生效
 //     （与 prefers-color-scheme:dark 同配色，但不依赖系统主题）。跟随全局开关。
@@ -2011,24 +2013,18 @@ function isDocDarkTargetUrl(url) {
   return isPdfViewerDocUrl(url) || isConvertedDocUrl(url) || isFileTextDocUrl(url);
 }
 
-/** PDF docKey：与标注/进度同口径（文档库副本 ?mbKey= 沿用原文档身份）。 */
-function docDarkKeyOf(url) {
-  try {
-    if (window.electronAPI && typeof window.electronAPI.pdfDocKeyOf === 'function') {
-      const k = window.electronAPI.pdfDocKeyOf(url);
-      if (k) return k;
-    }
-  } catch (_) { /* 回落 URL 口径 */ }
-  return String(url || '').split('#')[0].split('?')[0];
+/**
+ * 是否适用「网页夜间化」：普通网页（http/https）与 file:// HTML / 离线存档。
+ * 本地文档三类（PDF / 转换文档 / 纯文本）各有自己的深色路径，先被 isDocDarkTargetUrl 拦截。
+ */
+function isWebNightTargetUrl(url) {
+  const s = String(url || '');
+  if (!/^(https?:|file:)/i.test(s)) return false;
+  return !isDocDarkTargetUrl(s);
 }
 
-/** 某 URL 当前应生效的夜间阅读态：PDF 先看按文档记忆，其余看全局开关。 */
+/** 某 URL 当前应生效的夜间阅读态：网页与所有本地文档（含 PDF）统一由全局开关决定。 */
 function effectiveDocDark(url) {
-  if (isPdfViewerDocUrl(url)) {
-    const docs = (settings && settings.docDarkDocs) || {};
-    const key = docDarkKeyOf(url);
-    if (Object.prototype.hasOwnProperty.call(docs, key)) return !!docs[key];
-  }
   return !!(settings && settings.docDark);
 }
 
@@ -2038,6 +2034,75 @@ function pushDocDarkToPdfToolbar(wv, url) {
   try {
     wv.send('mb-pdf-dark-push', { on: effectiveDocDark(url) });
   } catch (_) { /* 页面未就绪；toolbar_ready 时会再推 */ }
+}
+
+// ---------- 网页夜间化（CDP 自动深色 + CSS 反色兜底） ----------
+//
+// 主路径：主进程 web-dark.js 对 guest 的 webContents 挂 CDP 会话并下发
+// Emulation.setAutoDarkModeOverride（Chromium 原生自动深色：白底变深、图片保持原色）。
+// 兜底：主进程 attach/下发失败（例如 diag 环境未注册 IPC、页面无响应）时，
+// 用 insertCSS 给整个页面做 invert(1) hue-rotate(180deg)，媒体元素再二次反色。
+// 导航后 insertCSS 会被清除，因此 did-navigate / dom-ready 会重放本函数。
+const WEB_DARK_INJECT_NAME = 'web-dark';
+const WEB_DARK_FALLBACK_CSS =
+  'html{background:#0d1117!important;filter:invert(1) hue-rotate(180deg) !important}' +
+  'html img,html video,html canvas,html svg,html picture,html iframe,html embed,html object' +
+  '{filter:invert(1) hue-rotate(180deg) !important}';
+
+/**
+ * 对单个网页标签应用/撤销夜间化。
+ * 用 tab._webDarkGen 作代号：异步结果回来时若已被更新一轮开关覆盖，则丢弃旧结果，
+ * 避免「快速关掉后迟到的失败回调又把兜底样式注回去」。
+ */
+function applyWebNightToTab(tab, on, force) {
+  const wv = tab && tab.webview;
+  if (!wv) return;
+  // 关闭且原本就没开过：无需通知主进程（避免 about:blank 等非目标页反复发 IPC）。
+  if (!on && !tab._webDarkOn) return;
+  const gen = (tab._webDarkGen || 0) + 1;
+  tab._webDarkGen = gen;
+  tab._webDarkOn = !!on;
+  const api = window.electronAPI && window.electronAPI.webDark;
+  let id = 0;
+  try { id = guestIdOf(wv); } catch (_) { id = 0; }
+  if (!on) {
+    // 先摘掉兜底反色样式，再让主进程解除 CDP 覆盖并 detach。
+    setInjectedCss(wv, WEB_DARK_INJECT_NAME, '', false, false);
+    if (api && id) {
+      try {
+        const p = api(id, false);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+    return;
+  }
+  const useFallback = () => {
+    if (tab._webDarkGen !== gen) return;
+    setInjectedCss(wv, WEB_DARK_INJECT_NAME, WEB_DARK_FALLBACK_CSS, true, force);
+  };
+  if (!api || !id) {
+    useFallback();
+    return;
+  }
+  let p;
+  try {
+    p = api(id, true);
+  } catch (_) {
+    p = null;
+  }
+  if (p && typeof p.then === 'function') {
+    p.then((res) => {
+      if (tab._webDarkGen !== gen) return;
+      if (res && res.ok) {
+        // CDP 生效：确认没有残留的兜底反色样式（例如上一轮走的是兜底）。
+        setInjectedCss(wv, WEB_DARK_INJECT_NAME, '', false, false);
+      } else {
+        useFallback();
+      }
+    }).catch(() => useFallback());
+  } else {
+    useFallback();
+  }
 }
 
 /**
@@ -2051,6 +2116,9 @@ function applyDocDarkToTab(tab, force) {
   // 阅读窗口的深浅色状态无论哪条路径变化（工具栏月亮按钮 / 右键菜单 / 全局开关 /
   // 导航 / 切标签）最终都会经过这里，顺手把智能体侧栏的跟随态刷新一次。
   syncSidebarDocDark();
+  // 同一 webview 从网页导航到本地文档（或反向）时，先撤掉不属于当前目标类型的夜间化：
+  // CDP 覆盖跟着 webContents 走，不撤的话 PDF 阅读器也会被 Chromium 自动深色再处理一遍。
+  if (!isWebNightTargetUrl(url) && tab._webDarkOn) applyWebNightToTab(tab, false, force);
   if (isPdfViewerDocUrl(url)) {
     const on = effectiveDocDark(url);
     // 双通道保底：executeJavaScript 直调用阅读器 API（dom-ready 起即可用）；
@@ -2083,11 +2151,13 @@ function applyDocDarkToTab(tab, force) {
       effectiveDocDark(url) ? DOC_DARK_TEXT_CSS_ON : DOC_DARK_TEXT_CSS_OS, true, force);
     return;
   }
-  // 非文档页（普通网页/图片/音视频等）：清掉可能残留的注入。
+  // 普通网页（http/https、file:// HTML、离线存档）：文档专用注入清掉，改走网页夜间化。
+  // applyWebNightToTab 内部用 tab._webDarkOn 记住是否曾开启，避免对无关页面反复发 IPC。
   setInjectedCss(wv, DOC_DARK_INJECT_NAME, '', false, false);
+  applyWebNightToTab(tab, isWebNightTargetUrl(url) && effectiveDocDark(url), force);
 }
 
-/** 对所有标签重新应用（全局开关切换后；PDF 有按文档记忆的各自保持不变）。 */
+/** 对所有标签重新应用（全局开关切换后）。 */
 function applyDocDarkToAllTabs(force) {
   for (const t of tabs) applyDocDarkToTab(t, force);
 }
@@ -2102,57 +2172,47 @@ function osPrefersDark() {
 }
 
 /**
- * 当前阅读窗口是否处于深色（夜间阅读）。
- * 仅本地文档适用：PDF 看按文档记忆、转换文档/纯文本看全局开关；
- * 纯文本在关闭夜间阅读时仍会于系统深色下补黑底（见 DOC_DARK_TEXT_CSS_OS），
- * 这种「实际显示为深色」的情况同样算作深色，避免阅读区与侧栏黑白割裂。
- * 普通网页 / 无标签返回 false，侧栏回到外壳主题。
+ * 当前阅读窗口是否处于深色。
+ * - 普通网页 / PDF / 转换文档：看全局夜间模式开关（settings.docDark）；
+ * - 纯文本在关闭夜间阅读时仍会于系统深色下补黑底（见 DOC_DARK_TEXT_CSS_OS），
+ *   这种「实际显示为深色」的情况同样算作深色，避免阅读区与侧栏黑白割裂。
+ * 其他页面 / 无标签返回 false，侧栏回到外壳主题。
  */
 function activeDocIsDark() {
   const tab = activeTab();
   if (!tab) return false;
   const url = String(tab.url || '');
+  if (isWebNightTargetUrl(url)) return !!(settings && settings.docDark);
   if (!isDocDarkTargetUrl(url)) return false;
   if (effectiveDocDark(url)) return true;
   return isFileTextDocUrl(url) && osPrefersDark();
 }
 
 /**
- * 把「智能体侧栏跟随阅读窗口夜间模式」同步到 body 上的类。
- * 样式表里 body.sidebar-doc-dark 下的 #sidebar / 智能体弹层复用深色变量表，
- * 与外壳主题（data-theme）互不干扰：关掉夜间阅读即恢复外壳主题配色。
+ * 把「智能体侧栏跟随阅读窗口夜间模式」同步到 body 上的类，并让浏览器外壳
+ * （标签栏 / 工具栏 / 地址栏）一起跟随深色。
+ * 样式表里 body.sidebar-doc-dark 下的 #sidebar / 智能体弹层复用深色变量表；
+ * 外壳则由 applyTheme 切换 html[data-theme]（与外观主题共用同一份变量表）：
+ * 夜间模式关闭后立即恢复用户选择的外观主题配色。
  */
 function syncSidebarDocDark() {
-  document.body.classList.toggle('sidebar-doc-dark', activeDocIsDark());
+  const dark = activeDocIsDark();
+  document.body.classList.toggle('sidebar-doc-dark', dark);
+  // 外壳（标签栏 / 工具栏 / 地址栏）也跟随夜间模式（applyTheme 内部再取一次
+  // activeDocIsDark，口径相同；关掉夜间后自然回落到外观主题设置）。
+  applyTheme();
 }
 
-/** 设置 PDF 标签的夜间阅读态并按文档记忆。 */
-function setDocDarkForPdfTab(tab, on) {
-  if (!settings.docDarkDocs || typeof settings.docDarkDocs !== 'object') settings.docDarkDocs = {};
-  settings.docDarkDocs[docDarkKeyOf(String((tab && tab.url) || ''))] = !!on;
-  saveSettings();
-  applyDocDarkToTab(tab, true);
-}
-
-/** 右键菜单「夜间阅读」：PDF 按文档记忆切换；其余文档切全局开关。 */
+/** 右键菜单「夜间阅读」：网页 / PDF / 转换文档 / 纯文本统一切全局总开关。 */
 function toggleDocDarkFromMenu() {
   const tab = activeTab();
   if (!tab || !tab.webview) return;
   const url = String(tab.url || '');
-  if (!isDocDarkTargetUrl(url)) {
-    toast('夜间阅读仅适用于本地文档（PDF / 转换文档 / 纯文本）');
+  if (!isDocDarkTargetUrl(url) && !isWebNightTargetUrl(url)) {
+    toast('夜间阅读仅适用于网页与本地文档');
     return;
   }
-  if (isPdfViewerDocUrl(url)) {
-    const on = !effectiveDocDark(url);
-    setDocDarkForPdfTab(tab, on);
-    toast(on ? '已开启夜间阅读：黑底白字（已记住本文档）' : '已关闭夜间阅读');
-    return;
-  }
-  settings.docDark = !settings.docDark;
-  saveSettings();
-  applyDocDarkToAllTabs(true);
-  toast(settings.docDark ? '已开启夜间阅读：黑底白字' : '已关闭夜间阅读');
+  setGlobalNightMode(!settings.docDark, true);
 }
 
 /**
@@ -2348,10 +2408,10 @@ function showPageContextMenu(x, y) {
   const ptTab = activeTab();
   const plainTextOn = !!(ptTab && ptTab.plainText);
   item(plainTextOn ? '退出纯文本视图' : '进入纯文本视图', togglePlainText, plainTextOn);
-  // 夜间阅读：仅本地文档标签（PDF / 转换文档 / 纯文本）显示，普通网页没有此项。
+  // 夜间模式（全局开关）：网页 / PDF / 转换文档 / 纯文本统一由 settings.docDark 决定。
   const darkUrl = ptTab ? String(ptTab.url || '') : '';
-  if (isDocDarkTargetUrl(darkUrl)) {
-    const darkOn = effectiveDocDark(darkUrl);
+  if (isDocDarkTargetUrl(darkUrl) || isWebNightTargetUrl(darkUrl)) {
+    const darkOn = !!(settings && settings.docDark);
     item(darkOn ? '退出夜间阅读' : '进入夜间阅读', toggleDocDarkFromMenu, darkOn);
   }
   divider();
@@ -5997,8 +6057,7 @@ const DEFAULT_SETTINGS = {
   theme: 'system',
   zoomLevels: {}, // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
   fitWidthDocs: {}, // 文档 URL（归一化后）-> true，记住「适应宽度」状态
-  docDark: false, // 夜间阅读（黑底白字）全局默认：转换文档 / file:// 纯文本
-  docDarkDocs: {} // PDF 按文档记忆：docKey -> true/false，优先于 docDark
+  docDark: false // 夜间模式全局总开关：网页 + 全部本地文档（PDF / 转换文档 / 纯文本）统一跟随
 };
 
 const SEARCH_ENGINES = {
@@ -6010,7 +6069,13 @@ const SEARCH_ENGINES = {
 function getSettings() {
   try {
     const data = loadUserStoreMigrated('uiSettings', 'mb_settings');
-    if (data) return Object.assign({}, DEFAULT_SETTINGS, data);
+    if (data) {
+      const merged = Object.assign({}, DEFAULT_SETTINGS, data);
+      // 旧版本遗留字段：PDF 按文档夜间记忆已移除（统一跟随全局开关），读取时丢弃，
+      // 下次保存即从 ui-settings.json 清掉。
+      delete merged.docDarkDocs;
+      return merged;
+    }
   } catch (_) {
     /* 数据损坏时回落默认值 */
   }
@@ -6067,10 +6132,27 @@ function themeMode() {
   return THEME_MODES.indexOf(settings.theme) >= 0 ? settings.theme : 'system';
 }
 
+/**
+ * 夜间模式是否要连带把浏览器外壳（标签栏 / 工具栏 / 地址栏）切到深色。
+ * 口径与智能体侧栏一致（都取 activeDocIsDark）：当前阅读窗口是夜间深色时，
+ * 外壳跟着切深；关闭夜间模式、或切回浅色页面即回落到「外观主题」设置。
+ */
+function shellFollowsNight() {
+  try {
+    return activeDocIsDark();
+  } catch (_) {
+    return false;
+  }
+}
+
 function applyTheme() {
   const mode = themeMode();
-  const dark = mode === 'dark' || (mode === 'system' && !!(systemDarkQuery && systemDarkQuery.matches));
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const themeDark = mode === 'dark' || (mode === 'system' && !!(systemDarkQuery && systemDarkQuery.matches));
+  // 夜间模式覆盖「外观主题」：用户选了浅色/跟随系统浅色时，只要夜间模式生效，
+  // 外壳也直接用深色变量表（配 HTML 引导脚本里同一判断，避免启动闪烁）。
+  const nightDark = shellFollowsNight();
+  document.documentElement.dataset.theme = (themeDark || nightDark) ? 'dark' : 'light';
+  // 主题下拉框始终显示用户选中的模式，不被夜间模式的临时覆盖带偏。
   if (setThemeSel) setThemeSel.value = mode;
 }
 
@@ -6940,8 +7022,46 @@ if (plainTextBtn) {
   });
 }
 
+// ---------- 夜间模式（全局总开关：网页 + 本地文档） ----------
+/**
+ * 更新主工具栏月亮按钮的激活态（全局状态：settings.docDark）。
+ * 它是夜间模式唯一的开关：网页、PDF、转换文档、纯文本全部跟随，没有局部例外。
+ */
+function updateNightModeButton() {
+  if (!nightModeBtn) return;
+  nightModeBtn.setAttribute('aria-pressed', settings && settings.docDark ? 'true' : 'false');
+}
+
+/**
+ * 设置全局夜间模式（主工具栏按钮 / 所有标签的右键菜单都走这里）。
+ * 单一状态源：网页与全部本地文档（PDF / 转换文档 / 纯文本）一起变深或恢复。
+ */
+function setGlobalNightMode(on, notice) {
+  settings.docDark = !!on;
+  saveSettings();
+  applyDocDarkToAllTabs(true);
+  updateNightModeButton();
+  syncSidebarDocDark();
+  if (notice) {
+    toast(settings.docDark ? '已开启夜间模式（网页与本地文档）' : '已关闭夜间模式');
+  }
+}
+
+/** 切换全局夜间模式：所有网页与本地文档一起变深 / 一起恢复。 */
+function toggleNightMode() {
+  setGlobalNightMode(!settings.docDark, true);
+}
+
+if (nightModeBtn) {
+  nightModeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleNightMode();
+  });
+}
+
 // ---------- 初始化 ----------
 applyTheme(); // index.html 的引导脚本已抢先套用一次，这里补齐下拉框等 UI 状态
+updateNightModeButton(); // 全局夜间模式按钮的初始激活态（settings.docDark）
 renderBookmarks();
 
 // 恢复上次的无框模式状态（隐藏工具栏/收藏夹/标签栏，仅留网页内容）
@@ -10031,15 +10151,6 @@ async function mbDocCommand(args, ownerTab) {
     };
   }
 
-  if (action === 'toggle_dark') {
-    // PDF 工具栏「夜间模式」：按钮可能属于并排视图里的非活动标签，落到按钮所属标签。
-    const targetTab = ownerTab || tab;
-    const targetUrl = String((targetTab && targetTab.url) || '');
-    if (!isPdfViewerDocUrl(targetUrl)) return { ok: false, error: '当前标签不是自带 PDF 阅读器' };
-    const on = !effectiveDocDark(targetUrl);
-    setDocDarkForPdfTab(targetTab, on);
-    return { ok: true, dark: on, note: on ? '已开启夜间模式（黑底白字，已记住本文档）' : '已关闭夜间模式' };
-  }
   if (action === 'zoom') {
     // 工具栏按钮可能属于并排视图里的非活动标签：缩放落到按钮所属标签。
     const targetTab = ownerTab || tab;

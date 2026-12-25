@@ -132,6 +132,7 @@ const { setupWordbook } = require('./wordbook');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
 const { setupSidebarCover } = require('./sidebar-cover');
+const { setupWebDark } = require('./web-dark');
 const { setupAgent } = require('./agent-core');
 
 /**
@@ -611,6 +612,8 @@ app.whenReady().then(() => {
   // 内容转换通道：mb-view:// 提供 Markdown 等格式的渲染（相对资源读兄弟文件）。
   contentProtocol.registerHandler(protocol);
   setupDownloads();
+  // 网页夜间模式：主进程 CDP 桥（对 guest 下发 Emulation.setAutoDarkModeOverride）
+  setupWebDark();
   setupSettingsIpc();
   setupUserStoreIpc();
   setupAutoBackup();

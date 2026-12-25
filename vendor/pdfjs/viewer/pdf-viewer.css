@@ -157,11 +157,6 @@ html.mb-pdf-dark .page canvas {
   background: rgba(240, 246, 252, 0.2);
 }
 
-/* 夜间模式按钮按下态：暖黄月亮 + 浅底，一眼可辨当前文档是否黑底白字 */
-#mbTbDark[aria-pressed='true'] {
-  color: #ffd866;
-  background: rgba(240, 246, 252, 0.14);
-}
 
 .tb-page {
   flex: 0 0 auto;

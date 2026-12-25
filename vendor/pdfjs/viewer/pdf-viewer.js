@@ -226,17 +226,15 @@
 
   /**
    * 夜间阅读（黑底白字）：给 <html> 挂 mb-pdf-dark 类，canvas 反色由
-   * pdf-viewer.css 的 filter 完成；同步工具栏按钮的 aria-pressed。
-   * 状态由宿主持有（按文档记忆），经 mb-pdf-dark-push → 'mb-pdf-dark'
-   * 事件推下来；按钮点击则经 sendToolbarCmd('toggle_dark') 上抛宿主。
+   * pdf-viewer.css 的 filter 完成。
+   * 状态由宿主持有（全局夜间模式开关），经 mb-pdf-dark-push → 'mb-pdf-dark'
+   * 事件推下来，宿主也会用 executeJavaScript 直接调用本函数。
    */
   function setDark(on) {
     const dark = !!on;
     try {
       document.documentElement.classList.toggle('mb-pdf-dark', dark);
     } catch (_) { /* ignore */ }
-    const btn = document.getElementById('mbTbDark');
-    if (btn) btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
   }
 
   /**
@@ -520,8 +518,6 @@
       });
     }
     onBtn('mbTbZoomIn', () => { setFitMode(false); sendToolbarCmd('zoom', { percent: nextAppPct(1) }); });
-    // 夜间模式：状态由宿主按文档记忆，点击上抛 toggle_dark，宿主持久化后推回 setDark 落地。
-    onBtn('mbTbDark', () => { sendToolbarCmd('toggle_dark', {}); });
     if (tbPageInput) {
       tbPageInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -551,7 +547,7 @@
       });
     }
   }
-  // 宿主推送的夜间阅读状态（toolbar_ready 首推 / 切换后回推）→ 应用类名与按钮高亮。
+  // 宿主推送的夜间阅读状态（toolbar_ready 首推 / 切换后回推）→ 应用类名。
   window.addEventListener('mb-pdf-dark', (e) => {
     setDark(e && e.detail ? e.detail.on : false);
   });

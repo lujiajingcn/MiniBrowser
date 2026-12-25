@@ -4,15 +4,15 @@
  * 诊断：文档夜间阅读（黑底白字）。
  *
  * 覆盖：
- *   A PDF 阅读器：初始浅色 → 点工具栏月亮按钮 → canvas 反色 + 按钮高亮；
- *     右键菜单项带选中态、点击可切换；reload 后按文档记忆保持深色；
- *     另一份 PDF 不受记忆影响（按文档独立）。
+ *   A PDF 阅读器：工具栏已无独立夜间按钮；主工具栏全局夜间按钮 → canvas 反色；
+ *     右键菜单项带选中态、点击可切换全局开关；reload 后仍随全局开关保持深色；
+ *     另一份 PDF 同样跟随全局开关（无按文档记忆）。
  *   B 转换文档（md）：初始无 data-mb-dark → 菜单切换后挂属性且深色生效；
  *     reload 后保持；全局开关带动第二份文档；再切回恢复。
  *   C file:// 纯文本：开启后强制黑底白字；关闭后按系统深浅色回落
  *     （系统深色时保留补底色注入，修「白字白底」缺陷；浅色时恢复原样）。
  *   D 纯文本视图覆盖层配色跟随夜间阅读。
- *   E 普通网页标签（about:blank）右键菜单不出现「夜间阅读」项。
+ *   E 普通网页标签（file:// HTML）右键菜单出现「进入夜间阅读」项（全局开关覆盖网页）。
  *
  * 夹具：运行时在临时目录生成 sample.txt / sample.md / sample2.md / 两个
  * 最小合法 PDF（脚本内构建 xref，无外部依赖）。
@@ -41,12 +41,15 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------- 夹具 ----------------
 
+const HTML_PATH = path.join(TMP, 'sample.html');
 const TXT_PATH = path.join(TMP, 'sample.txt');
 const MD_PATH = path.join(TMP, 'sample.md');
 const MD2_PATH = path.join(TMP, 'sample2.md');
 const PDF_PATH = path.join(TMP, 'book-a.pdf');
 const PDF2_PATH = path.join(TMP, 'book-b.pdf');
 
+fs.writeFileSync(HTML_PATH,
+  '<!DOCTYPE html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#fff;color:#111}</style></head><body><h1>普通网页</h1></body></html>', 'utf8');
 fs.writeFileSync(TXT_PATH, '第一行 hello world\n第二行 测试中文内容\nthird line\n', 'utf8');
 fs.writeFileSync(MD_PATH, '# 夜间阅读测试\n\n这是 **第一份** 转换文档。\n', 'utf8');
 fs.writeFileSync(MD2_PATH, '# 第二份文档\n\n全局开关应带动它。\n', 'utf8');
@@ -88,6 +91,7 @@ const PDF_VIEW_URL = PDFURL.buildPdfViewUrl(PDF_PATH);
 const PDF2_VIEW_URL = PDFURL.buildPdfViewUrl(PDF2_PATH);
 const MD_VIEW_URL = CC.buildViewUrl('markdown', MD_PATH);
 const MD2_VIEW_URL = CC.buildViewUrl('markdown', MD2_PATH);
+const HTML_URL = pathToFileURL(HTML_PATH).href;
 const TXT_URL = pathToFileURL(TXT_PATH).href;
 
 // ---------------- 宿主/guest 求值助手 ----------------
@@ -209,40 +213,57 @@ app.whenReady().then(async () => {
     log.push(['F0 初始侧栏', JSON.stringify(s0)]);
     exp(s0.follow === false && s0.bg === sidebarLight, 'F0：普通标签下侧栏不应跟随深色，实际 ' + JSON.stringify(s0));
 
-    // ---------- E. 普通网页标签没有「夜间阅读」菜单项 ----------
-    const blankId = await hostEval(wc, `(() => { const t = createTab('about:blank', false); return t.id; })()`);
-    await hostEval(wc, `setActiveTab(${blankId})`);
-    await wait(300);
+    // ---------- E. 普通网页标签也有「夜间阅读」菜单项（全局开关覆盖网页） ----------
+    const webMenuTabId = await hostEval(wc, `(() => { const t = createTab(${JSON.stringify(HTML_URL)}, false); return t.id; })()`);
+    await hostEval(wc, `setActiveTab(${webMenuTabId})`);
+    await wait(600);
     let menu = await menuSnapshot(wc);
     log.push(['E 网页菜单', menu.text.replace(/\s+/g, ' ').slice(0, 120)]);
-    exp(!menu.text.includes('夜间阅读'), 'E：about:blank 标签菜单不应出现「夜间阅读」');
-    await hostEval(wc, `closeTab(${blankId})`);
+    const webDarkLi = menu.items.find((x) => x.label.includes('夜间阅读'));
+    exp(!!webDarkLi && webDarkLi.label === '进入夜间阅读',
+      'E：普通网页标签菜单应出现「进入夜间阅读」，实际 ' + JSON.stringify(webDarkLi || null));
+    await hostEval(wc, `closeTab(${webMenuTabId})`);
     await hostEval(wc, `setActiveTab(${firstTabId})`);
     await wait(300);
 
-    // ---------- A. PDF 阅读器 ----------
+    // ---------- A. PDF 阅读器（跟随全局夜间模式开关，阅读器内不再有独立按钮） ----------
     await navTo(wc, PDF_VIEW_URL);
     await waitGuest(wc, PDF_READY, 25000, 'PDF 阅读器就绪');
     await wait(600);
 
-    let st = JSON.parse(await guestEval(wc,
-      'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark"),pressed:(document.getElementById("mbTbDark")||{}).getAttribute?document.getElementById("mbTbDark").getAttribute("aria-pressed"):null})'));
-    log.push(['A1 PDF 初始', JSON.stringify(st)]);
+    let st = JSON.parse(await guestEval(wc, `JSON.stringify({
+      cls: document.documentElement.classList.contains("mb-pdf-dark"),
+      hasDarkBtn: !!document.getElementById("mbTbDark"),
+      hasFitBtn: !!document.getElementById("mbTbFitWidth"),
+      toolbarVisible: (() => { const tb = document.getElementById("mbPdfToolbar"); return !!(tb && !tb.hidden); })()
+    })`));
+    const a1Btn = JSON.parse(await hostEval(wc, `JSON.stringify({
+      pressed: document.getElementById('night-mode').getAttribute('aria-pressed'),
+      docDark: !!settings.docDark,
+      legacyDocs: 'docDarkDocs' in settings
+    })`));
+    log.push(['A1 PDF 初始', JSON.stringify({ ...st, ...a1Btn })]);
     exp(st.cls === false, 'A1：PDF 初始不应有 mb-pdf-dark 类');
-    exp(st.pressed === 'false', 'A1：夜间按钮初始应为未按下');
+    exp(st.hasDarkBtn === false, 'A1：PDF 工具栏不应再有自己的夜间按钮 #mbTbDark');
+    exp(st.hasFitBtn === true && st.toolbarVisible === true, 'A1：PDF 工具栏其余按钮应正常显示（只移除夜间按钮）');
+    exp(a1Btn.pressed === 'false' && a1Btn.docDark === false, 'A1：初始全局夜间开关应为关闭，实际 ' + JSON.stringify(a1Btn));
+    exp(a1Btn.legacyDocs === false, 'A1：settings 不应再有遗留 docDarkDocs 字段，实际 ' + JSON.stringify(a1Btn));
 
-    // A2：点工具栏月亮按钮 → 反色 + 高亮（走 sendToolbarCmd → 宿主 → 推回全链路）
-    await guestEval(wc, 'document.getElementById("mbTbDark").click(); true');
-    await wait(900);
+    // A2：点主工具栏月亮按钮 → PDF canvas 反色（executeJavaScript setDark + preload 推送双通道）
+    await hostEval(wc, `document.getElementById('night-mode').click(); true`);
+    await wait(1000);
     st = JSON.parse(await guestEval(wc, `JSON.stringify({
       cls: document.documentElement.classList.contains("mb-pdf-dark"),
-      pressed: document.getElementById("mbTbDark").getAttribute("aria-pressed"),
       filter: getComputedStyle(document.querySelector(".page canvas")).filter,
       pageBg: getComputedStyle(document.querySelector(".page")).backgroundColor
     })`));
-    log.push(['A2 点击后', JSON.stringify(st)]);
-    exp(st.cls === true, 'A2：点击后应有 mb-pdf-dark 类');
-    exp(st.pressed === 'true', 'A2：按钮应为按下态');
+    const a2Btn = JSON.parse(await hostEval(wc, `JSON.stringify({
+      pressed: document.getElementById('night-mode').getAttribute('aria-pressed'),
+      docDark: !!settings.docDark
+    })`));
+    log.push(['A2 点击后', JSON.stringify({ ...st, ...a2Btn })]);
+    exp(st.cls === true, 'A2：点击全局夜间按钮后 PDF 应有 mb-pdf-dark 类');
+    exp(a2Btn.pressed === 'true' && a2Btn.docDark === true, 'A2：主工具栏夜间按钮应为按下且 docDark=true，实际 ' + JSON.stringify(a2Btn));
     exp(/invert\(1\)/.test(String(st.filter)), 'A2：canvas 反色滤镜未生效，filter=' + st.filter);
     exp(st.pageBg === 'rgb(13, 17, 23)', 'A2：页面底色应为深色，实际 ' + st.pageBg);
 
@@ -261,7 +282,7 @@ app.whenReady().then(async () => {
     exp(s.title === 'rgb(228, 231, 235)', 'F1：侧栏标题应为浅色文字，实际 ' + s.title);
     exp(popBg === 'rgb(34, 39, 46)', 'F1：body 下智能体弹层应同步深色，实际 ' + popBg);
 
-    // A3：右键菜单项存在且带选中态，点击可切回
+    // A3：右键菜单项存在且带选中态，点击切回（PDF 也走全局开关）
     menu = await menuSnapshot(wc);
     const darkLi = menu.items.find((x) => x.label.includes('夜间阅读'));
     log.push(['A3 PDF 菜单项', darkLi ? JSON.stringify(darkLi) : '缺失']);
@@ -271,24 +292,30 @@ app.whenReady().then(async () => {
     exp(clicked === true, 'A3：菜单里应能点到「夜间阅读」项');
     await wait(900);
     st = JSON.parse(await guestEval(wc,
-      'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark"),pressed:document.getElementById("mbTbDark").getAttribute("aria-pressed")})'));
-    exp(st.cls === false && st.pressed === 'false', 'A3：菜单点击后应退出夜间阅读');
+      'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark")})'));
+    const a3Btn = JSON.parse(await hostEval(wc, `JSON.stringify({
+      pressed: document.getElementById('night-mode').getAttribute('aria-pressed'),
+      docDark: !!settings.docDark
+    })`));
+    log.push(['A3 菜单关闭', JSON.stringify({ ...st, ...a3Btn })]);
+    exp(st.cls === false, 'A3：菜单点击后 PDF 应退出夜间阅读');
+    exp(a3Btn.pressed === 'false' && a3Btn.docDark === false, 'A3：菜单关闭应复位全局开关，实际 ' + JSON.stringify(a3Btn));
 
     // F2：关闭夜间阅读 → 侧栏回到外壳浅色
     s = await sidebarSnap(wc);
     log.push(['F2 关闭后侧栏', JSON.stringify(s)]);
     exp(s.follow === false && s.bg === sidebarLight, 'F2：退出夜间阅读后侧栏应恢复浅色，实际 ' + JSON.stringify(s));
 
-    // A4：reload 后按文档记忆恢复深色
+    // A4：全局开启后 reload，toolbar_ready 重新推送 → 仍为深色
     exp(await clickMenuItem(wc, '夜间阅读') === true, 'A4：重新打开菜单切换');
     await wait(900);
     await hostEval(wc, 'activeTab().webview.reload(); true');
     await waitGuest(wc, PDF_READY, 25000, 'PDF reload 后就绪');
     await wait(1200);
     st = JSON.parse(await guestEval(wc,
-      'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark"),pressed:document.getElementById("mbTbDark").getAttribute("aria-pressed")})'));
+      'JSON.stringify({cls:document.documentElement.classList.contains("mb-pdf-dark")})'));
     log.push(['A4 reload 后', JSON.stringify(st)]);
-    exp(st.cls === true && st.pressed === 'true', 'A4：reload 后应按文档记忆恢复夜间阅读');
+    exp(st.cls === true, 'A4：reload 后应按全局开关恢复夜间阅读');
 
     // F3：切到普通网页标签侧栏跟随回浅色，切回深色文档再变深
     s = await sidebarSnap(wc);
@@ -306,16 +333,31 @@ app.whenReady().then(async () => {
     await hostEval(wc, `closeTab(${webTabId})`);
     await wait(300);
 
-    // A5：另一份 PDF 不受记忆影响（按文档独立）
+    // A5：另一份 PDF 也跟随全局开关（没有按文档记忆的局部例外）
     await navTo(wc, PDF2_VIEW_URL);
     await waitGuest(wc, PDF_READY, 25000, 'PDF-B 就绪');
     await wait(800);
     st = JSON.parse(await guestEval(wc,
       'JSON.stringify(document.documentElement.classList.contains("mb-pdf-dark"))'));
-    log.push(['A5 PDF-B 初始', String(st)]);
-    exp(st === false, 'A5：另一份 PDF 不应继承第一份的夜间记忆');
+    log.push(['A5 PDF-B 跟随全局', String(st)]);
+    exp(st === true, 'A5：另一份 PDF 也应跟随全局夜间开关变深');
     s = await sidebarSnap(wc);
-    exp(s.follow === false && s.bg === sidebarLight, 'F4：浅色 PDF 标签下侧栏不应跟随深色，实际 ' + JSON.stringify(s));
+    exp(s.follow === true && s.bg === sidebarDark, 'F4：PDF-B 深色时侧栏应跟随深色，实际 ' + JSON.stringify(s));
+
+    // A6：通过菜单关闭全局开关 → PDF-B 恢复浅色；后续 B 段从「全局关闭」开始
+    exp(await clickMenuItem(wc, '退出夜间阅读') === true, 'A6：菜单应能关闭全局夜间模式');
+    await wait(900);
+    st = JSON.parse(await guestEval(wc,
+      'JSON.stringify(document.documentElement.classList.contains("mb-pdf-dark"))'));
+    const a6Btn = JSON.parse(await hostEval(wc, `JSON.stringify({
+      pressed: document.getElementById('night-mode').getAttribute('aria-pressed'),
+      docDark: !!settings.docDark
+    })`));
+    log.push(['A6 关闭全局', JSON.stringify({ cls: st, ...a6Btn })]);
+    exp(st === false && a6Btn.docDark === false && a6Btn.pressed === 'false',
+      'A6：关闭全局开关后 PDF-B 应恢复浅色且按钮复位，实际 ' + JSON.stringify({ cls: st, ...a6Btn }));
+    s = await sidebarSnap(wc);
+    exp(s.follow === false && s.bg === sidebarLight, 'F4b：关闭后侧栏应恢复浅色，实际 ' + JSON.stringify(s));
 
     // ---------- B. 转换文档（md） ----------
     await navTo(wc, MD_VIEW_URL);
@@ -439,7 +481,7 @@ app.whenReady().then(async () => {
     fails.forEach((f) => console.error('  X ' + f));
     process.exitCode = 1;
   } else {
-    console.log('全部通过：PDF 反色/按文档记忆、转换文档属性深色、txt 强制深色与系统深色修复、覆盖层联动、网页不受影响。');
+    console.log('全部通过：PDF 反色/跟随全局、转换文档属性深色、txt 强制深色与系统深色修复、覆盖层联动、网页菜单可用。');
   }
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   app.quit();

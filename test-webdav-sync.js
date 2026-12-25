@@ -138,12 +138,15 @@ test('阅读进度：取 updatedAt 更新的一方；删除可传播', () => {
 
 test('界面设置：普通键三路合并，映射表按条目合并', () => {
   const base = { theme: 'system', zoomLevels: { 'a.com': 110 }, fitWidthDocs: {} };
-  const local = { theme: 'dark', zoomLevels: { 'a.com': 110, 'b.com': 125 }, fitWidthDocs: { 'doc1': true } };
+  const local = { theme: 'dark', zoomLevels: { 'a.com': 110, 'b.com': 125 }, fitWidthDocs: { 'doc1': true },
+    docDarkDocs: { 'old-doc': true } };
   const remote = { theme: 'system', zoomLevels: { 'a.com': 110, 'c.com': 90 }, fitWidthDocs: {} };
   const m = core.mergeUiSettings(base, local, remote);
   assert.equal(m.theme, 'dark');
   assert.deepEqual(m.zoomLevels, { 'a.com': 110, 'b.com': 125, 'c.com': 90 });
   assert.deepEqual(m.fitWidthDocs, { 'doc1': true });
+  // 旧版本遗留字段（PDF 按文档夜间记忆已移除）：合并不再传播，直接丢弃
+  assert.equal('docDarkDocs' in m, false);
   assert.equal(core.mergeUiSettings(null, null, null), null);
   assert.equal(core.mergeUiSettings(null, { theme: 'light' }, null).theme, 'light');
 });

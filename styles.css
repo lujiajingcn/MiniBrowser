@@ -403,6 +403,22 @@ body.full-transparent .toolbar .icon {
   background: var(--eraser-active-bg-hover);
 }
 
+/* ---------- 夜间模式按钮（全局：网页 + 本地文档） ---------- */
+.night-mode-btn .icon {
+  display: block;
+  pointer-events: none;
+}
+
+.night-mode-btn[aria-pressed='true'] {
+  background: var(--eraser-active-bg);
+  color: var(--eraser-active-fg);
+  box-shadow: inset 0 0 0 1px var(--eraser-active-border);
+}
+
+.night-mode-btn[aria-pressed='true']:hover {
+  background: var(--eraser-active-bg-hover);
+}
+
 /* ---------- 纯文本视图按钮（与去粗体同属「页面处理开关」） ---------- */
 .plain-text-btn .icon {
   display: block;
