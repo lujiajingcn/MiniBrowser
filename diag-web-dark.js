@@ -7,7 +7,7 @@
  *   A 初始态：按钮存在且未激活；普通网页保持白底；侧栏浅色
  *   B 点击按钮：aria-pressed=true / settings.docDark=true；guest 调试会话已 attach、
  *     宿主截图像素确认页面变深（CDP 自动深色约 rgb(18,18,18)，不同于 CSS 反色的死黑）；
- *     侧栏跟随深色；外壳（标签栏 / 工具栏）也跟随深色（即使外观主题=浅色）
+ *     侧栏跟随深色；外壳（标签栏 / 工具栏）也跟随深色（即使系统为浅色）
  *   C 导航后保持：切到第二个白底页面仍为深色
  *   D 新标签继承：开启状态下新建的标签自动变深；切回旧标签同样保持深色
  *   E 再次点击关闭：两个标签都恢复白底，调试会话已 detach；侧栏回浅色；按钮态归零
@@ -18,7 +18,7 @@
  * 用法：env -u ELECTRON_RUN_AS_NODE electron --disable-gpu --no-sandbox diag-web-dark.js
  */
 
-const { app, BrowserWindow, webContents } = require('electron');
+const { app, BrowserWindow, webContents, nativeTheme } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -153,7 +153,7 @@ function chromeSnap(wc) {
       theme: document.documentElement.dataset.theme,
       toolbarBg: tb ? getComputedStyle(tb).backgroundColor : '',
       tabbarBg: tbar ? getComputedStyle(tbar).backgroundColor : '',
-      mode: sel ? sel.value : ''
+      hasThemeSelect: !!sel
     };
   })())`).then((s) => JSON.parse(s));
 }
@@ -221,14 +221,10 @@ app.whenReady().then(async () => {
   await wait(2600);
 
   try {
-    // 侧栏跟随断言要求外壳主题为浅色（整页深色时侧栏本来就是深色）。
-    await hostEval(wc, `(() => {
-      const s = document.getElementById('set-theme');
-      s.value = 'light';
-      s.dispatchEvent(new Event('change'));
-      return document.documentElement.dataset.theme;
-    })()`);
-    await wait(200);
+    // 外壳深浅只跟随系统 prefers-color-scheme（+夜间模式）：诊断里把系统固定为浅色，
+    // 侧栏跟随断言才不会被整页深色掩盖。
+    nativeTheme.themeSource = 'light';
+    await wait(300);
     const sidebarLight = 'rgb(247, 247, 247)';
     const sidebarDark = 'rgb(34, 39, 46)';
 
@@ -251,8 +247,8 @@ app.whenReady().then(async () => {
     let ch = await chromeSnap(wc);
     log.push(['A3 初始外壳', JSON.stringify(ch)]);
     exp(ch.theme === 'light' && ch.toolbarBg === CHROME_LIGHT_TOOLBAR && ch.tabbarBg === CHROME_LIGHT_TABBAR,
-      'A3：初始外壳应为浅色主题（外观=浅色），实际 ' + JSON.stringify(ch));
-    exp(ch.mode === 'light', 'A3：主题下拉框应保持用户选择 light，实际 ' + JSON.stringify(ch.mode));
+      'A3：初始外壳应跟随系统浅色，实际 ' + JSON.stringify(ch));
+    exp(ch.hasThemeSelect === false, 'A3：设置面板不应再有外观主题下拉框 #set-theme，实际 ' + JSON.stringify(ch));
 
     // ---------- B. 点击全局夜间模式按钮 ----------
     await hostEval(wc, `document.getElementById('night-mode').click(); true`);
@@ -276,7 +272,6 @@ app.whenReady().then(async () => {
     log.push(['B3 外壳跟随', JSON.stringify(ch)]);
     exp(ch.theme === 'dark' && ch.toolbarBg === CHROME_DARK_TOOLBAR && ch.tabbarBg === CHROME_DARK_TABBAR,
       'B3：点击夜间模式后外壳（标签栏/工具栏）应跟随深色，实际 ' + JSON.stringify(ch));
-    exp(ch.mode === 'light', 'B3：夜间覆盖外壳时主题下拉框仍应为 light，实际 ' + JSON.stringify(ch.mode));
 
     // ---------- C. 导航后保持 ----------
     await navTo(wc, PAGE2);
@@ -322,7 +317,22 @@ app.whenReady().then(async () => {
     ch = await chromeSnap(wc);
     log.push(['E4 外壳恢复', JSON.stringify(ch)]);
     exp(ch.theme === 'light' && ch.toolbarBg === CHROME_LIGHT_TOOLBAR && ch.tabbarBg === CHROME_LIGHT_TABBAR,
-      'E4：关闭夜间模式后外壳应恢复浅色（外观=浅色），实际 ' + JSON.stringify(ch));
+      'E4：关闭夜间模式后外壳应恢复浅色（系统浅色），实际 ' + JSON.stringify(ch));
+    // E5：系统切到深色 → 即使夜间模式关闭，外壳也跟随系统变深；切回浅色即恢复。
+    nativeTheme.themeSource = 'dark';
+    await wait(400);
+    ch = await chromeSnap(wc);
+    log.push(['E5 系统深色', JSON.stringify(ch)]);
+    exp(ch.theme === 'dark' && ch.toolbarBg === CHROME_DARK_TOOLBAR && ch.tabbarBg === CHROME_DARK_TABBAR,
+      'E5：系统深色时外壳应跟随变深，实际 ' + JSON.stringify(ch));
+    // 外壳深色而网页未开夜间模式：页面本身仍应是白底（夜间模式只管内容）
+    const e5Px = await sampleActive(wc);
+    exp(lum(e5Px) > 200, 'E5：夜间模式关闭时系统深色不应把网页内容变深，实际像素 ' + JSON.stringify(e5Px));
+    nativeTheme.themeSource = 'light';
+    await wait(400);
+    ch = await chromeSnap(wc);
+    exp(ch.theme === 'light' && ch.toolbarBg === CHROME_LIGHT_TOOLBAR,
+      'E5：系统切回浅色后外壳应恢复浅色，实际 ' + JSON.stringify(ch));
     await hostEval(wc, `setActiveTab(${t2}); true`);
     await wait(400);
 

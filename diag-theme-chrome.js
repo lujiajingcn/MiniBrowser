@@ -11,7 +11,7 @@
  *   3) 文字前景色与底色必须有足够对比度（不能出现浅字压浅底）；
  *   4) 透明 / 完全透明模式下，外壳前景色必须回到浅色（浮在桌面上才看得见）。
  */
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, nativeTheme } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -233,18 +233,21 @@ ${html.tabs}
   await wc.executeJavaScript(`document.body.classList.remove('full-transparent')`);
   await wait(100);
 
-  /* ---------- 4. 通过真实设置项切换，确认 applyTheme 走通 ---------- */
-  await wc.executeJavaScript(`
-    const sel = document.getElementById('set-theme');
-    sel.value = 'light';
-    sel.dispatchEvent(new Event('change'));
-  `);
-  await wait(200);
+  /* ---------- 4. 通过系统主题变化，确认 applyTheme 走通（外观主题设置已移除，外壳跟随系统） ---------- */
+  nativeTheme.themeSource = 'dark';
+  await wait(300);
+  const afterDark = await wc.executeJavaScript(
+    `document.documentElement.dataset.theme`
+  );
+  log.push(['系统切到深色后的 data-theme', afterDark]);
+  exp(afterDark === 'dark', '系统切深色后 data-theme 未更新：' + afterDark);
+  nativeTheme.themeSource = 'light';
+  await wait(300);
   const afterSwitch = await wc.executeJavaScript(
     `document.documentElement.dataset.theme`
   );
-  log.push(['设置项切到浅色后的 data-theme', afterSwitch]);
-  exp(afterSwitch === 'light', '设置项切换后 data-theme 未更新：' + afterSwitch);
+  log.push(['系统切到浅色后的 data-theme', afterSwitch]);
+  exp(afterSwitch === 'light', '系统切浅色后 data-theme 未更新：' + afterSwitch);
 
   console.log('\n======== 主题外壳配色验证 ========');
   log.forEach(([k, v]) => console.log('  ' + String(k).padEnd(30) + v));

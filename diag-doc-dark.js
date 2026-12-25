@@ -20,7 +20,7 @@
  * 用法：electron --disable-gpu --no-sandbox diag-doc-dark.js
  */
 
-const { app, BrowserWindow, protocol } = require('electron');
+const { app, BrowserWindow, protocol, nativeTheme } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -199,14 +199,10 @@ app.whenReady().then(async () => {
   const firstTabId = await hostEval(wc, 'activeTab() ? activeTab().id : -1');
 
   try {
-    // 侧栏跟随断言要求外壳主题为浅色：整页深色时侧栏本来就是深色，会掩盖跟随效果。
-    await hostEval(wc, `(() => {
-      const s = document.getElementById('set-theme');
-      s.value = 'light';
-      s.dispatchEvent(new Event('change'));
-      return document.documentElement.dataset.theme;
-    })()`);
-    await wait(200);
+    // 外壳深浅只跟随系统 prefers-color-scheme（+夜间模式）：诊断里把系统固定为浅色，
+    // 否则系统深色时侧栏本来就是深色，会掩盖跟随效果。
+    nativeTheme.themeSource = 'light';
+    await wait(300);
     const sidebarLight = 'rgb(247, 247, 247)'; // --sidebar-bg 浅色 #F7F7F7
     const sidebarDark = 'rgb(34, 39, 46)';     // --sidebar-bg 深色 #22272e
     const s0 = await sidebarSnap(wc);

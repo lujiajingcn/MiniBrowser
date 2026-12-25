@@ -43,7 +43,6 @@ const plainTextBtn = document.getElementById('plain-text');
 const zoomMenu = document.getElementById('zoom-menu');
 const zoomMenuList = document.getElementById('zoom-menu-list');
 const settingsPanel = document.getElementById('settings-panel');
-const setThemeSel = document.getElementById('set-theme');
 const setHomeInput = document.getElementById('set-home');
 const setEngineSel = document.getElementById('set-engine');
 const setRestoreChk = document.getElementById('set-restore');
@@ -2192,14 +2191,14 @@ function activeDocIsDark() {
  * 把「智能体侧栏跟随阅读窗口夜间模式」同步到 body 上的类，并让浏览器外壳
  * （标签栏 / 工具栏 / 地址栏）一起跟随深色。
  * 样式表里 body.sidebar-doc-dark 下的 #sidebar / 智能体弹层复用深色变量表；
- * 外壳则由 applyTheme 切换 html[data-theme]（与外观主题共用同一份变量表）：
- * 夜间模式关闭后立即恢复用户选择的外观主题配色。
+ * 外壳则由 applyTheme 切换 html[data-theme]：系统浅色/深色 + 夜间模式共同决定，
+ * 夜间模式关闭后回到「跟随系统」的深浅色。
  */
 function syncSidebarDocDark() {
   const dark = activeDocIsDark();
   document.body.classList.toggle('sidebar-doc-dark', dark);
   // 外壳（标签栏 / 工具栏 / 地址栏）也跟随夜间模式（applyTheme 内部再取一次
-  // activeDocIsDark，口径相同；关掉夜间后自然回落到外观主题设置）。
+  // activeDocIsDark，口径相同；关掉夜间后自然回落到「跟随系统」）。
   applyTheme();
 }
 
@@ -6047,14 +6046,12 @@ renderDownloads();
 
 // ---------- 设置 ----------
 // 保存在 userData/ui-settings.json（旧版为 localStorage('mb_settings')，启动时自动迁移），读取时与默认值合并。
-// 主题取值：system = 跟随系统，light / dark = 强制
-const THEME_MODES = ['system', 'light', 'dark'];
+// 外观主题已移除（外壳深浅只跟随系统 prefers-color-scheme，夜间模式临时覆盖深色）。
 const DEFAULT_SETTINGS = {
   homeUrl: 'https://www.example.com',
   searchEngine: 'bing',
   restoreSession: true,
   openLinksInNewTab: true,
-  theme: 'system',
   zoomLevels: {}, // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
   fitWidthDocs: {}, // 文档 URL（归一化后）-> true，记住「适应宽度」状态
   docDark: false // 夜间模式全局总开关：网页 + 全部本地文档（PDF / 转换文档 / 纯文本）统一跟随
@@ -6074,6 +6071,9 @@ function getSettings() {
       // 旧版本遗留字段：PDF 按文档夜间记忆已移除（统一跟随全局开关），读取时丢弃，
       // 下次保存即从 ui-settings.json 清掉。
       delete merged.docDarkDocs;
+      // 旧版本遗留字段：外观主题（theme）已移除，外壳深浅固定跟随系统；
+      // 读取时丢弃，下次保存即从 ui-settings.json 清掉。
+      delete merged.theme;
       return merged;
     }
   } catch (_) {
@@ -6128,14 +6128,10 @@ const systemDarkQuery =
     ? window.matchMedia('(prefers-color-scheme: dark)')
     : null;
 
-function themeMode() {
-  return THEME_MODES.indexOf(settings.theme) >= 0 ? settings.theme : 'system';
-}
-
 /**
  * 夜间模式是否要连带把浏览器外壳（标签栏 / 工具栏 / 地址栏）切到深色。
  * 口径与智能体侧栏一致（都取 activeDocIsDark）：当前阅读窗口是夜间深色时，
- * 外壳跟着切深；关闭夜间模式、或切回浅色页面即回落到「外观主题」设置。
+ * 外壳跟着切深；关闭夜间模式、或切回浅色页面即回落到「跟随系统」深浅色。
  */
 function shellFollowsNight() {
   try {
@@ -6146,21 +6142,16 @@ function shellFollowsNight() {
 }
 
 function applyTheme() {
-  const mode = themeMode();
-  const themeDark = mode === 'dark' || (mode === 'system' && !!(systemDarkQuery && systemDarkQuery.matches));
-  // 夜间模式覆盖「外观主题」：用户选了浅色/跟随系统浅色时，只要夜间模式生效，
-  // 外壳也直接用深色变量表（配 HTML 引导脚本里同一判断，避免启动闪烁）。
+  // 外壳深浅只有两个来源：系统 prefers-color-scheme（跟随系统）+ 夜间模式（临时强制深色）。
+  const systemDark = !!(systemDarkQuery && systemDarkQuery.matches);
   const nightDark = shellFollowsNight();
-  document.documentElement.dataset.theme = (themeDark || nightDark) ? 'dark' : 'light';
-  // 主题下拉框始终显示用户选中的模式，不被夜间模式的临时覆盖带偏。
-  if (setThemeSel) setThemeSel.value = mode;
+  document.documentElement.dataset.theme = (systemDark || nightDark) ? 'dark' : 'light';
 }
 
-// 仅在「跟随系统」时响应系统主题变化；用户显式选了浅/深色则不跟随。
+// 系统主题变化时刷新外壳；纯文本在系统深色下即使没开夜间阅读也显示黑底，侧栏跟着走
+// （syncSidebarDocDark 内部会调 applyTheme）。
 if (systemDarkQuery) {
   const onSystemThemeChange = () => {
-    if (themeMode() === 'system') applyTheme();
-    // 纯文本在系统深色下即使没开夜间阅读也显示黑底，侧栏要跟着系统主题变化。
     syncSidebarDocDark();
   };
   if (systemDarkQuery.addEventListener) {
@@ -6527,11 +6518,6 @@ function openSettingsPanel() {
   showPanel(settingsPanel);
 }
 
-setThemeSel.addEventListener('change', () => {
-  settings.theme = THEME_MODES.indexOf(setThemeSel.value) >= 0 ? setThemeSel.value : 'system';
-  saveSettings();
-  applyTheme();
-});
 setHomeInput.addEventListener('change', () => {
   settings.homeUrl = normalizeHomeUrl(setHomeInput.value) || DEFAULT_SETTINGS.homeUrl;
   setHomeInput.value = settings.homeUrl;

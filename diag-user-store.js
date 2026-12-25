@@ -6,7 +6,7 @@
  * 覆盖：
  *  1. 旧 localStorage（mb_bookmarks / mb_history / mb_settings）首次迁移到
  *     userData/bookmarks.json、history.json、ui-settings.json，并删除旧键；
- *  2. 主题首帧预读文件（inline script）；界面设置修改写回文件；
+ *  2. 外壳深浅首帧套用（跟随系统 prefers-color-scheme）；界面设置修改写回文件；
  *  3. 历史记录经防抖写盘到 history.json；
  *  4. 设置面板自动备份区域：状态读取、立即备份生成 ZIP、ZIP 内含书签/历史/设置文件。
  *
@@ -30,7 +30,7 @@ process.env.MB_ANNOTATIONS_DIR = ANNOS;
 process.env.MB_READING_PROGRESS_DIR = PROGRESS;
 process.env.MB_KB_DIR = KB;
 
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme } = require('electron');
 app.setPath('userData', UD);
 
 const settingsStore = require('./settings-store');
@@ -46,6 +46,8 @@ function check(name, ok, detail) {
 }
 
 async function main() {
+  // 外壳深浅只跟随系统主题：固定为浅色，首帧断言才确定。
+  nativeTheme.themeSource = 'light';
   settingsStore.setupSettingsIpc();
   userStore.setupUserStoreIpc();
   autoBackup.setupAutoBackup();
@@ -119,7 +121,7 @@ async function main() {
       JSON.stringify(histData));
     const uiData = fs.existsSync(files.settings) ? JSON.parse(fs.readFileSync(files.settings, 'utf8')) : null;
     check('界面设置迁移正确',
-      !!(uiData && uiData.theme === 'dark' && uiData.homeUrl === 'https://legacy.example'),
+      !!(uiData && uiData.homeUrl === 'https://legacy.example' && uiData.searchEngine === 'google'),
       JSON.stringify(uiData));
 
     const legacyLeft = await js(`(function(){
@@ -133,7 +135,9 @@ async function main() {
       !legacyLeft.bm && !legacyLeft.hist && !legacyLeft.settings, JSON.stringify(legacyLeft));
 
     const themeNow = await js('document.documentElement.dataset.theme');
-    check('首帧主题读取迁移后的设置（dark）', themeNow === 'dark', String(themeNow));
+    check('外壳深浅首帧跟随系统（诊断固定浅色）', themeNow === 'light', String(themeNow));
+    const themeSelGone = await js("!document.getElementById('set-theme')");
+    check('设置面板已移除外观主题下拉框', themeSelGone === true, String(themeSelGone));
 
     // 历史记录防抖写盘
     await js("addHistory('https://new.example/p', '新页面'); true");
@@ -143,20 +147,21 @@ async function main() {
       histAfter[0] && histAfter[0].url === 'https://new.example/p' && histAfter[0].title === '新页面',
       JSON.stringify(histAfter[0]));
 
-    // 打开设置面板，修改主题并验证写回文件
+    // 打开设置面板，修改搜索引擎并验证写回文件（外观主题已移除，改用其余设置项）
     await js("document.getElementById('settings').click(); true");
     await wait(300);
     const panelOpen = await js("!document.getElementById('settings-panel').classList.contains('hidden')");
     check('设置面板可打开', panelOpen === true, String(panelOpen));
     await js(`(function(){
-      var sel = document.getElementById('set-theme');
-      sel.value = 'light';
+      var sel = document.getElementById('set-engine');
+      sel.value = 'baidu';
       sel.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     })()`);
     await wait(200);
     const uiAfter = JSON.parse(fs.readFileSync(files.settings, 'utf8'));
-    check('界面设置修改写回 ui-settings.json', uiAfter.theme === 'light', JSON.stringify(uiAfter.theme));
+    check('界面设置修改写回 ui-settings.json', uiAfter.searchEngine === 'baidu', JSON.stringify(uiAfter.searchEngine));
+    check('旧版本 theme 字段保存时被清理', !('theme' in uiAfter), JSON.stringify(uiAfter.theme));
 
     // 历史记录里可能混入导航条目，但旧数据迁移项应仍存在且未被覆盖
     const histNow = JSON.parse(fs.readFileSync(files.history, 'utf8'));

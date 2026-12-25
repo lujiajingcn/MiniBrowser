@@ -372,6 +372,8 @@ function mergeUiSettings(base, local, remote) {
   }
   // 旧版本遗留字段：PDF 按文档夜间记忆已移除（统一跟随全局开关），不再同步传播。
   delete out.docDarkDocs;
+  // 旧版本遗留字段：外观主题（theme）已移除（外壳深浅固定跟随系统），不再同步传播。
+  delete out.theme;
   return out;
 }
 

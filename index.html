@@ -6,10 +6,10 @@
   <title>MiniBrowser</title>
   <link rel="stylesheet" href="styles.css" />
   <script>
-    // 在样式首次绘制前套用已保存的主题，避免启动时先闪一下浅色再变深色。
-    // 设置已迁到 userData/ui-settings.json：优先同步读文件；旧版本/降级环境再读 localStorage。
+    // 在样式首次绘制前套用外壳深浅：跟随系统 prefers-color-scheme，
+    // 夜间模式（全局月亮开关）开启时外壳强制深色。设置已迁到 userData/ui-settings.json：
+    // 优先同步读文件；旧版本/降级环境再读 localStorage。启动就套用，避免先闪一下浅色外壳。
     (function () {
-      var theme = 'system';
       var settingsObj = null;
       try {
         if (window.electronAPI && typeof window.electronAPI.userStoreGetSync === 'function') {
@@ -20,13 +20,8 @@
       if (!settingsObj) {
         try { settingsObj = JSON.parse(localStorage.getItem('mb_settings') || 'null'); } catch (e) { settingsObj = null; }
       }
-      theme = (settingsObj && settingsObj.theme) || 'system';
       var dark =
-        theme === 'dark' ||
-        (theme === 'system' &&
-          window.matchMedia &&
-          window.matchMedia('(prefers-color-scheme: dark)').matches) ||
-        // 夜间模式（全局月亮开关）会连带外壳变深：启动时就套用，避免先闪一下浅色外壳。
+        !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ||
         !!(settingsObj && settingsObj.docDark);
       document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     })();
@@ -481,14 +476,6 @@
   <div id="settings-panel" class="settings-panel hidden">
     <div class="settings-head"><span>设置</span></div>
     <div class="settings-body">
-      <label class="settings-row">
-        <span>外观主题</span>
-        <select id="set-theme">
-          <option value="system">跟随系统</option>
-          <option value="light">浅色</option>
-          <option value="dark">深色</option>
-        </select>
-      </label>
       <label class="settings-row">
         <span>主页地址</span>
         <input id="set-home" type="text" spellcheck="false" autocomplete="off" />

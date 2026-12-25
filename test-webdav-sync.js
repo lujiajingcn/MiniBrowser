@@ -137,18 +137,19 @@ test('阅读进度：取 updatedAt 更新的一方；删除可传播', () => {
 });
 
 test('界面设置：普通键三路合并，映射表按条目合并', () => {
-  const base = { theme: 'system', zoomLevels: { 'a.com': 110 }, fitWidthDocs: {} };
-  const local = { theme: 'dark', zoomLevels: { 'a.com': 110, 'b.com': 125 }, fitWidthDocs: { 'doc1': true },
-    docDarkDocs: { 'old-doc': true } };
-  const remote = { theme: 'system', zoomLevels: { 'a.com': 110, 'c.com': 90 }, fitWidthDocs: {} };
+  const base = { searchEngine: 'bing', zoomLevels: { 'a.com': 110 }, fitWidthDocs: {} };
+  const local = { searchEngine: 'google', zoomLevels: { 'a.com': 110, 'b.com': 125 }, fitWidthDocs: { 'doc1': true },
+    docDarkDocs: { 'old-doc': true }, theme: 'dark' };
+  const remote = { searchEngine: 'bing', zoomLevels: { 'a.com': 110, 'c.com': 90 }, fitWidthDocs: {} };
   const m = core.mergeUiSettings(base, local, remote);
-  assert.equal(m.theme, 'dark');
+  assert.equal(m.searchEngine, 'google');
   assert.deepEqual(m.zoomLevels, { 'a.com': 110, 'b.com': 125, 'c.com': 90 });
   assert.deepEqual(m.fitWidthDocs, { 'doc1': true });
-  // 旧版本遗留字段（PDF 按文档夜间记忆已移除）：合并不再传播，直接丢弃
+  // 旧版本遗留字段（PDF 按文档夜间记忆、外观主题均已移除）：合并不再传播，直接丢弃
   assert.equal('docDarkDocs' in m, false);
+  assert.equal('theme' in m, false);
   assert.equal(core.mergeUiSettings(null, null, null), null);
-  assert.equal(core.mergeUiSettings(null, { theme: 'light' }, null).theme, 'light');
+  assert.equal(core.mergeUiSettings(null, { searchEngine: 'baidu' }, null).searchEngine, 'baidu');
 });
 
 test('知识库 meta：条目级三路合并', () => {
@@ -395,7 +396,7 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
       { url: 'https://a.example/', title: 'A站', time: 1000 },
       { url: 'https://w.example/', title: 'W', time: 900 }
     ]);
-    US.writeStore('uiSettings', { theme: 'dark', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110 } });
+    US.writeStore('uiSettings', { searchEngine: 'google', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110 } });
     fs.writeFileSync(path.join(A.wordbook, 'wordbook.json'), JSON.stringify({
       type: 'wordbook', schemaVersion: 1,
       items: [{ id: 'w1', word: 'apple', translation: '苹果', updatedAt: '2026-01-01T00:00:00.000Z' }]
@@ -437,7 +438,7 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
     const bBookmarks = US.readStore('bookmarks').data;
     const bUrls = core.flattenBookmarks(bBookmarks).filter((x) => x.kind === 'bookmark').map((x) => x.data.url).sort();
     assert.deepEqual(bUrls, ['https://a.example/', 'https://w.example/']);
-    assert.equal(US.readStore('uiSettings').data.theme, 'dark');
+    assert.equal(US.readStore('uiSettings').data.searchEngine, 'google');
     assert.equal(US.readStore('history').data.length, 2);
     assert.equal(fs.existsSync(path.join(B.clips, clipName)), true);
     assert.equal(JSON.parse(fs.readFileSync(path.join(B.annotations, hash), 'utf8')).items.length, 1);
@@ -445,14 +446,14 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
     assert.equal(JSON.parse(fs.readFileSync(path.join(B.wordbook, 'wordbook.json'), 'utf8')).items[0].word, 'apple');
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(B.kb, 'meta.json'), 'utf8')).entries['clip:c1.json'].tags, ['英语']);
 
-    // ---- B 修改：删掉 A站、加 B站；改主题；加单词；写第二条标注；改进度；删掉收藏 ----
+    // ---- B 修改：删掉 A站、加 B站；改搜索引擎；加单词；写第二条标注；改进度；删掉收藏 ----
     US.writeStore('bookmarks', {
       type: 'folder', title: '', children: [
         { type: 'bookmark', title: 'B站', url: 'https://b.example/' },
         { type: 'folder', title: '工作', children: [{ type: 'bookmark', title: 'W', url: 'https://w.example/' }] }
       ]
     });
-    US.writeStore('uiSettings', { theme: 'light', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
+    US.writeStore('uiSettings', { searchEngine: 'baidu', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
     fs.writeFileSync(path.join(B.wordbook, 'wordbook.json'), JSON.stringify({
       type: 'wordbook', schemaVersion: 1,
       items: [
@@ -483,7 +484,7 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
     useDevice(A);
     const aUrls = core.flattenBookmarks(US.readStore('bookmarks').data).filter((x) => x.kind === 'bookmark').map((x) => x.data.url).sort();
     assert.deepEqual(aUrls, ['https://b.example/', 'https://w.example/']);
-    assert.equal(US.readStore('uiSettings').data.theme, 'light');
+    assert.equal(US.readStore('uiSettings').data.searchEngine, 'baidu');
     assert.equal(US.readStore('uiSettings').data.zoomLevels['b.example'], 125);
     assert.equal(fs.existsSync(path.join(A.clips, clipName)), false);
     const aAnnoItems = JSON.parse(fs.readFileSync(path.join(A.annotations, hash), 'utf8')).items;
@@ -493,9 +494,9 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
 
     // ---- 两端同时改不同键的界面设置：合并而非覆盖 ----
     useDevice(A);
-    US.writeStore('uiSettings', { theme: 'dark', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
+    US.writeStore('uiSettings', { searchEngine: 'google', homeUrl: 'https://a.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
     useDevice(B);
-    US.writeStore('uiSettings', { theme: 'light', homeUrl: 'https://b-home.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
+    US.writeStore('uiSettings', { searchEngine: 'bing', homeUrl: 'https://b-home.example/', zoomLevels: { 'a.example': 110, 'b.example': 125 } });
     r = await run(A);
     assert.equal(r.ok, true, JSON.stringify(r));
     r = await run(B);
@@ -505,9 +506,9 @@ test('端到端：A 上传 → B 拉取 → B 修改/删除 → A 收敛', async
     useDevice(A);
     const mergedUi = US.readStore('uiSettings').data;
     assert.equal(mergedUi.homeUrl, 'https://b-home.example/');
-    // theme 两端都改过且值不同 → 本地优先，但最终两端应一致
+    // searchEngine 两端都改过且值不同 → 本地优先，但最终两端应一致
     useDevice(B);
-    assert.equal(US.readStore('uiSettings').data.theme, mergedUi.theme);
+    assert.equal(US.readStore('uiSettings').data.searchEngine, mergedUi.searchEngine);
 
     // ---- 错误密码：整体失败且不破坏本地 ----
     const wrong = await SYNC.runSync({ config: { url: dav.baseUrl, username: 'alice', password: 'nope' }, transport: core.nodeTransport });
