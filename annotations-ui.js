@@ -78,7 +78,6 @@
       '#mb-anno-toolbar button[data-act="underline"]:hover{background:#ffe3e3}',
       '#mb-anno-toolbar button[data-act="comment"]:hover{background:#dbeafe}',
       '#mb-anno-toolbar button[data-act="bookmark"]:hover{background:#ede9fe}',
-      '#mb-anno-toolbar .sep{width:1px;background:#d8dee4;margin:2px 3px}',
       '#mb-anno-note{position:absolute;width:280px;background:#fff;border:1px solid #d0d7de;border-radius:8px;box-shadow:0 6px 24px rgba(0,0,0,.18);padding:10px}',
       '#mb-anno-note textarea{width:100%;min-height:74px;box-sizing:border-box;border:1px solid #d0d7de;border-radius:6px;padding:7px;resize:vertical;outline:none;background:#fff;color:#1f2328}',
       '#mb-anno-note textarea:focus{border-color:#0969da}',
@@ -138,8 +137,6 @@
       '<button data-act="underline" title="给选中文字加下划线">▁ 下划线</button>',
       '<button data-act="comment" title="给选中文字写批注">✎ 批注</button>',
       '<button data-act="bookmark" title="在当前位置加书签">⚑ 书签</button>',
-      '<span class="sep"></span>',
-      '<button data-act="list" title="查看本文档全部标注">☰ 全部</button>',
       '</div>',
       '<div id="mb-anno-note" class="hidden">',
       '<textarea id="mb-anno-note-text" placeholder="写下你的批注…"></textarea>',
@@ -711,11 +708,6 @@
     const btn = e.target && e.target.closest ? e.target.closest('button[data-act]') : null;
     if (!btn) return;
     const act = btn.getAttribute('data-act');
-    if (act === 'list') {
-      toolbar.classList.add('hidden');
-      togglePanel();
-      return;
-    }
     if (act === 'bookmark') {
       toolbar.classList.add('hidden');
       const wv = activeWebview();
