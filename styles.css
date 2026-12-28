@@ -2707,9 +2707,17 @@ body.tile-resizing .tile-drag-shield {
 /* ---------- 设置面板 ---------- */
 .settings-panel {
   position: absolute;
-  top: calc(var(--chrome-h, 116px) + 4px);
+  /* 窗口高度较小时限制在可视区域内，内容在 .settings-body 内滚动，
+     避免面板底部（云端同步等设置项）被窗口边缘裁掉。
+     外壳折行把 --chrome-h 撑得很高（矮窗口）时，把面板上移并保留
+     至少约 200px 的可用高度，而不是被压成一条缝。 */
+  --settings-top: min(calc(var(--chrome-h, 116px) + 4px), max(0px, calc(100vh - 200px)));
+  top: var(--settings-top);
   right: 12px;
   width: 340px;
+  max-height: calc(100vh - var(--settings-top) - 8px);
+  display: flex;
+  flex-direction: column;
   background: var(--surface-bg);
   border: 1px solid var(--surface-border);
   border-radius: 10px;
@@ -2723,13 +2731,17 @@ body.tile-resizing .tile-drag-shield {
 }
 
 .settings-head {
+  flex: 0 0 auto;
   padding: 8px 12px;
   border-bottom: 1px solid var(--surface-head-border);
   font-weight: 600;
 }
 
 .settings-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 4px 12px 12px;
+  overflow-y: auto;
 }
 
 .settings-row {
