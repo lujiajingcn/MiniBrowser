@@ -5,6 +5,7 @@
  *
  * 把用户核心数据打包成 ZIP 备份到用户指定的目录：
  *   - TextClips/       文字收藏（含智能体对话收藏）
+ *   - Notes/           用户笔记（Markdown 笔记，单条 JSON）
  *   - Annotations/     文档标注（高亮/下划线/批注/书签）
  *   - ReadingProgress/ 阅读进度
  *   - WordBook/        单词本（收藏的单词及其在正文中的位置）
@@ -82,12 +83,14 @@ function addFileIfExists(entries, zipName, filePath) {
 function collectBackupEntries() {
   const entries = new Map();
   const TC = require('./text-clips');
+  const NT = require('./notes');
   const AN = require('./annotations');
   const KB = require('./knowledge-base');
   const RP = require('./reading-progress');
   const WB = require('./wordbook');
 
   addJsonDir(entries, 'TextClips', TC.getTextClipsDir());
+  addJsonDir(entries, 'Notes', NT.getNotesDir());
   addJsonDir(entries, 'Annotations', AN.getAnnotationsDir());
   addJsonDir(entries, 'ReadingProgress', RP.getProgressDir());
   addJsonDir(entries, 'WordBook', WB.getWordbookDir());

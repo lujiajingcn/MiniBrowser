@@ -7,6 +7,7 @@
  *  - 把散落在本地的阅读素材汇聚成统一的知识条目：
  *      * TextClips/    里的文字收藏（每条一份 JSON）
  *      * Annotations/  里的文档高亮 / 下划线 / 批注（按文档一份 JSON，逐条拆开）
+ *      * Notes/        里的用户笔记（每条一份 JSON，标签/笔记本以笔记文件为准）
  *  - 提供统一的关键词检索（中文按子串匹配，多关键词 AND）、类型/标签过滤
  *  - 给每条知识保存用户自己的标签与笔记（KnowledgeBase/meta.json）
  *  - 按需读取完整正文（列表只回传预览/命中片段，避免一次 IPC 搬运全部长文本）
@@ -14,7 +15,7 @@
  * 目录约定（与 text-clips.js / annotations.js 一致）：
  *  - 打包版：<exe 所在目录>/KnowledgeBase（依赖的素材目录同理）
  *  - 开发版：<main.js 所在目录>/KnowledgeBase
- *  - MB_KB_DIR / MB_TEXT_CLIPS_DIR / MB_ANNOTATIONS_DIR 可覆盖（诊断/测试用）
+ *  - MB_KB_DIR / MB_TEXT_CLIPS_DIR / MB_ANNOTATIONS_DIR / MB_NOTES_DIR 可覆盖（诊断/测试用）
  *
  * 为什么以「扫描 + 内存缓存」为主而不是另抄一份索引：
  *  - TextClips/Annotations 才是唯一真源，用户手工增删文件后知识库自动跟随；
@@ -30,6 +31,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { ipcMain, app, shell, dialog, BrowserWindow } = require('electron');
+const NOTES = require('./notes.js');
 
 const KB_DIR_NAME = 'KnowledgeBase';
 const CLIPS_DIR_NAME = 'TextClips';
@@ -37,7 +39,7 @@ const ANNOTATIONS_DIR_NAME = 'Annotations';
 const META_FILE_NAME = 'meta.json';
 const META_VERSION = 1;
 const INDEX_CACHE_FILE = 'index-cache.json';
-const INDEX_CACHE_VERSION = 1;
+const INDEX_CACHE_VERSION = 2; // v2：条目新增 tags/notebook/source（笔记来源需要）
 // 索引缓存包含全部正文；超过该字符总量就不落盘，避免大知识库每次变更都写大文件
 const MAX_INDEX_CACHE_CHARS = 20000000;
 const MAX_INDEX_CACHE_BYTES = 100 * 1024 * 1024;
@@ -81,6 +83,10 @@ function getClipsDir() {
 function getAnnotationsDir() {
   if (process.env.MB_ANNOTATIONS_DIR) return path.resolve(process.env.MB_ANNOTATIONS_DIR);
   return path.join(baseRoot(), ANNOTATIONS_DIR_NAME);
+}
+
+function getNotesDir() {
+  return NOTES.getNotesDir();
 }
 
 // ---------------- 通用工具 ----------------
@@ -218,6 +224,38 @@ function entryFromClip(ent, full) {
   };
 }
 
+function entryFromNote(ent, full) {
+  let st;
+  try { st = fs.statSync(full); } catch (_) { return null; }
+  if (!st.isFile() || st.size === 0) return null;
+  let obj;
+  try { obj = JSON.parse(fs.readFileSync(full, 'utf8')); } catch (_) { return null; }
+  if (!obj || obj.type !== 'note' || typeof obj.content !== 'string') return null;
+  const text = obj.content;
+  if (!text.trim() && !String(obj.title || '').trim()) return null;
+  const savedAt = String(obj.updatedAt || obj.createdAt || '');
+  const stamp = parseTimeMs(savedAt, st.mtimeMs);
+  const source = obj.source && typeof obj.source === 'object' ? obj.source : {};
+  return {
+    id: 'note:' + ent.name,
+    type: 'note',
+    kind: 'note',
+    kindLabel: '笔记',
+    title: String(obj.title || '') || collapsePreview(text, 40) || ent.name,
+    url: String(source.url || ''),
+    docKey: String(source.docKey || ''),
+    sourceName: ent.name,
+    sourceDir: 'notes',
+    savedAt,
+    time: stamp,
+    text,
+    chars: text.length,
+    notebook: String(obj.notebook || ''),
+    source,
+    tags: normalizeTags(obj.tags)
+  };
+}
+
 function entryFromAnnotations(file, obj, docMtime) {
   const out = [];
   if (!obj || obj.type !== 'annotations-doc' || !Array.isArray(obj.items)) return out;
@@ -284,6 +322,15 @@ function buildEntries() {
     entries.push(...entryFromAnnotations(ent.name, obj, mtime));
   }
 
+  // 3) 用户笔记
+  let noteEntries = [];
+  try { noteEntries = fs.readdirSync(getNotesDir(), { withFileTypes: true }); } catch (_) { noteEntries = []; }
+  for (const ent of noteEntries) {
+    if (!ent.isFile() || !/^\d{8}-\d{6}-[0-9a-f]{6}\.json$/i.test(ent.name)) continue;
+    const e = entryFromNote(ent, path.join(getNotesDir(), ent.name));
+    if (e) entries.push(e);
+  }
+
   for (const e of entries) attachChunks(e);
   entries.sort((a, b) => (b.time || 0) - (a.time || 0));
   return entries;
@@ -294,7 +341,7 @@ let cache = null; // { sig, entries, byId }
 /** 用目录列表（文件名+大小+mtime）生成签名，判断素材是否有变化。 */
 function dirSignature() {
   const parts = [];
-  for (const dir of [getClipsDir(), getAnnotationsDir()]) {
+  for (const dir of [getClipsDir(), getAnnotationsDir(), getNotesDir()]) {
     let list;
     try {
       list = fs.readdirSync(dir, { withFileTypes: true });
@@ -340,7 +387,10 @@ function serializeEntryForCache(e) {
     savedAt: e.savedAt || '',
     time: e.time || 0,
     text: e.text || '',
-    chars: e.chars || 0
+    chars: e.chars || 0,
+    ...(e.tags && e.tags.length ? { tags: e.tags } : {}),
+    ...(e.notebook ? { notebook: e.notebook } : {}),
+    ...(e.source ? { source: e.source } : {})
   };
 }
 
@@ -400,7 +450,10 @@ function loadIndexCache(sig) {
       savedAt: String(raw.savedAt || ''),
       time: Number(raw.time) || 0,
       text: raw.text,
-      chars: Number(raw.chars) || raw.text.length
+      chars: Number(raw.chars) || raw.text.length,
+      ...(Array.isArray(raw.tags) && raw.tags.length ? { tags: normalizeTags(raw.tags) } : {}),
+      ...(raw.notebook ? { notebook: String(raw.notebook) } : {}),
+      ...(raw.source && typeof raw.source === 'object' ? { source: raw.source } : {})
     };
     attachChunks(e);
     entries.push(e);
@@ -430,9 +483,24 @@ function getEntries(force) {
   return cache;
 }
 
-function metaFor(meta, id) {
+/**
+ * 取某条目的标签与个人笔记。
+ * 传 id（字符串）→ 只看 meta.json；传条目对象 → 笔记条目额外并入笔记文件自带的标签
+ * （笔记的标签以 Notes/ 文件为准，meta.json 里的标签只是补充）。
+ */
+function metaFor(meta, entryOrId) {
+  const isEntry = entryOrId && typeof entryOrId === 'object';
+  const id = isEntry ? String(entryOrId.id || '') : String(entryOrId || '');
   const m = meta.entries[id];
-  return m ? { tags: m.tags || [], note: m.note || '' } : { tags: [], note: '' };
+  const base = m ? { tags: m.tags || [], note: m.note || '' } : { tags: [], note: '' };
+  if (isEntry && Array.isArray(entryOrId.tags) && entryOrId.tags.length) {
+    const merged = base.tags.slice();
+    for (const t of entryOrId.tags) {
+      if (!merged.some((x) => String(x).toLowerCase() === String(t).toLowerCase())) merged.push(t);
+    }
+    return { tags: merged, note: base.note };
+  }
+  return base;
 }
 
 // ---------------- 长文分块 ----------------
@@ -541,7 +609,7 @@ function scoreEntry(entry, m, terms) {
 }
 
 function summarize(entry, meta, terms, chunkIndex) {
-  const m = metaFor(meta, entry.id);
+  const m = metaFor(meta, entry);
   const chunks = getChunks(entry);
   const idx = Math.max(1, Math.min(chunks.length, Number(chunkIndex) || 1));
   const targetText = chunks[idx - 1] ? chunks[idx - 1].text : entry.text;
@@ -559,6 +627,9 @@ function summarize(entry, meta, terms, chunkIndex) {
     ...(chunks.length > 1 ? { chunk: idx, chunkCount: chunks.length } : {}),
     snippet: buildSnippet(targetText, terms || []),
     tags: m.tags,
+    // 笔记条目的标签来自 Notes/ 文件本身，在知识库面板里只读（改标签要去笔记面板）
+    tagsReadOnly: entry.type === 'note',
+    ...(entry.notebook ? { notebook: entry.notebook } : {}),
     // 列表只回传笔记预览，完整笔记由 kbGet 详情接口读取
     note: m.note.length > 500 ? m.note.slice(0, 500) + '…' : m.note,
     hasNote: !!m.note
@@ -592,11 +663,11 @@ function listKnowledgeBase(params) {
   }
   const meta = loadMeta();
 
-  const counts = { clip: 0, annotation: 0 };
+  const counts = { clip: 0, annotation: 0, note: 0 };
   const tagCounts = new Map();
   for (const e of idx.entries) {
     if (counts[e.type] != null) counts[e.type] += 1;
-    const m = metaFor(meta, e.id);
+    const m = metaFor(meta, e);
     for (const t of m.tags) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
   }
 
@@ -605,10 +676,11 @@ function listKnowledgeBase(params) {
     if (typeFilter && typeFilter !== 'all') {
       if (typeFilter === 'clip' && e.type !== 'clip') continue;
       if (typeFilter === 'annotation' && e.type !== 'annotation') continue;
+      if (typeFilter === 'note' && e.type !== 'note') continue;
       // 也支持按具体标注类型过滤：highlight / underline / comment / bookmark
-      if (typeFilter !== 'clip' && typeFilter !== 'annotation' && e.kind !== typeFilter) continue;
+      if (typeFilter !== 'clip' && typeFilter !== 'annotation' && typeFilter !== 'note' && e.kind !== typeFilter) continue;
     }
-    const m = metaFor(meta, e.id);
+    const m = metaFor(meta, e);
     if (tagFilter) {
       const has = m.tags.some((t) => t.toLowerCase() === tagFilter);
       if (!has) continue;
@@ -656,7 +728,7 @@ function getKnowledgeBaseEntry(id) {
   const entry = idx.byId.get(key);
   if (!entry) return { ok: false, error: '条目不存在或已被删除（可点刷新重新扫描）' };
   const meta = loadMeta();
-  const m = metaFor(meta, entry.id);
+  const m = metaFor(meta, entry);
   return {
     ok: true,
     entry: Object.assign({}, entry, {
@@ -710,7 +782,7 @@ function agentSearch(params) {
   const query = clampStr(p.query, MAX_QUERY_LEN).trim();
   const tag = clampStr(p.tag, MAX_TAG_LEN).trim().replace(/^#+/, '');
   let type = String(p.type || '').trim().toLowerCase();
-  if (!['all', 'clip', 'annotation', 'highlight', 'underline', 'comment', 'bookmark'].includes(type)) {
+  if (!['all', 'clip', 'annotation', 'note', 'highlight', 'underline', 'comment', 'bookmark'].includes(type)) {
     type = 'all';
   }
   let limit = parseInt(p.limit, 10);
@@ -811,7 +883,7 @@ function agentRead(id, opts) {
   const raw = idx.byId.get(key);
   if (!raw) return { ok: false, error: '条目不存在或已被删除（请先 kb_search 重新获取 id）' };
   const meta = loadMeta();
-  const m = metaFor(meta, raw.id);
+  const m = metaFor(meta, raw);
   const chunks = getChunks(raw);
   const chunkCount = chunks.length;
   const base = {
@@ -861,7 +933,7 @@ function refreshKnowledgeBase() {
     return { ok: false, error: (e && e.message) || String(e) };
   }
   pruneOrphanMeta(idx);
-  const counts = { clip: 0, annotation: 0 };
+  const counts = { clip: 0, annotation: 0, note: 0 };
   for (const e of idx.entries) if (counts[e.type] != null) counts[e.type] += 1;
   return { ok: true, total: idx.entries.length, counts, dir: getKnowledgeBaseDir() };
 }
@@ -979,6 +1051,27 @@ async function deleteKnowledgeBaseEntries(payload) {
       const r = removeAnnotationEntry(entry.sourceName, entry.itemId);
       if (r.ok) deleted.push(id);
       else failed.push({ id, error: r.error });
+    } else if (entry.type === 'note') {
+      const dir = path.resolve(getNotesDir());
+      const name = String(entry.sourceName || '');
+      if (!name || name !== path.basename(name) || !/\.json$/i.test(name) ||
+          !NOTES.isSafeNoteId(name.replace(/\.json$/i, ''))) {
+        failed.push({ id, error: '无效的笔记文件名' });
+        continue;
+      }
+      const full = path.resolve(dir, name);
+      if (path.dirname(full) !== dir) {
+        failed.push({ id, error: '无效路径' });
+        continue;
+      }
+      try {
+        if (!shell || typeof shell.trashItem !== 'function') throw new Error('当前环境不支持移入回收站');
+        await shell.trashItem(full);
+        if (fs.existsSync(full)) throw new Error('文件仍存在，可能正被占用');
+        deleted.push(id);
+      } catch (e) {
+        failed.push({ id, error: (e && e.message) || String(e) });
+      }
     } else {
       failed.push({ id, error: '不支持的条目类型' });
     }
@@ -1042,7 +1135,9 @@ function collectEntriesForExport(ids) {
       timeText: formatTime(e.time),
       tags: m.tags,
       note: m.note,
-      text: e.text || ''
+      text: e.text || '',
+      notebook: e.notebook || '',
+      source: e.source || null
     };
   });
 }
@@ -1141,7 +1236,8 @@ function buildBackupObject(entries) {
       savedAt: e.savedAt || '',
       tags: e.tags,
       note: e.note,
-      text: e.text
+      text: e.text,
+      ...(e.type === 'note' ? { notebook: e.notebook || '', source: e.source || null } : {})
     }))
   };
 }
@@ -1197,6 +1293,21 @@ function importBackupData(obj) {
       : '';
     const stamp = parseTimeMs(e.savedAt, now.getTime());
     const savedAt = new Date(stamp).toISOString();
+    // 笔记条目还原成笔记（Notes/），其余还原成文字收藏（TextClips/）
+    if (String(e.type || '') === 'note') {
+      const savedNote = NOTES.saveNote({
+        title,
+        content: text,
+        notebook: e.notebook,
+        tags: e.tags,
+        source: (e.source && typeof e.source === 'object') ? e.source : { url, title: '', docKey: e.docKey || '' },
+        createdAt: savedAt
+      });
+      if (!savedNote.ok) { failed += 1; continue; }
+      imported += 1;
+      continue;
+    }
+
     const nameSeed = title || text.slice(0, 30);
     let name = makeClipFileName(nameSeed, now, 0);
     let full = path.join(dir, name);
@@ -1282,6 +1393,7 @@ module.exports = {
   getKnowledgeBaseDir,
   getClipsDir,
   getAnnotationsDir,
+  getNotesDir,
   normalizeTags,
   buildEntries,
   listKnowledgeBase,

@@ -89,7 +89,9 @@ function installWebNetTap(opts) {
     try { return isTarget(details.url) && interesting(details.url, details.method); } catch (_) { return false; }
   };
 
-  ses.webRequest.onBeforeRequest(filt, (details, callback) => {
+  // 记录逻辑抽成独立函数：adblock.js 接管 onBeforeRequest 后会回调它，
+  // 这样两个模块共用同一个监听器，不会因为「后注册顶掉先注册」互相干掉。
+  const handleBeforeRequest = (details) => {
     try {
       if (hit(details)) {
         const rec = Object.assign(brief(details), { phase: 'before', type: details.resourceType });
@@ -102,8 +104,15 @@ function installWebNetTap(opts) {
         write(rec);
       }
     } catch (_) { /* 忽略 */ }
-    callback({});
-  });
+  };
+
+  // registerBeforeRequest:false 时不自己挂监听，由调用方（adblock.js）统一调度。
+  if (o.registerBeforeRequest !== false) {
+    ses.webRequest.onBeforeRequest(filt, (details, callback) => {
+      handleBeforeRequest(details);
+      callback({});
+    });
+  }
 
   // 响应头到达 = 服务端真的回话了（SSE 的响应体可能几十秒后才读完，
   // 所以 onCompleted 太晚；判断「挂起」看的是这个事件有没有出现）。
@@ -139,7 +148,7 @@ function installWebNetTap(opts) {
     } catch (_) { /* 忽略 */ }
   });
 
-  return { ok: true, file };
+  return { ok: true, file: file, beforeRequest: handleBeforeRequest, filter: filt };
 }
 
 module.exports = { installWebNetTap };

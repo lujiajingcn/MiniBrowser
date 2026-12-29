@@ -53,6 +53,7 @@
   let currentPage = 1;
   let hudTimer = 0;
   let observer = null;
+  let releaseObserver = null;
   let scrollTick = 0;
   // 目录面板状态：outlineItems 为解析后的缓存（null=尚未解析，[]=无目录），
   // outlineActiveEl 是当前高亮的目录元素（面板重建后需重新匹配）。
@@ -121,13 +122,17 @@
   function computePage() {
     if (!pages.length) return 1;
     const y = window.scrollY + 24 + tbPad();
-    let page = 1;
-    for (let i = 0; i < pages.length; i++) {
-      const el = pages[i].el;
-      if (el.offsetTop <= y) page = i + 1;
-      else break;
+    // .page 按文档顺序排布、offsetTop 单调递增：二分查找 O(log N)。
+    // 大文档滚动时每帧都要算当前页，线性扫描会随页数增长反复读几百个 offsetTop。
+    let lo = 0;
+    let hi = pages.length - 1;
+    let hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (pages[mid].el.offsetTop <= y) { hit = mid; lo = mid + 1; }
+      else hi = mid - 1;
     }
-    return page;
+    return hit >= 0 ? hit + 1 : 1;
   }
 
   function onScroll() {
@@ -363,12 +368,37 @@
     tbFitWidthBtn.innerHTML = fitMode ? ACTUAL_SIZE_ICON_HTML : FIT_WIDTH_ICON_HTML;
   }
 
+  /** 下一帧执行；文档隐藏时 rAF 不触发，退回定时器，保证后台标签也能完成重排。 */
+  function nextFrame(fn) {
+    if (typeof requestAnimationFrame === 'function' && !document.hidden) {
+      return requestAnimationFrame(fn) || 1;
+    }
+    return setTimeout(fn, 16) || 1;
+  }
+
+  let viewportRaf = 0;
+
+  /**
+   * resize / ResizeObserver / 兜底轮询的统一入口：同一帧内最多测一次阅读区宽度。
+   * 拖动窗口时事件可能一帧内来多次，全部合并到一次 rAF 里读 clientWidth，
+   * 避免在事件回调中同步触发布局测量；随后仍走 160ms 尾随 debounce。
+   */
+  function onViewportMaybeChanged() {
+    if (!fitMode || viewportRaf) return;
+    viewportRaf = nextFrame(() => {
+      viewportRaf = 0;
+      noteFitViewportChange();
+    });
+  }
+
   /** 只在阅读区宽度真的变化时重置尾随定时器；布局高度变化不触发重算。 */
   function noteFitViewportChange() {
     if (!fitMode) return;
     const width = document.documentElement.clientWidth;
     if (!width || width === fitViewportWidth) return;
     fitViewportWidth = width;
+    // 交互期间让后台文本层构建让路，手停后再继续（最终仍全量建完）
+    textBuildPauseUntil = Date.now() + 400;
     scheduleRefit();
   }
 
@@ -379,7 +409,7 @@
     // 每 200ms 都会跳一次。
     fitWatchTimer = setInterval(() => {
       if (!fitMode) { stopFitWatch(); return; }
-      noteFitViewportChange();
+      onViewportMaybeChanged();
     }, 200);
   }
 
@@ -479,10 +509,10 @@
     sendToolbarCmd('zoom', { percent: actualAppPct });
   }
 
-  window.addEventListener('resize', () => noteFitViewportChange());
+  window.addEventListener('resize', () => onViewportMaybeChanged());
   if (typeof ResizeObserver === 'function') {
     try {
-      const ro = new ResizeObserver(() => noteFitViewportChange());
+      const ro = new ResizeObserver(() => onViewportMaybeChanged());
       ro.observe(document.documentElement);
     } catch (_) { /* ignore */ }
   }
@@ -587,6 +617,10 @@
   });
 
   let canvasRerenderTimer = 0;
+  let canvasRerenderRaf = 0;
+  // 交互（resize / 适应宽度 / 布局缩放）期间让后台文本层构建暂停的截止时间。
+  // 文本层最终仍要全量建完（标注锚点是全文字符偏移），只是不抢交互帧的主线程。
+  let textBuildPauseUntil = 0;
 
   /**
    * 调整阅读器的布局缩放，并原地更新已有页面/文本层/画布尺寸。
@@ -606,19 +640,21 @@
       anchorRel = Math.max(0, Math.min(1, anchorRel));
     }
     scale = nextScale;
+    // 交互期间先暂停后台文本层构建，避免与整文档重排抢主线程
+    textBuildPauseUntil = Date.now() + 400;
+    // 写阶段一次性完成：宽高没变就不写；canvas 的 100% 尺寸由 pdf-viewer.css
+    // 的 .page canvas 规则保证（渲染时也写过），不再每页重复写内联样式。
     for (const p of pages) {
       const w = Math.max(1, Math.round(p.baseWidth * scale));
       const h = Math.max(1, Math.round(p.baseHeight * scale));
-      p.el.style.width = w + 'px';
-      p.el.style.height = h + 'px';
-      // 旧画布先随页面等比拉伸，等尺寸稳定后再按新 scale 重绘可见页。
-      p.canvas.style.width = '100%';
-      p.canvas.style.height = '100%';
+      if (p.styleW !== w) { p.el.style.width = w + 'px'; p.styleW = w; }
+      if (p.styleH !== h) { p.el.style.height = h + 'px'; p.styleH = h; }
       p.textLayer.style.setProperty('--scale-factor', String(scale));
       if (p.rendered && p.renderedScale !== scale) p.rendered = false;
     }
     updateZoomLabel();
     // 保持当前页与页内相对阅读位置，不让调大窗口把目光所在段滚跑。
+    // 所有写完成后才读 after 的几何（读写分离，一次强制布局拿到最终位置）。
     const after = pages[anchorPage - 1];
     if (after && after.el) {
       window.scrollTo(0, Math.max(0, after.el.offsetTop + anchorRel * after.el.offsetHeight));
@@ -627,49 +663,147 @@
     return true;
   }
 
+  /**
+   * 可见页重绘统一入口：尾随 debounce + 单次 rAF。
+   * 连续缩放/适应宽度切换只在最后一次事件后调度一次；rAF 回调里按当时最新
+   * scale 遍历一次并派发，避免同一帧内重复重绘（旧实现的 setTimeout 回调
+   * 不在帧节奏上，可能紧跟布局改动在同一帧里反复渲染）。
+   */
   function scheduleCanvasRerender(delay) {
     clearTimeout(canvasRerenderTimer);
     canvasRerenderTimer = setTimeout(() => {
       canvasRerenderTimer = 0;
-      for (const p of pages) {
-        if (p.visible && (!p.rendered || p.renderedScale !== scale)) renderCanvas(p);
-      }
+      if (canvasRerenderRaf) return; // 已有一帧在排队，届时会读最新 scale
+      canvasRerenderRaf = nextFrame(() => {
+        canvasRerenderRaf = 0;
+        if (!pdfDoc) return;
+        for (const p of pages) {
+          if (p.visible && (!p.rendered || p.renderedScale !== scale)) renderCanvas(p);
+        }
+      });
     }, delay == null ? 180 : delay);
   }
 
-  async function renderCanvas(entry) {
-    if (!entry || entry.rendering || !pdfDoc) return;
-    if (entry.rendered && entry.renderedScale === scale) return;
-    entry.rendering = true;
-    const renderScale = scale;
-    let ok = false;
-    try {
-      const page = await pdfDoc.getPage(entry.number);
-      const viewport = page.getViewport({ scale: renderScale });
-      const dpr = Math.min(2.5, window.devicePixelRatio || 1);
-      const canvas = entry.canvas;
-      canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
-      canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
-      canvas.style.width = '100%';
-      canvas.style.height = '100%';
-      const ctx = canvas.getContext('2d', { alpha: false });
-      await page.render({
-        canvasContext: ctx,
-        viewport,
-        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
-      }).promise;
-      entry.rendered = true;
-      entry.renderedScale = renderScale;
-      ok = true;
-    } catch (_) {
-      /* 单页渲染失败不影响其它页 */
-      entry.rendered = false;
-      entry.renderedScale = 0;
+  /** 释放画布像素缓冲，只清零 backing store；.page 的 CSS 宽高占位不动，滚动条不跳。 */
+  function clearCanvasPixels(entry) {
+    const c = entry && entry.canvas;
+    if (c && (c.width || c.height)) {
+      c.width = 0;
+      c.height = 0;
     }
-    entry.rendering = false;
-    if (ok && entry.visible && entry.renderedScale !== scale) {
-      entry.rendered = false;
-      scheduleCanvasRerender(120);
+  }
+
+  /**
+   * 作废当前渲染任务：递增 generation 并取消 pdf.js RenderTask。
+   * 旧任务回来时因 token 不匹配，不会再写 entry 状态或覆盖新结果。
+   */
+  function abortCanvasRender(entry) {
+    if (!entry) return;
+    entry.renderGen = (entry.renderGen || 0) + 1;
+    const task = entry.renderTask;
+    entry.renderTask = null;
+    if (task) {
+      try { task.cancel(); } catch (_) { /* ignore */ }
+    }
+    entry.rendered = false;
+    entry.renderedScale = 0;
+  }
+
+  /**
+   * 页面离开视口足够远时释放该页 canvas 像素缓冲。
+   * 数百页文档滚过后若每页 canvas 都保留整页位图，内存随访问页数线性膨胀；
+   * 这里只清像素（保留 .page 占位与文本层，标注/书签锚点不受影响），
+   * 滚回来由 IntersectionObserver 重新触发 renderCanvas。
+   */
+  function releaseCanvas(entry) {
+    if (!entry) return;
+    entry.renderDirty = false;
+    if (entry.renderBusy) {
+      // 渲染还在进行：只取消，等它在 finally 里收尾后再释放像素
+      abortCanvasRender(entry);
+      return;
+    }
+    abortCanvasRender(entry);
+    clearCanvasPixels(entry);
+  }
+
+  /**
+   * 单页画布渲染：
+   * - 同一页同一时刻只跑一个 pdf.js 渲染任务（pdf.js 同一 canvas 不允许并发 render）；
+   * - 渲染期间如果 scale 又变，取消旧任务并在同一循环里按最新 scale 重画；
+   * - 渲染期间页面滚出视口，结果作废并释放像素缓冲。
+   */
+  async function renderCanvas(entry) {
+    if (!entry || !pdfDoc) return;
+    if (entry.renderBusy) {
+      if (entry.rendered && entry.renderedScale === scale) return;
+      entry.renderDirty = true;
+      // 正在跑的是旧 scale 的任务：立刻取消让位给新 scale（getPage 等待也一并作废）
+      if (entry.renderingScale !== scale) abortCanvasRender(entry);
+      return;
+    }
+    if (entry.rendered && entry.renderedScale === scale) return;
+    if (!entry.visible) return;
+    entry.renderBusy = true;
+    entry.renderDirty = false;
+    try {
+      while (pdfDoc && entry.visible) {
+        entry.renderDirty = false;
+        const renderScale = scale;
+        if (entry.rendered && entry.renderedScale === renderScale) break;
+        const gen = (entry.renderGen || 0) + 1;
+        entry.renderGen = gen;
+        entry.renderingScale = renderScale;
+        let ok = false;
+        try {
+          const page = await pdfDoc.getPage(entry.number);
+          if (gen !== entry.renderGen) continue; // 等待期间被取消：按最新状态重来
+          const viewport = page.getViewport({ scale: renderScale });
+          const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+          const canvas = entry.canvas;
+          canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
+          canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
+          canvas.style.width = '100%';
+          canvas.style.height = '100%';
+          const ctx = canvas.getContext('2d', { alpha: false });
+          const task = page.render({
+            canvasContext: ctx,
+            viewport,
+            transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null
+          });
+          entry.renderTask = task;
+          await task.promise;
+          if (entry.renderTask === task) entry.renderTask = null;
+          if (gen !== entry.renderGen) continue; // 期间被取消/抢占，结果作废
+          entry.rendered = true;
+          entry.renderedScale = renderScale;
+          ok = true;
+        } catch (_) {
+          /* 单页渲染失败（含被 cancel 拒绝）不影响其它页 */
+          if (gen === entry.renderGen) {
+            entry.renderTask = null;
+            entry.rendered = false;
+            entry.renderedScale = 0;
+          }
+        }
+        if (!ok) break;
+        // 渲染期间 scale 若又变了，while 条件会按最新 scale 再画一轮
+      }
+    } finally {
+      entry.renderBusy = false;
+      entry.renderingScale = 0;
+      entry.renderTask = null;
+      if (!entry.visible) {
+        // 渲染期间已滚出视口：本次结果没人看得到，直接释放像素缓冲
+        entry.rendered = false;
+        entry.renderedScale = 0;
+        entry.renderDirty = false;
+        clearCanvasPixels(entry);
+      } else if (entry.renderDirty && (!entry.rendered || entry.renderedScale !== scale)) {
+        // 循环结束后又来了新请求：经同一 debounce 入口补一次（不递归调用自身）
+        entry.renderDirty = false;
+        scheduleCanvasRerender(0);
+      }
     }
   }
 
@@ -939,27 +1073,48 @@
     scale = baseScale;
     // 布局缩放定下来后立刻刷新标签（此时才知道文档实际放大倍数）
     updateZoomLabel();
-    for (let i = 0; i < pdfDoc.numPages; i++) {
-      const page = await pdfDoc.getPage(i + 1);
-      const baseViewport = page.getViewport({ scale: 1 });
-      const viewport = page.getViewport({ scale });
-      const el = document.createElement('div');
-      el.className = 'page';
-      el.dataset.pageNumber = String(i + 1);
-      el.style.width = Math.round(viewport.width) + 'px';
-      el.style.height = Math.round(viewport.height) + 'px';
-      const canvas = document.createElement('canvas');
-      const textLayer = document.createElement('div');
-      textLayer.className = 'textLayer';
-      el.appendChild(canvas);
-      el.appendChild(textLayer);
-      pagesEl.appendChild(el);
-      pages.push({
-        number: i + 1, el, canvas, textLayer,
-        baseWidth: baseViewport.width, baseHeight: baseViewport.height,
-        rendered: false, renderedScale: 0, rendering: false, visible: false,
-        textBuilt: false
-      });
+    // 分批并发取页 + 每批用 DocumentFragment 一次挂载：
+    // 数百页时逐页串行 await getPage 会把打开拖成 O(N) 次往返，逐页 appendChild
+    // 还会反复触发布局；页面节点、顺序、尺寸口径与原来完全一致。
+    // 未渲染的 canvas 先设 0×0：默认 300×150 的 backing store 会随页数线性占用内存
+    // （显示尺寸由 pdf-viewer.css 的 .page canvas{width:100%;height:100%} 决定）。
+    const BATCH = 8;
+    for (let start = 0; start < pdfDoc.numPages; start += BATCH) {
+      const end = Math.min(pdfDoc.numPages, start + BATCH);
+      const nums = [];
+      for (let n = start + 1; n <= end; n++) nums.push(n);
+      const loaded = await Promise.all(nums.map((n) => pdfDoc.getPage(n)));
+      const frag = document.createDocumentFragment();
+      for (let k = 0; k < loaded.length; k++) {
+        const i = start + k;
+        const page = loaded[k];
+        const baseViewport = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale });
+        const el = document.createElement('div');
+        el.className = 'page';
+        el.dataset.pageNumber = String(i + 1);
+        const w0 = Math.round(viewport.width);
+        const h0 = Math.round(viewport.height);
+        el.style.width = w0 + 'px';
+        el.style.height = h0 + 'px';
+        const canvas = document.createElement('canvas');
+        canvas.width = 0;
+        canvas.height = 0;
+        const textLayer = document.createElement('div');
+        textLayer.className = 'textLayer';
+        el.appendChild(canvas);
+        el.appendChild(textLayer);
+        frag.appendChild(el);
+        pages.push({
+          number: i + 1, el, canvas, textLayer,
+          baseWidth: baseViewport.width, baseHeight: baseViewport.height,
+          styleW: w0, styleH: h0,
+          rendered: false, renderedScale: 0, renderingScale: 0,
+          renderBusy: false, renderTask: null, renderGen: 0, renderDirty: false,
+          visible: false, farAway: false, textBuilt: false
+        });
+      }
+      pagesEl.appendChild(frag);
     }
   }
 
@@ -968,17 +1123,34 @@
       pages.forEach((p) => { p.visible = true; renderCanvas(p); });
       return;
     }
+    // 渲染触发区沿用 800px；另开一个 2400px 的「保留区」观察器决定何时释放
+    // 画布像素缓冲。两个阈值错开形成滞回：小幅来回滚动不会反复释放/重建，
+    // 真正远离视口的页面才释放，内存不随访问过的页数线性增长。
     observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
         const entry = pages[Number(e.target.dataset.pageIndex)];
         if (!entry) continue;
         entry.visible = !!e.isIntersecting;
-        if (entry.visible) renderCanvas(entry);
+        if (entry.visible) {
+          entry.farAway = false;
+          renderCanvas(entry);
+        } else if (entry.farAway) {
+          releaseCanvas(entry);
+        }
       }
     }, { rootMargin: '800px 0px' });
+    releaseObserver = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const entry = pages[Number(e.target.dataset.pageIndex)];
+        if (!entry) continue;
+        entry.farAway = !e.isIntersecting;
+        if (entry.farAway && !entry.visible) releaseCanvas(entry);
+      }
+    }, { rootMargin: '2400px 0px' });
     pages.forEach((p, i) => {
       p.el.dataset.pageIndex = String(i);
       observer.observe(p.el);
+      releaseObserver.observe(p.el);
     });
   }
 
@@ -1319,6 +1491,9 @@
           try { window.dispatchEvent(new Event('mb-pdf-text-ready')); } catch (_) { /* ignore */ }
           return;
         }
+        // resize / 适应宽度 / 布局缩放期间先让路：后台文本层构建不抢交互帧的
+        // 主线程，手停后继续排空队列（最终仍全部建完并发 mb-pdf-text-ready）。
+        if (Date.now() < textBuildPauseUntil) { schedule(buildNext); return; }
         buildTextLayer(pages[order[built++]]).then(() => { notifyTextProgress(); schedule(buildNext); });
       };
       schedule(buildNext);

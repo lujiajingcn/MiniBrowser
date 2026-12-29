@@ -436,6 +436,11 @@ function createTab(url, setActive = true, options = {}) {
   const webview = document.createElement('webview');
   webview.className = 'webview';
   webview.setAttribute('allowpopups', '');
+  // 无痕窗口里的标签走内存分区：不落盘 cookie / localStorage / 缓存，关闭窗口即销毁。
+  // 分区名必须与主进程 main.js 的 INCOGNITO_PARTITION 一致。
+  if (window.electronAPI && window.electronAPI.isIncognito && window.electronAPI.isIncognito()) {
+    webview.setAttribute('partition', 'mb-incognito');
+  }
   if (window.electronAPI && window.electronAPI.getWebviewPreloadPath) {
     webview.setAttribute('preload', window.electronAPI.getWebviewPreloadPath());
   }
@@ -2536,6 +2541,20 @@ function showSelectionContextMenu(x, y, payload) {
     }
   }, { primary: true });
 
+  item('存为笔记「' + (preview || '选中文字') + (text.replace(/\s+/g, ' ').trim().length > 18 ? '…' : '') + '」', async () => {
+    const ui = window.__mbNotesUI;
+    if (!ui || typeof ui.createFrom !== 'function') {
+      toast('笔记面板未就绪');
+      return;
+    }
+    const quote = String(text || '').trim();
+    ui.createFrom({
+      title: String(title || '').slice(0, 200),
+      content: '> ' + quote.split(/\r?\n/).join('\n> ') + '\n',
+      source: { url: String(url || ''), title: String(title || ''), quote: quote.slice(0, 20000) }
+    });
+  });
+
   item('复制选中文字', () => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text);
@@ -2752,6 +2771,13 @@ function wireWebview(tab) {
   });
   // 接收 webview-preload.js 通过 sendToHost 转发的新窗口请求 / 右键菜单
   wv.addEventListener('ipc-message', (e) => {
+    // 新增能力（鼠标手势 / 字幕探测 / 登录表单）统一转给 features-ui.js 按通道名分发。
+    // 只是「旁路通知」，下面既有的分支照常处理，互不影响；未知通道直接忽略。
+    try {
+      if (typeof window.__mbOnGuestMessage === 'function') {
+        window.__mbOnGuestMessage(tab, e.channel, (e.args && e.args[0]) || {});
+      }
+    } catch (_) { /* 新增能力出错不能影响既有功能 */ }
     if (e.channel === 'mb-new-window') {
       const payload = e.args && e.args[0] ? e.args[0] : {};
       const url = payload.url;
@@ -2910,6 +2936,10 @@ function wireWebview(tab) {
   });
 
   wv.addEventListener('dom-ready', () => {
+    // 新增能力（用户脚本注入 / 阅读模式状态复位）需要在页面就绪时得到通知。
+    try {
+      if (typeof window.__mbOnGuestReady === 'function') window.__mbOnGuestReady(tab);
+    } catch (_) { /* 新增能力出错不能影响既有功能 */ }
     // PDF 阅读器脚本已在 dom-ready 前执行并注册好监听；此时就先同步一次当前
     // 应用缩放，让工具栏在骨架建好、真正露面之前拿到反向缩放倍率。否则恢复
     // 了高倍率的 PDF 会在启动阶段先显示巨大按钮/页码，等 toolbar_ready 才恢复。
@@ -6501,8 +6531,19 @@ if (window.electronAPI && window.electronAPI.onSyncApplied) {
 // 避免本窗口之后保存时把旧配置写回覆盖新值。
 if (window.electronAPI && window.electronAPI.onUserStoreChanged) {
   window.electronAPI.onUserStoreChanged((info) => {
-    if (!info || info.name !== 'uiSettings') return;
-    reloadUiSettingsFromDisk();
+    if (!info) return;
+    if (info.name === 'uiSettings') {
+      reloadUiSettingsFromDisk();
+      return;
+    }
+    // 智能体改了书签（新增/移动/删除）后主进程广播：必须丢掉本窗口的内存缓存，
+    // 否则下一次保存会把旧树写回去，把智能体的改动悄悄覆盖掉。
+    if (info.name === 'bookmarks') {
+      _bmRoot = null;
+      renderBookmarks();
+      refreshBookmarkStar();
+      if (bmPopover && !bmPopover.classList.contains('hidden')) renderBookmarksPopover();
+    }
   });
 }
 

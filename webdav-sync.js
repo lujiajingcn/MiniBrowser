@@ -31,7 +31,7 @@ const { createPollScheduler } = require('./poll-scheduler');
 
 const SYNC_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟检查一次
 const STARTUP_DELAY_MS = 6000; // 启动后稍等再同步，避免拖慢首屏
-const REMOTE_DIRS = ['clips', 'annotations', 'progress'];
+const REMOTE_DIRS = ['clips', 'annotations', 'progress', 'notes'];
 
 let running = false;
 
@@ -198,6 +198,7 @@ function getLocalDirs() {
     annotations: require('./annotations').getAnnotationsDir(),
     progress: require('./reading-progress').getProgressDir(),
     wordbook: require('./wordbook').getWordbookDir(),
+    notes: require('./notes').getNotesDir(),
     kb: require('./knowledge-base').getKnowledgeBaseDir()
   };
 }
@@ -548,6 +549,11 @@ function buildDatasets(dirs, ctx) {
         id: 'progress', label: '阅读进度', dir: dirs.progress, remoteDir: 'progress', prefix: 'progress~',
         accept: (name) => /^[0-9a-f]{24}\.json$/i.test(name),
         merge: core.mergeProgress
+      },
+      {
+        id: 'notes', label: '笔记', dir: dirs.notes, remoteDir: 'notes', prefix: 'notes~',
+        accept: (name) => /^\d{8}-\d{6}-[0-9a-f]{6}\.json$/i.test(name),
+        merge: core.mergeNote
       }
     ],
     clips: {
@@ -619,7 +625,7 @@ async function syncWithClient(client, opts) {
   const state = readState();
   if (state.layout !== layout) {
     // 布局变化会整体改变远端文件路径：这些数据集按首次同步做并集，避免把旧布局文件误判成被删除
-    for (const id of ['annotations', 'progress', 'clips']) delete state.base[id];
+    for (const id of ['annotations', 'progress', 'clips', 'notes']) delete state.base[id];
     state.layout = layout;
   }
   const dirs = getLocalDirs();

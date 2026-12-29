@@ -30,6 +30,7 @@ fs.mkdirSync(ANNOS, { recursive: true });
 process.env.MB_TEXT_CLIPS_DIR = CLIPS;
 process.env.MB_ANNOTATIONS_DIR = ANNOS;
 process.env.MB_KB_DIR = KB;
+process.env.MB_NOTES_DIR = path.join(ROOT, 'Notes'); // 隔离真实笔记目录，避免诊断读到用户数据
 process.env.MB_USER_DATA_DIR = path.join(ROOT, 'userData');
 
 fs.writeFileSync(path.join(CLIPS, '20260101-000000-0-新加坡.json'), JSON.stringify({

@@ -32,6 +32,9 @@ const KB = require('./knowledge-base.js');
 const TOOLS = require('./agent-tools-core.js');
 const ARTIFACT_TOOLS_API = require('./artifact-tools.js');
 const LOCALFILE = require('./local-file.js');
+// 智能体书签工具：主进程直接读写 user-store 的 bookmarks 数据（不经过渲染层 IPC）。
+const US = require('./user-store.js');
+const BIO = require('./bookmarks-io.js');
 const { McpClient } = require('./agent-mcp-client.js');
 
 const CONFIG_NAME = 'agent-config.json';
@@ -1654,6 +1657,279 @@ function toolEventFullDetail(name, result) {
   return P.truncateText(String(primary || '已执行'), TOOL_DETAIL_UI_MAX);
 }
 
+// ---------- 智能体书签工具（读写主进程 user-store 的 bookmarks 数据） ----------
+
+const BOOKMARK_TITLE_MAX = 200;
+const BOOKMARK_FOLDER_MAX_DEPTH = 20;
+
+/**
+ * 只读一次 user-store 并规整成根文件夹节点。
+ * normalizeRoot 把旧版扁平数组等形态统一成 { type:'folder', title, children }，
+ * 写回前必须经过它，保证落盘的书签树一定带 type / children，渲染层才能正常渲染。
+ */
+function readBookmarksRoot() {
+  const r = US.readStore('bookmarks');
+  if (!r || !r.ok) return { ok: false, error: (r && r.error) || '读取书签失败' };
+  const root = BIO.normalizeRoot(r.data);
+  // normalizeRoot 对已是 folder 的节点原样返回，可能缺少 children，这里兜底补齐
+  if (!root || root.type !== 'folder') return { ok: false, error: '书签数据结构异常' };
+  if (!Array.isArray(root.children)) root.children = [];
+  return { ok: true, root };
+}
+
+/** 解析 folder 参数（/ 分隔的路径）为层级数组；类型不对或层级异常返回参数错误。 */
+function parseFolderArg(raw) {
+  if (raw === undefined || raw === null) return { ok: true, segments: [] };
+  if (typeof raw !== 'string') return { ok: false, error: '参数错误：folder 必须是字符串' };
+  const segs = raw.split('/').map((s) => s.trim()).filter(Boolean);
+  if (segs.length > BOOKMARK_FOLDER_MAX_DEPTH) {
+    return { ok: false, error: '文件夹层级过深（最多 ' + BOOKMARK_FOLDER_MAX_DEPTH + ' 级）' };
+  }
+  if (segs.some((s) => s.length > 80)) return { ok: false, error: '文件夹名称过长（单级最多 80 字）' };
+  return { ok: true, segments: segs };
+}
+
+/** 按层级查找文件夹节点；找不到返回 null。 */
+function findBookmarkFolder(root, segs) {
+  let cur = root;
+  for (const seg of segs) {
+    const list = Array.isArray(cur.children) ? cur.children : [];
+    const next = list.find((c) => c && c.type === 'folder' && c.title === seg);
+    if (!next) return null;
+    cur = next;
+  }
+  return cur;
+}
+
+/** 按层级定位文件夹，缺失的层级自动创建（对应「folder 不存在时自动创建」）。 */
+function ensureBookmarkFolder(root, segs) {
+  let cur = root;
+  for (const seg of segs) {
+    if (!Array.isArray(cur.children)) cur.children = [];
+    let next = cur.children.find((c) => c && c.type === 'folder' && c.title === seg);
+    if (!next) {
+      next = { type: 'folder', title: seg, children: [] };
+      cur.children.push(next);
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** 收集树里全部文件夹路径（供模型了解现有分类，便于归类）。 */
+function collectBookmarkFolders(node, prefix, out) {
+  for (const c of (node && Array.isArray(node.children) ? node.children : [])) {
+    if (!c || c.type !== 'folder') continue;
+    const fp = prefix ? prefix + '/' + String(c.title || '') : String(c.title || '');
+    out.push(fp);
+    collectBookmarkFolders(c, fp, out);
+  }
+  return out;
+}
+
+/** 把书签展开成扁平列表，folder 记录所在文件夹路径（根下为 ''）。 */
+function collectBookmarkItems(node, prefix, out) {
+  for (const c of (node && Array.isArray(node.children) ? node.children : [])) {
+    if (!c) continue;
+    if (c.type === 'bookmark') {
+      if (!c.url) continue;
+      // 只回传 title / url / folder：树里可能带 icon 等其它字段，没必要给模型
+      out.push({ title: String(c.title || ''), url: String(c.url), folder: prefix });
+    } else if (c.type === 'folder') {
+      const fp = prefix ? prefix + '/' + String(c.title || '') : String(c.title || '');
+      collectBookmarkItems(c, fp, out);
+    }
+  }
+  return out;
+}
+
+/** 跨文件夹全局查找 url 完全匹配的书签，返回节点、父文件夹与所在文件夹路径。 */
+function locateBookmark(folderNode, url, prefix) {
+  const list = folderNode && Array.isArray(folderNode.children) ? folderNode.children : [];
+  for (const c of list) {
+    if (!c) continue;
+    if (c.type === 'bookmark') {
+      if (c.url === url) return { node: c, parent: folderNode, folder: prefix };
+    } else if (c.type === 'folder') {
+      const fp = prefix ? prefix + '/' + String(c.title || '') : String(c.title || '');
+      const found = locateBookmark(c, url, fp);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** 书签地址只接受 http / https / file；返回去空白后的原地址，不合法返回空串。 */
+function supportedBookmarkUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 4000) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'file:') return '';
+  } catch (_) {
+    return '';
+  }
+  return s;
+}
+
+/**
+ * 落盘并广播。写失败必须如实返回错误，不能「返回成功但没落盘」；
+ * 直接调 user-store.writeStore 不经过 IPC 通知，所以这里要自己广播一次
+ * （senderWc 传 null：智能体写入没有发起窗口，所有窗口都要刷新收藏夹树）。
+ */
+function commitBookmarksRoot(root) {
+  const w = US.writeStore('bookmarks', root);
+  if (!w || !w.ok) return { ok: false, error: (w && w.error) || '书签写入失败' };
+  try { US.notifyStoreChanged('bookmarks', null); } catch (_) { /* 非窗口环境（单测）忽略 */ }
+  return { ok: true };
+}
+
+/** list_bookmarks：只读列出书签（可按 folder 筛选）与全部文件夹路径。 */
+function agentListBookmarks(args) {
+  try {
+    const read = readBookmarksRoot();
+    if (!read.ok) return { ok: false, error: read.error };
+    const root = read.root;
+    const folders = collectBookmarkFolders(root, '', []);
+    const fp = parseFolderArg(args && args.folder);
+    if (!fp.ok) return { ok: false, error: fp.error };
+    const path = fp.segments.join('/');
+    let scope = root;
+    if (path) {
+      scope = findBookmarkFolder(root, fp.segments);
+      // 筛的文件夹不存在时带上现有 folders，方便模型改用正确路径
+      if (!scope) return { ok: false, error: '未找到该文件夹：' + path, total: 0, bookmarks: [], folders };
+    }
+    const bookmarks = collectBookmarkItems(scope, path, []);
+    const out = { ok: true, total: bookmarks.length, bookmarks, folders };
+    if (path) out.folder = path;
+    return out;
+  } catch (e) {
+    return { ok: false, error: '读取书签失败：' + ((e && e.message) || String(e)) };
+  }
+}
+
+/** add_bookmark：同 URL 去重；folder 不存在则逐级创建；title 省略用 url 兜底。 */
+function agentAddBookmark(args) {
+  try {
+    const a = args && typeof args === 'object' ? args : {};
+    if (typeof a.url !== 'string' || !a.url.trim()) return { ok: false, error: '参数错误：缺少 url（必填字符串）' };
+    const url = supportedBookmarkUrl(a.url);
+    if (!url) return { ok: false, error: '不支持的地址' };
+    if (a.title !== undefined && a.title !== null && typeof a.title !== 'string') {
+      return { ok: false, error: '参数错误：title 必须是字符串' };
+    }
+    const fp = parseFolderArg(a.folder);
+    if (!fp.ok) return { ok: false, error: fp.error };
+    const read = readBookmarksRoot();
+    if (!read.ok) return { ok: false, error: read.error };
+    const root = read.root;
+    // 查重与写入基于同一次读取结果，不重复读盘（避免两次读之间被渲染层改过而互相覆盖）
+    const existing = locateBookmark(root, url, '');
+    if (existing) {
+      return {
+        ok: false,
+        error: '已存在',
+        existing: { title: String(existing.node.title || ''), folder: existing.folder }
+      };
+    }
+    const target = ensureBookmarkFolder(root, fp.segments);
+    const title = (typeof a.title === 'string' && a.title.trim())
+      ? a.title.trim().slice(0, BOOKMARK_TITLE_MAX)
+      : url;
+    target.children.push({ type: 'bookmark', title, url });
+    const w = commitBookmarksRoot(root);
+    if (!w.ok) return w;
+    const folder = fp.segments.join('/');
+    return {
+      ok: true,
+      bookmark: { title, url, folder },
+      note: '已添加书签：' + title + (folder ? '（文件夹 ' + folder + '）' : '（根目录）')
+    };
+  } catch (e) {
+    return { ok: false, error: '添加书签失败：' + ((e && e.message) || String(e)) };
+  }
+}
+
+/** update_bookmark：按 url 全局定位，只改传入字段；folder 变化时移动（目标不存在则创建）。 */
+function agentUpdateBookmark(args) {
+  try {
+    const a = args && typeof args === 'object' ? args : {};
+    if (typeof a.url !== 'string' || !a.url.trim()) return { ok: false, error: '参数错误：缺少 url（必填字符串）' };
+    const url = a.url.trim();
+    const hasTitle = a.title !== undefined && a.title !== null;
+    const hasFolder = a.folder !== undefined && a.folder !== null;
+    if (hasTitle && typeof a.title !== 'string') return { ok: false, error: '参数错误：title 必须是字符串' };
+    if (!hasTitle && !hasFolder) return { ok: false, error: '参数错误：title 与 folder 至少提供一个' };
+    let targetSegs = null;
+    if (hasFolder) {
+      const fp = parseFolderArg(a.folder);
+      if (!fp.ok) return { ok: false, error: fp.error };
+      targetSegs = fp.segments;
+    }
+    const read = readBookmarksRoot();
+    if (!read.ok) return { ok: false, error: read.error };
+    const root = read.root;
+    const found = locateBookmark(root, url, '');
+    if (!found) return { ok: false, error: '未找到该书签' };
+    const node = found.node;
+    const prevFolder = found.folder;
+    let newFolder = prevFolder;
+    if (hasTitle) node.title = a.title.trim().slice(0, BOOKMARK_TITLE_MAX);
+    if (hasFolder) {
+      newFolder = targetSegs.join('/');
+      if (newFolder !== prevFolder) {
+        // 先确保目标文件夹已创建，再把书签从原位置摘除并追加过去，
+        // 中途不出错才不会留下「原处已删、新处没有」的丢书签状态
+        const target = ensureBookmarkFolder(root, targetSegs);
+        const list = found.parent.children;
+        const idx = list.indexOf(node);
+        if (idx < 0) return { ok: false, error: '未找到该书签' };
+        list.splice(idx, 1);
+        target.children.push(node);
+      }
+    }
+    const w = commitBookmarksRoot(root);
+    if (!w.ok) return w;
+    return {
+      ok: true,
+      bookmark: { title: String(node.title || ''), url: node.url, folder: newFolder },
+      note: '已更新书签：' + (String(node.title || '') || node.url) + '（文件夹 ' + (newFolder || '根目录') + '）'
+    };
+  } catch (e) {
+    return { ok: false, error: '修改书签失败：' + ((e && e.message) || String(e)) };
+  }
+}
+
+/** remove_bookmark：按 url 删除书签；所在文件夹变空也保留，不顺手删用户文件夹结构。 */
+function agentRemoveBookmark(args) {
+  try {
+    const a = args && typeof args === 'object' ? args : {};
+    if (typeof a.url !== 'string' || !a.url.trim()) return { ok: false, error: '参数错误：缺少 url（必填字符串）' };
+    const url = a.url.trim();
+    const read = readBookmarksRoot();
+    if (!read.ok) return { ok: false, error: read.error };
+    const root = read.root;
+    const found = locateBookmark(root, url, '');
+    if (!found) return { ok: false, error: '未找到该书签' };
+    const list = found.parent.children;
+    const idx = list.indexOf(found.node);
+    if (idx < 0) return { ok: false, error: '未找到该书签' };
+    const removed = {
+      title: String(found.node.title || ''),
+      url: String(found.node.url || ''),
+      folder: found.folder
+    };
+    list.splice(idx, 1);
+    const w = commitBookmarksRoot(root);
+    if (!w.ok) return w;
+    return { ok: true, removed, note: '已删除书签：' + (removed.title || removed.url) };
+  } catch (e) {
+    return { ok: false, error: '删除书签失败：' + ((e && e.message) || String(e)) };
+  }
+}
+
 async function executeTool(name, args, ctrl) {
   const cfg = loadConfig();
   // 隐私开关兜底：即使模型从历史/提示词里复述出工具名，关闭后也拒绝读取个人知识库
@@ -2033,6 +2309,11 @@ async function executeTool(name, args, ctrl) {
       query: args.query, path: args.path, regex: !!args.regex, limit: args.limit
     });
   }
+  // 智能体书签工具：主进程直读写 user-store 的 bookmarks 数据，不依赖渲染层
+  if (name === 'list_bookmarks') return agentListBookmarks(args);
+  if (name === 'add_bookmark') return agentAddBookmark(args);
+  if (name === 'update_bookmark') return agentUpdateBookmark(args);
+  if (name === 'remove_bookmark') return agentRemoveBookmark(args);
   // 三期：MCP 动态工具（工具名 mcp__<server>__<tool>）
   const mcpInfo = M.parseMcpToolName(name);
   if (mcpInfo) {

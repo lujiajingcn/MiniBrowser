@@ -136,6 +136,20 @@ test('阅读进度：取 updatedAt 更新的一方；删除可传播', () => {
   assert.equal(core.mergeProgress(base, null, { ...base, updatedAt: '2026-01-05T00:00:00.000Z' }).updatedAt, '2026-01-05T00:00:00.000Z');
 });
 
+test('笔记：整篇取 updatedAt 更新的一方；删除可传播；单端改动取改动端', () => {
+  const base = { type: 'note', id: '20260101-000000-abcdef', title: 'T', content: 'v1', updatedAt: '2026-01-01T00:00:00.000Z' };
+  const localNew = { ...base, content: 'v2', updatedAt: '2026-01-03T00:00:00.000Z' };
+  const remoteNew = { ...base, content: 'v3', updatedAt: '2026-01-02T00:00:00.000Z' };
+  assert.equal(core.mergeNote(base, localNew, remoteNew).content, 'v2', '两端都改取更新的一方');
+  assert.equal(core.mergeNote(base, base, remoteNew).content, 'v3', '只有远端改取远端');
+  assert.equal(core.mergeNote(base, localNew, base).content, 'v2', '只有本地改取本地');
+  assert.equal(core.mergeNote(base, null, base), null, '本地删除 + 远端未改 → 删除传播');
+  assert.equal(core.mergeNote(base, base, null), null, '远端删除 + 本地未改 → 删除传播');
+  assert.equal(core.mergeNote(base, null, remoteNew).content, 'v3', '本地删除但远端改过 → 保留远端改动');
+  assert.equal(core.mergeNote(null, localNew, remoteNew).content, 'v2', '首次同步本地优先');
+  assert.equal(core.mergeNote(null, null, null), null);
+});
+
 test('界面设置：普通键三路合并，映射表按条目合并', () => {
   const base = { searchEngine: 'bing', zoomLevels: { 'a.com': 110 }, fitWidthDocs: {} };
   const local = { searchEngine: 'google', zoomLevels: { 'a.com': 110, 'b.com': 125 }, fitWidthDocs: { 'doc1': true },

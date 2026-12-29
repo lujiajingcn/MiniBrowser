@@ -111,9 +111,13 @@ function removeStore(name) {
   }
 }
 
-/** 界面设置被某个窗口改写后，广播给其它窗口刷新内存缓存（避免旧值写回覆盖）。 */
+/**
+ * 界面设置 / 书签被改写后，广播给其它窗口刷新内存缓存（避免旧值写回覆盖）。
+ * bookmarks 也广播：主进程侧的智能体书签工具写入后，渲染层必须重新读盘同步收藏夹树；
+ * 其余数据集不广播，避免无谓的跨窗口刷新。
+ */
 function notifyStoreChanged(name, senderWc) {
-  if (name !== 'uiSettings') return;
+  if (name !== 'uiSettings' && name !== 'bookmarks') return;
   try {
     const { BrowserWindow } = require('electron');
     if (!BrowserWindow || typeof BrowserWindow.getAllWindows !== 'function') return;
@@ -160,6 +164,7 @@ module.exports = {
   readStore,
   writeStore,
   removeStore,
+  notifyStoreChanged,
   STORE_FILES,
   MAX_BYTES
 };

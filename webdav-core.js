@@ -11,6 +11,7 @@
  *   <base>/kb-meta.json        知识库标签/笔记（{version, entries:{...}}）
  *   <base>/clips/<文件名>.json 文字收藏（一文件一条，保持原文件名）
  *   <base>/annotations/<hash>.json 文档标注（按 docKey 哈希分文件）
+ *   <base>/notes/<id>.json        用户笔记（一文件一条，按 updatedAt 择优）
  *   <base>/progress/<hash>.json    阅读进度（按 docKey 哈希分文件）
  *
  * 合并模型：三路合并（base = 上次同步成功时两端一致的内容，存本地状态文件）。
@@ -350,6 +351,19 @@ function mergeKbMeta(base, local, remote) {
   return { version: Number(src.version) || 1, entries };
 }
 
+/**
+ * 合并一条笔记（一文件一条）。
+ *  - 只有一端相对 base 变化 → 取变化的一端（删除也能传播）；
+ *  - 两端都改了同一篇 → 取 updatedAt 更新的一端（相同则本地优先）。
+ *    笔记正文是自由文本，无法按记录级拼接，这里明确选择「整篇取新」，
+ *    避免把两端各写了一半的内容拼成一篇谁都不认识的笔记。
+ */
+function mergeNote(base, local, remote) {
+  if (base == null && local == null && remote == null) return null;
+  const v = chooseItem3(base, local, remote, (r) => String((r && (r.updatedAt || r.createdAt)) || ''));
+  return v === undefined ? null : v;
+}
+
 const UI_MAP_KEYS = ['zoomLevels', 'fitWidthDocs'];
 
 function mergeUiSettings(base, local, remote) {
@@ -653,6 +667,7 @@ module.exports = {
   mergeWordbook,
   mergeAnnotationsDoc,
   mergeProgress,
+  mergeNote,
   mergeKbMeta,
   mergeUiSettings,
   planFileSet,

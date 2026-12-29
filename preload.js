@@ -8,6 +8,9 @@ const { pathToFileURL, fileURLToPath } = require('node:url');
 // 诊断脚本等自行创建的窗口没有标记，避免 sendSync 因无监听而永久阻塞。
 const SIDEBAR_SYNC = process.argv.includes('--mb-sidebar-sync');
 
+// 无痕窗口：渲染层据此给 <webview> 设内存分区，并在界面上打标记。
+const INCOGNITO = process.argv.includes('--mb-incognito');
+
 // 本地 PDF 阅读器 URL 工具。
 // 【为什么内联】<webview>/preload 的沙箱不能 require 本地模块（会直接让 preload
 // 崩溃，页面表现为 ERR_FAILED）；主进程侧的同名实现见 pdf-url.js，两边保持同步。
@@ -222,6 +225,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   kbRefresh: () => ipcRenderer.invoke('mb-kb-refresh'),
   kbReveal: () => ipcRenderer.invoke('mb-kb-reveal'),
   kbDelete: (payload) => ipcRenderer.invoke('mb-kb-delete', payload),
+  // 笔记：单条 JSON 存储的 Markdown 笔记（列表/详情/保存/删除/目录/导出 .md）
+  noteList: (params) => ipcRenderer.invoke('mb-note-list', params),
+  noteGet: (id) => ipcRenderer.invoke('mb-note-get', id),
+  noteSave: (payload) => ipcRenderer.invoke('mb-note-save', payload),
+  noteDelete: (payload) => ipcRenderer.invoke('mb-note-delete', payload),
+  noteReveal: () => ipcRenderer.invoke('mb-note-reveal'),
+  noteExport: (payload) => ipcRenderer.invoke('mb-note-export', payload),
   kbExportMarkdown: (payload) => ipcRenderer.invoke('mb-kb-export-markdown', payload),
   kbExportBackup: (payload) => ipcRenderer.invoke('mb-kb-export-backup', payload),
   kbImportBackup: () => ipcRenderer.invoke('mb-kb-import-backup'),
@@ -268,7 +278,65 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 导出收藏夹：bookmarks = [{title,url}]，主进程弹保存框并写出 Netscape 书签 HTML
   exportBookmarks: (bookmarks) => ipcRenderer.invoke('mb-export-bookmarks', bookmarks),
   // 请求主进程打开一个独立的新窗口；referrer = 来源页（新窗口首个请求要带 Referer）
-  createWindow: (url, referrer) => ipcRenderer.send('mb-create-window', { url, referrer: referrer || '' }),
+  createWindow: (url, referrer, opts) => ipcRenderer.send('mb-create-window', {
+    url,
+    referrer: referrer || '',
+    incognito: !!(opts && opts.incognito)
+  }),
+  // 当前窗口是否无痕（主进程创建窗口时通过 additionalArguments 传入）
+  isIncognito: () => INCOGNITO,
+
+  // ---- 打印 / 导出 PDF ----
+  printPage: (webContentsId) => ipcRenderer.invoke('mb-print-page', webContentsId),
+  exportPdf: (webContentsId, opts) => ipcRenderer.invoke('mb-export-pdf', webContentsId, opts || {}),
+
+  // ---- 广告 / 跟踪拦截 ----
+  adblockGet: () => ipcRenderer.invoke('mb-adblock-get'),
+  adblockSet: (patch) => ipcRenderer.invoke('mb-adblock-set', patch),
+  adblockTest: (url, initiatorUrl) => ipcRenderer.invoke('mb-adblock-test', url, initiatorUrl),
+  adblockResetStats: () => ipcRenderer.invoke('mb-adblock-reset-stats'),
+
+  // ---- 稍后读 ----
+  readingListGet: () => ipcRenderer.invoke('mb-reading-list-get'),
+  readingListAdd: (item) => ipcRenderer.invoke('mb-reading-list-add', item),
+  readingListRemove: (id) => ipcRenderer.invoke('mb-reading-list-remove', id),
+  readingListSetRead: (id, read) => ipcRenderer.invoke('mb-reading-list-set-read', id, !!read),
+  readingListClearRead: () => ipcRenderer.invoke('mb-reading-list-clear-read'),
+
+  // ---- 密码管理器（列表与填充都不回明文，只有显式 reveal 才给）----
+  passwordList: () => ipcRenderer.invoke('mb-password-list'),
+  passwordForUrl: (url) => ipcRenderer.invoke('mb-password-for-url', url),
+  passwordReveal: (id) => ipcRenderer.invoke('mb-password-reveal', id),
+  passwordSave: (payload) => ipcRenderer.invoke('mb-password-save', payload),
+  passwordRemove: (id) => ipcRenderer.invoke('mb-password-remove', id),
+  passwordFill: (id, webContentsId) => ipcRenderer.invoke('mb-password-fill', id, webContentsId),
+
+  // ---- 用户脚本 ----
+  userscriptList: () => ipcRenderer.invoke('mb-userscript-list'),
+  userscriptGet: (id) => ipcRenderer.invoke('mb-userscript-get', id),
+  userscriptSave: (payload) => ipcRenderer.invoke('mb-userscript-save', payload),
+  userscriptRemove: (id) => ipcRenderer.invoke('mb-userscript-remove', id),
+  userscriptToggle: (id, enabled) => ipcRenderer.invoke('mb-userscript-toggle', id, !!enabled),
+  userscriptForUrl: (url) => ipcRenderer.invoke('mb-userscript-for-url', url),
+
+  // ---- 视频：字幕下载 / 播放列表批量下载 ----
+  subtitleDownload: (payload) => ipcRenderer.invoke('mb-subtitle-download', payload),
+  videoDownloadBatch: (payload) => ipcRenderer.invoke('mb-video-download-batch', payload),
+
+  // ---- 整页翻译（复用智能体的翻译通道）----
+  translateBatch: (texts) => ipcRenderer.invoke('mb-translate-batch', texts),
+
+  // ---- 整页摘要（当前页正文 → 摘要通道）----
+  summarizePage: (text) => ipcRenderer.invoke('mb-page-summarize', text),
+
+  // ---- 密码捕获候选：主进程暂存明文，渲染层只拿到 id / origin / 用户名 ----
+  onPasswordCandidate: (cb) => {
+    const listener = (_e, payload) => cb(payload);
+    ipcRenderer.on('mb-password-candidate', listener);
+    return () => ipcRenderer.removeListener('mb-password-candidate', listener);
+  },
+  passwordSaveCandidate: (id) => ipcRenderer.invoke('mb-password-save-candidate', id),
+  passwordDismissCandidate: (id) => ipcRenderer.invoke('mb-password-dismiss-candidate', id),
   // 新窗口启动时取「在新窗口中打开」的目标地址（没有则返回 null）
   takeWindowLaunch: () => ipcRenderer.invoke('mb-take-window-launch'),
   // 无边框窗口控制：action = 'min' | 'max' | 'close'
@@ -441,6 +509,8 @@ injectUiScript('mb-point-read-ui-script', 'point-read-ui.js');
 injectUiScript('mb-session-doc-ui-script', 'session-doc-ui.js');
 // 个人知识库 UI：工具栏入口 + 检索/标签/笔记面板。
 injectUiScript('mb-knowledge-base-ui-script', 'knowledge-base-ui.js');
+// 笔记 UI：工具栏入口 + 列表/编辑器面板（在知识库之后，入口按钮排在知识库右侧）。
+injectUiScript('mb-notes-ui-script', 'notes-ui.js');
 // 单词本 UI：工具栏入口 + 收藏单词列表/定位面板。
 injectUiScript('mb-wordbook-ui-script', 'wordbook-ui.js');
 // 单词本悬浮释义 UI：本地文档里收藏的单词在原文对应词附近悬浮显示音标与释义。
@@ -448,3 +518,11 @@ injectUiScript('mb-wordbook-ui-script', 'wordbook-ui.js');
 injectUiScript('mb-wordbook-float-ui-script', 'wordbook-float-ui.js');
 // 执行产物面板：在智能体侧边栏内、对话右侧加一栏产物列表/预览。
 injectUiScript('mb-agent-artifacts-ui-script', 'agent-artifacts-ui.js');
+// 新增能力的纯逻辑内核（标签分组 / 鼠标手势）：先于 features-ui 注入，
+// 宿主页面里分别挂到 window.TabGroupsCore / window.GestureCore。
+injectUiScript('mb-tab-groups-core-script', 'tab-groups-core.js');
+injectUiScript('mb-gesture-core-script', 'gesture-core.js');
+// 新增功能面板：打印/导出 PDF、整页翻译与摘要、稍后读、标签组、垂直标签、
+// 鼠标手势、无痕窗口、广告拦截、标签休眠、用户脚本、密码、字幕与批量下载。
+// 必须最后注入 —— 它依赖 renderer.js 的全局（tabs / createTab / closeTab 等）。
+injectUiScript('mb-features-ui-script', 'features-ui.js');

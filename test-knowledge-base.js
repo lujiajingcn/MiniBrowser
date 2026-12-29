@@ -14,11 +14,14 @@ const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-kb-test-'));
 const CLIPS = path.join(ROOT, 'TextClips');
 const ANNOS = path.join(ROOT, 'Annotations');
 const KB = path.join(ROOT, 'KnowledgeBase');
+const NOTES = path.join(ROOT, 'Notes');
 fs.mkdirSync(CLIPS, { recursive: true });
 fs.mkdirSync(ANNOS, { recursive: true });
+fs.mkdirSync(NOTES, { recursive: true });
 process.env.MB_TEXT_CLIPS_DIR = CLIPS;
 process.env.MB_ANNOTATIONS_DIR = ANNOS;
 process.env.MB_KB_DIR = KB;
+process.env.MB_NOTES_DIR = NOTES;
 
 const K = require('./knowledge-base.js');
 
@@ -87,13 +90,14 @@ test('目录解析遵守环境变量', () => {
   assert.equal(K.getKnowledgeBaseDir(), KB);
   assert.equal(K.getClipsDir(), CLIPS);
   assert.equal(K.getAnnotationsDir(), ANNOS);
+  assert.equal(K.getNotesDir(), NOTES);
 });
 
 test('统一汇聚文字收藏与标注条目', () => {
   const r = K.listKnowledgeBase({});
   assert.equal(r.ok, true);
   assert.equal(r.total, 4, '2 条收藏 + 2 条有效标注（空书签被忽略）');
-  assert.deepEqual(r.counts, { clip: 2, annotation: 2 });
+  assert.deepEqual(r.counts, { clip: 2, annotation: 2, note: 0 });
   assert.equal(r.entries.length, 4);
   const kinds = r.entries.map((e) => e.kind).sort();
   assert.deepEqual(kinds, ['comment', 'highlight', 'text-clip', 'text-clip']);
@@ -207,7 +211,7 @@ test('索引缓存持久化：签名匹配时直接读缓存，源文件变化�
   const cacheFile = path.join(KB, 'index-cache.json');
   assert.ok(fs.existsSync(cacheFile), '构建索引后应写出 index-cache.json');
   const obj = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
-  assert.equal(obj.version, 1);
+  assert.equal(obj.version, 2);
   assert.ok(Array.isArray(obj.entries) && obj.entries.length > 0);
   const rec = obj.entries.find((e) => e.id === id);
   const origTitle = rec.title;
@@ -231,10 +235,16 @@ test('索引缓存持久化：签名匹配时直接读缓存，源文件变化�
 
 test('空知识库返回 ok 与空列表', () => {
   const emptyRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mb-kb-empty-'));
-  const old = { c: process.env.MB_TEXT_CLIPS_DIR, a: process.env.MB_ANNOTATIONS_DIR, k: process.env.MB_KB_DIR };
+  const old = {
+    c: process.env.MB_TEXT_CLIPS_DIR,
+    a: process.env.MB_ANNOTATIONS_DIR,
+    k: process.env.MB_KB_DIR,
+    n: process.env.MB_NOTES_DIR
+  };
   process.env.MB_TEXT_CLIPS_DIR = path.join(emptyRoot, 'c');
   process.env.MB_ANNOTATIONS_DIR = path.join(emptyRoot, 'a');
   process.env.MB_KB_DIR = path.join(emptyRoot, 'k');
+  process.env.MB_NOTES_DIR = path.join(emptyRoot, 'n');
   K._internal.resetCache();
   const r = K.listKnowledgeBase({});
   assert.equal(r.ok, true);
@@ -243,6 +253,7 @@ test('空知识库返回 ok 与空列表', () => {
   process.env.MB_TEXT_CLIPS_DIR = old.c;
   process.env.MB_ANNOTATIONS_DIR = old.a;
   process.env.MB_KB_DIR = old.k;
+  process.env.MB_NOTES_DIR = old.n;
   K._internal.resetCache();
 });
 
@@ -464,6 +475,51 @@ testAsync('importBackupData 把备份还原为文字收藏并恢复标签/笔记
   // 非法备份对象被拒绝
   assert.equal(K.importBackupData({ type: 'wrong' }).ok, false);
   assert.equal(K.importBackupData(null).ok, false);
+});
+
+// ---------- 笔记来源（Notes/） ----------
+test('笔记作为第三来源进入知识库：检索、类型过滤、标签只读、agent 可读', () => {
+  const N = require('./notes.js');
+  const saved = N.saveNote({
+    title: '我的读书笔记',
+    content: '这是一条用户自己写的笔记，讲的是知识库汇聚。',
+    notebook: '读书',
+    tags: ['笔记', '测试'],
+    source: { url: 'https://example.com/note', title: '来源页', quote: '引用片段' }
+  });
+  assert.equal(saved.ok, true, saved.error);
+  K._internal.resetCache();
+
+  const all = K.listKnowledgeBase({});
+  assert.equal(all.counts.note, 1);
+
+  const hit = K.listKnowledgeBase({ query: '用户自己写的笔记' });
+  assert.equal(hit.matched, 1);
+  const e = hit.entries[0];
+  assert.equal(e.type, 'note');
+  assert.equal(e.kindLabel, '笔记');
+  assert.equal(e.tagsReadOnly, true);
+  assert.equal(e.notebook, '读书');
+  assert.ok(e.tags.includes('笔记'));
+
+  assert.equal(K.listKnowledgeBase({ type: 'note' }).matched, 1);
+  assert.equal(K.listKnowledgeBase({ tag: '笔记' }).matched, 1);
+
+  const kbId = 'note:' + saved.id + '.json';
+  const read = K.agentRead(kbId);
+  assert.equal(read.ok, true);
+  assert.ok(read.text.includes('知识库汇聚'));
+  assert.ok(read.tags.includes('笔记'));
+
+  const backup = K.buildBackupObject(K.collectEntriesForExport([kbId]));
+  assert.equal(backup.entries[0].type, 'note');
+  assert.equal(backup.entries[0].notebook, '读书');
+  assert.equal(backup.entries[0].source.url, 'https://example.com/note');
+
+  // 笔记条目在知识库里删除时走回收站；Node 环境没有 shell，只验证不抛错
+  fs.rmSync(path.join(NOTES, saved.id + '.json'));
+  K._internal.resetCache();
+  assert.equal(K.listKnowledgeBase({}).counts.note, 0);
 });
 
 (async () => {

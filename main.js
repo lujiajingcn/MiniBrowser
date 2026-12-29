@@ -128,12 +128,24 @@ const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupDocLibrary } = require('./doc-library');
 const { setupTextClips } = require('./text-clips');
+const { setupNotes } = require('./notes');
 const { setupWordbook } = require('./wordbook');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
 const { setupSidebarCover } = require('./sidebar-cover');
 const { setupWebDark } = require('./web-dark');
 const { setupAgent } = require('./agent-core');
+const { setupPagePrint } = require('./page-print');
+const { setupAdblock, attachSession: attachAdblockSession } = require('./adblock');
+const { setupReadingList } = require('./reading-list');
+const { setupPasswordStore } = require('./password-store');
+const { setupUserscript } = require('./userscript');
+const { setupVideoExtra } = require('./video-extra');
+const { setupPageTranslate } = require('./page-translate');
+
+// 无痕窗口用的内存分区：不带 persist: 前缀 => 不落盘，关闭即销毁。
+// 渲染层通过 preload 的 isIncognito() 给 <webview> 设同名 partition。
+const INCOGNITO_PARTITION = 'mb-incognito';
 
 /**
  * ---------- 独立的用户数据目录 ----------
@@ -627,6 +639,7 @@ app.whenReady().then(() => {
   setupSavedPages();
   setupDocLibrary();
   setupTextClips();
+  setupNotes();
   setupWordbook();
   // 侧边栏智能体：配置 / 会话 / 流式模型 / 工具白名单（纯逻辑在 agent-protocol.js）
   setupAgent();
@@ -634,6 +647,29 @@ app.whenReady().then(() => {
   require('./agent-artifacts').setupAgentArtifacts();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
+  // 新增能力：打印/导出 PDF、稍后读、密码库、用户脚本、字幕与批量下载、整页翻译
+  setupPagePrint();
+  setupReadingList();
+  setupPasswordStore();
+  setupUserscript();
+  setupVideoExtra();
+  setupPageTranslate();
+
+  // 整页摘要：复用智能体的摘要通道（不入会话历史、不带工具）。
+  // 页面正文可能极长，超过上限时截断并如实告知渲染层，不假装读完了全文。
+  ipcMain.handle('mb-page-summarize', async (_e, text) => {
+    const src = String(text || '').trim();
+    if (!src) return { ok: false, error: '页面没有可摘要的正文' };
+    const MAX = 12000;
+    const clipped = src.length > MAX ? src.slice(0, MAX) + '\n\n（正文过长，已截断）' : src;
+    try {
+      const out = await require('./agent-core').summarizeBookText(clipped, 'block');
+      if (!out) return { ok: false, error: '模型没有返回内容' };
+      return { ok: true, summary: out, truncated: src.length > MAX };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  });
 
   // 打开本地文件：渲染进程没有 dialog 权限，必须由主进程弹文件框。
   // 文件框只列出 Chromium 能内嵌渲染的类型；对话框过滤器只是「显示过滤」，
@@ -786,13 +822,23 @@ app.whenReady().then(() => {
   // 「消息已发出但几分钟零响应」这类问题以这份日志为准。
   // 实现在 web-net-tap.js：可被诊断脚本复用测试，且刻意不占用
   // onBeforeSendHeaders / onHeadersReceived（video-sniff.js 已挂，同事件只留最后一个监听器）。
+  // web-net-tap 只提供记录函数，不再自己注册 onBeforeRequest：
+  // 该事件被 adblock.js 独占（同一事件只保留最后一个监听器），
+  // 由 adblock 在拦截判断前回调这里的 beforeRequest，两边都不丢。
+  let netTapBeforeRequest = null;
   try {
-    require('./web-net-tap').installWebNetTap({
+    const tap = require('./web-net-tap').installWebNetTap({
       session: session.defaultSession,
       fs, path,
-      dir: path.join(app.getPath('userData'), 'logs')
+      dir: path.join(app.getPath('userData'), 'logs'),
+      registerBeforeRequest: false
     });
+    if (tap && typeof tap.beforeRequest === 'function') netTapBeforeRequest = tap.beforeRequest;
   } catch (_) { /* 旁路记录失败不影响主流程 */ }
+
+  try {
+    setupAdblock({ session: session.defaultSession, tapBeforeRequest: netTapBeforeRequest });
+  } catch (_) { /* 拦截器装不上时保持不拦截 */ }
 
   ipcMain.handle('mb-open-local-file', openLocalFile);
   // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
@@ -917,6 +963,7 @@ ipcMain.on('mb-create-window', (event, payload) => {
   // 兼容旧调用（直接传 url）与新调用（{ url, referrer }）。
   const url = typeof payload === 'string' ? payload : (payload && payload.url) || '';
   const referrer = typeof payload === 'string' ? '' : (payload && payload.referrer) || '';
+  const incognito = !!(payload && payload.incognito);
   if (!url || typeof url !== 'string') return;
   const w = new BrowserWindow({
     width: 1280,
@@ -932,9 +979,13 @@ ipcMain.on('mb-create-window', (event, payload) => {
       nodeIntegration: false,
       sandbox: false,
       backgroundThrottling: false,
-      additionalArguments: ['--mb-sidebar-sync']
+      additionalArguments: incognito ? ['--mb-sidebar-sync', '--mb-incognito'] : ['--mb-sidebar-sync']
     }
   });
+  if (incognito) {
+    // 无痕分区同样要装拦截器，否则无痕窗口等于没拦截。
+    try { attachAdblockSession(session.fromPartition(INCOGNITO_PARTITION)); } catch (_) { /* ignore */ }
+  }
   const wcId = w.webContents.id;
   pendingWindowLaunch.set(wcId, { url, referrer });
   w.webContents.once('destroyed', () => pendingWindowLaunch.delete(wcId));

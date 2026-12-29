@@ -194,7 +194,12 @@ const TOOL_RISK = {
   grep_workspace: 'safe',
   screenshot_tab: 'confirm',
   screenshot_element: 'confirm',
-  edit_file: 'confirm'
+  edit_file: 'confirm',
+  // 书签工具：列举是只读；增删改会改写用户的收藏夹并落盘（同 write_file 口径），必须确认。
+  list_bookmarks: 'safe',
+  add_bookmark: 'confirm',
+  update_bookmark: 'confirm',
+  remove_bookmark: 'confirm'
 };
 
 const TOOL_DEFINITIONS = [
@@ -708,6 +713,69 @@ const TOOL_DEFINITIONS = [
         additionalProperties: false
       }
     }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'list_bookmarks',
+      description: '列出浏览器收藏夹里的书签，返回扁平列表（每项含标题 title、地址 url、所在文件夹路径 folder）以及全部文件夹路径 folders。用户要查看/整理/归类/查找书签时先调用它读全量；归类时再用 update_bookmark 逐条修改 folder。参数 folder 可按文件夹筛选（如 "工作/前端"），省略则列出全部。',
+      parameters: {
+        type: 'object',
+        properties: {
+          folder: { type: 'string', description: '可选：只列该文件夹（含子文件夹）下的书签，路径用 / 分隔，如 "工作/前端"' }
+        },
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'add_bookmark',
+      description: '向浏览器收藏夹添加一个书签（需用户确认后执行）。url 只接受 http / https / file 地址；同一地址已存在时不重复添加，而是返回已存在书签的标题与文件夹。folder 对应文件夹不存在时自动逐级创建，省略则放在根目录；title 省略时用 url 兜底。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '书签地址，必须是 http://、https:// 或 file:// 开头' },
+          title: { type: 'string', description: '可选：书签标题，省略时用 url 兜底' },
+          folder: { type: 'string', description: '可选：所在文件夹路径，如 "工作/前端"（用 / 分隔，不存在会自动创建）' }
+        },
+        required: ['url'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'update_bookmark',
+      description: '修改一个已存在的书签（需用户确认后执行）：按 url 在所有文件夹里全局查找该书签，只修改传入的字段。传 title 改标题；传 folder 表示移动到目标文件夹（不存在会自动逐级创建，空串表示根目录）。书签自动归类时用它逐条改 folder。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '要修改的书签地址（需与保存的地址完全一致）' },
+          title: { type: 'string', description: '可选：新的书签标题' },
+          folder: { type: 'string', description: '可选：移动到该文件夹路径，如 "工作/前端"；空串表示移到根目录；不存在会自动创建' }
+        },
+        required: ['url'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'remove_bookmark',
+      description: '删除一个已存在的书签（需用户确认后执行）：按 url 在所有文件夹里全局查找并删除。只删除该书签本身，不会删除它所在的文件夹（即使文件夹因此变空也保留）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: { type: 'string', description: '要删除的书签地址（需与保存的地址完全一致）' }
+        },
+        required: ['url'],
+        additionalProperties: false
+      }
+    }
   }
 ];
 
@@ -855,6 +923,31 @@ function describeToolAction(name, args) {
       title: '读取知识库条目',
       detail: String(a.id || '').slice(0, 160) + (a.chunk ? ' · 第 ' + String(a.chunk).slice(0, 8) + ' 块' : '')
     };
+  }
+  if (name === 'list_bookmarks') {
+    return {
+      title: '读取收藏夹书签',
+      detail: a.folder ? '文件夹：' + String(a.folder).slice(0, 120) : '全部书签'
+    };
+  }
+  if (name === 'add_bookmark') {
+    return {
+      title: '添加书签',
+      detail: String(a.title || a.url || '').slice(0, 80) + ' · ' + String(a.url || '').slice(0, 200) +
+        (a.folder ? ' → 文件夹 ' + String(a.folder).slice(0, 80) : ' → 根目录')
+    };
+  }
+  if (name === 'update_bookmark') {
+    const parts = [];
+    if (a.title !== undefined) parts.push('标题改为「' + String(a.title || '').slice(0, 60) + '」');
+    if (a.folder !== undefined) parts.push('移动到 ' + (String(a.folder || '').slice(0, 80) || '根目录'));
+    return {
+      title: '修改书签',
+      detail: String(a.url || '').slice(0, 200) + (parts.length ? ' · ' + parts.join(' · ') : '')
+    };
+  }
+  if (name === 'remove_bookmark') {
+    return { title: '删除书签', detail: String(a.url || '').slice(0, 200) };
   }
   const mcp = MCP.parseMcpToolName(name);
   if (mcp) return { title: '调用 MCP 工具：' + mcp.toolName, detail: '服务 ' + mcp.serverId + '（外部工具，需确认后执行）' };
@@ -1114,6 +1207,23 @@ function validateWebInteractCode(code) {
   if (!src.trim()) return { ok: false, error: '脚本内容为空' };
   if (src.length > 10000) return { ok: false, error: '脚本超过 10000 字上限' };
   return { ok: true, code: src };
+}
+
+/**
+ * 书签地址校验：只接受 http / https / file 三种协议，挡掉 javascript:/data: 等危险入口。
+ * 返回去掉首尾空白后的原地址（保留用户保存时的写法，便于精确匹配已有书签）；不合法返回空串。
+ */
+function safeBookmarkUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 4000) return '';
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'file:') return '';
+  } catch (_) {
+    return '';
+  }
+  return s;
 }
 
 /** 工具白名单 + 参数校验：模型给什么都不能直接送进宿主动作。 */
@@ -1464,6 +1574,61 @@ function parseToolArguments(name, raw) {
       ok: true,
       args: { text, title: String(args.title || '').slice(0, 80), url }
     };
+  }
+  if (name === 'list_bookmarks') {
+    const out = {};
+    if (args.folder !== undefined && args.folder !== null) {
+      if (typeof args.folder !== 'string') return { ok: false, error: '参数错误：folder 必须是字符串' };
+      const folder = args.folder.trim();
+      if (folder.length > 300) return { ok: false, error: '参数错误：folder 过长（最多 300 字）' };
+      if (folder) out.folder = folder;
+    }
+    return { ok: true, args: out };
+  }
+  if (name === 'add_bookmark') {
+    if (typeof args.url !== 'string' || !args.url.trim()) {
+      return { ok: false, error: '参数错误：缺少 url（必填字符串）' };
+    }
+    const url = safeBookmarkUrl(args.url);
+    if (!url) return { ok: false, error: '不支持的地址' };
+    const out = { url };
+    if (args.title !== undefined && args.title !== null) {
+      if (typeof args.title !== 'string') return { ok: false, error: '参数错误：title 必须是字符串' };
+      const title = args.title.trim().slice(0, 200);
+      if (title) out.title = title;
+    }
+    if (args.folder !== undefined && args.folder !== null) {
+      if (typeof args.folder !== 'string') return { ok: false, error: '参数错误：folder 必须是字符串' };
+      const folder = args.folder.trim();
+      if (folder.length > 300) return { ok: false, error: '参数错误：folder 过长（最多 300 字）' };
+      if (folder) out.folder = folder;
+    }
+    return { ok: true, args: out };
+  }
+  if (name === 'update_bookmark' || name === 'remove_bookmark') {
+    if (typeof args.url !== 'string' || !args.url.trim()) {
+      return { ok: false, error: '参数错误：缺少 url（必填字符串）' };
+    }
+    const u = args.url.trim();
+    if (u.length > 4000) return { ok: false, error: '参数错误：url 过长（最多 4000 字）' };
+    const out = { url: u };
+    if (name === 'update_bookmark') {
+      if (args.title !== undefined && args.title !== null) {
+        if (typeof args.title !== 'string') return { ok: false, error: '参数错误：title 必须是字符串' };
+        out.title = args.title.trim().slice(0, 200);
+      }
+      if (args.folder !== undefined && args.folder !== null) {
+        if (typeof args.folder !== 'string') return { ok: false, error: '参数错误：folder 必须是字符串' };
+        const folder = args.folder.trim();
+        if (folder.length > 300) return { ok: false, error: '参数错误：folder 过长（最多 300 字）' };
+        // 空串保留：表示把书签移到根目录；未传 folder 才是不移动
+        out.folder = folder;
+      }
+      if (out.title === undefined && out.folder === undefined) {
+        return { ok: false, error: '参数错误：title 与 folder 至少提供一个' };
+      }
+    }
+    return { ok: true, args: out };
   }
   return { ok: false, error: '工具未实现：' + name };
 }
@@ -2153,6 +2318,8 @@ function capToolResultForModel(result, maxChars) {
   if (Array.isArray(out.elements)) out.elements = out.elements.slice(0, 80);
   if (Array.isArray(out.matches)) out.matches = out.matches.slice(0, 60);
   if (Array.isArray(out.entries)) out.entries = out.entries.slice(0, 40);
+  // 书签总数可能很多：保留前 200 条，total 仍在，模型可据此告知用户或分批整理。
+  if (Array.isArray(out.bookmarks)) out.bookmarks = out.bookmarks.slice(0, 200);
   out.truncated = true;
   let s = '';
   try { s = JSON.stringify(out); } catch (_) { s = full; }

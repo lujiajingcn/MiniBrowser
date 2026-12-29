@@ -1375,6 +1375,157 @@ function wbfStackCards(cards, opts) {
 const wbf = { WBF_MAX_WORD_LEN, WBF_MAX_MATCHES, WBF_MAX_SCAN_CHARS, wbfNormKey, wbfBuildDict, wbfFindMatches, wbfPlanColumn };
 // <<< END INLINED wordbook-float-core.js <<<
 
+// ===========================================================================
+// 纯函数段：右键手势采样判定（mbGesture*）与字幕地址归一化/去重（mbSubtitle*）
+// 为什么单独成段：不依赖 DOM / electron（只用标准 JS），将来可直接抽出去做 Node 单测；
+// 统一前缀避免与上方内联段（video-detect / annotation-dom 等）的标识符重名。
+// ===========================================================================
+const MB_GESTURE_SAMPLE_MIN_DIST = 12; // px：离上一个采样点超过这个距离才记新点
+const MB_GESTURE_MAX_POINTS = 200; // 上限：防止长时间拖动时点数组无限膨胀
+const MB_GESTURE_MIN_LENGTH = 30; // px：轨迹总长低于该值……
+const MB_GESTURE_MIN_DISPLACEMENT = 12; // px：……且起止位移也很小（原地抖动）→ 不算手势
+
+// 两点（[x,y]）间欧氏距离；非法输入按 0 处理
+function mbGestureDist(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return 0;
+  const dx = Number(b[0]) - Number(a[0]);
+  const dy = Number(b[1]) - Number(a[1]);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 0;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+// 轨迹总长度（相邻采样点距离之和）
+function mbGesturePathLength(points) {
+  const pts = Array.isArray(points) ? points : [];
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) len += mbGestureDist(pts[i - 1], pts[i]);
+  return len;
+}
+
+// 起止点位移
+function mbGestureDisplacement(points) {
+  const pts = Array.isArray(points) ? points : [];
+  if (pts.length < 2) return 0;
+  return mbGestureDist(pts[0], pts[pts.length - 1]);
+}
+
+/**
+ * 按距离阈值追加采样点。返回新数组，不修改入参（纯函数）。
+ * minDist=0 表示只在坐标有变化时追加（用于 mouseup 补终点）；超过 maxPoints 后不再追加。
+ */
+function mbGestureNext(points, x, y, minDist, maxPoints) {
+  const src = Array.isArray(points) ? points : [];
+  const md = Number.isFinite(Number(minDist)) ? Math.max(0, Number(minDist)) : MB_GESTURE_SAMPLE_MIN_DIST;
+  const cap = Number.isFinite(Number(maxPoints)) && Number(maxPoints) > 0
+    ? Math.floor(Number(maxPoints))
+    : MB_GESTURE_MAX_POINTS;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return { added: false, points: src };
+  if (src.length >= cap) return { added: false, points: src };
+  const pt = [px, py];
+  const last = src[src.length - 1];
+  if (last) {
+    const d = mbGestureDist(last, pt);
+    if (md > 0 ? d < md : d === 0) return { added: false, points: src };
+  }
+  return { added: true, points: src.concat([pt]) };
+}
+
+/**
+ * 手势判定：轨迹总长度 < 30px 且起止位移 < 12px 视为「普通右键 / 原地抖动」，不算手势，
+ * 这样原有右键菜单完全不受影响；其余情况都算手势。
+ */
+function mbGestureVerdict(points) {
+  const pts = Array.isArray(points) ? points : [];
+  const length = mbGesturePathLength(pts);
+  const displacement = mbGestureDisplacement(pts);
+  const isGesture = !(length < MB_GESTURE_MIN_LENGTH && displacement < MB_GESTURE_MIN_DISPLACEMENT);
+  return { isGesture, length, displacement, points: pts };
+}
+
+// ---------- 字幕纯逻辑 ----------
+const MB_SUBTITLE_FORMATS = ['srt', 'vtt', 'ass', 'ssa', 'sub', 'lrc'];
+
+// 取 URL 路径部分的字幕扩展名（小写）；忽略查询串与 hash，不是字幕扩展名返回空串
+function mbSubtitleFormatOf(url) {
+  const s = String(url == null ? '' : url).split('#')[0].split('?')[0];
+  const m = /\.([a-z0-9]+)$/i.exec(s);
+  const ext = m ? m[1].toLowerCase() : '';
+  return MB_SUBTITLE_FORMATS.indexOf(ext) >= 0 ? ext : '';
+}
+
+// 相对地址按 baseUrl 解析成绝对地址；解析失败时原样返回（去掉首尾空白）
+function mbSubtitleResolveUrl(raw, baseUrl) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  try {
+    if (baseUrl) return new URL(s, String(baseUrl)).href;
+    return new URL(s).href;
+  } catch (_) {
+    return s;
+  }
+}
+
+// 字幕条目的稳定去重 key：source + '|' + url + '|' + label
+function mbSubtitleKey(item) {
+  if (!item) return '';
+  return String(item.source || '') + '|' + String(item.url || '') + '|' + String(item.label || '');
+}
+
+/**
+ * 归一化单条字幕信息 → { url, label, lang, kind, format, source }；无效返回 null。
+ * source 只认 'track' | 'textTrack' | 'network'：
+ *  - textTrack 拿不到地址，url / format 留空（只上报「存在」）；
+ *  - network 只接受命中字幕扩展名的地址；
+ *  - track 来自 <track src>，扩展名不认识也保留（format 为空），因为元素本身就是字幕声明。
+ */
+function mbSubtitleNormalizeItem(raw, baseUrl) {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw.source === 'textTrack' ? 'textTrack'
+    : (raw.source === 'network' ? 'network' : 'track');
+  const url = source === 'textTrack' ? '' : mbSubtitleResolveUrl(raw.url, baseUrl).slice(0, 2048);
+  if (source !== 'textTrack' && !url) return null;
+  const format = source === 'textTrack' ? '' : mbSubtitleFormatOf(url);
+  if (source === 'network' && !format) return null;
+  const label = String(raw.label == null ? '' : raw.label).replace(/\s+/g, ' ').trim().slice(0, 200);
+  const lang = String(raw.lang == null ? '' : raw.lang).trim().toLowerCase().slice(0, 35);
+  const kindRaw = String(raw.kind == null ? '' : raw.kind).trim().toLowerCase().slice(0, 32);
+  const kind = kindRaw || (source === 'track' ? 'subtitles' : '');
+  return { url: url, label: label, lang: lang, kind: kind, format: format, source: source };
+}
+
+// 按稳定 key 去重（保留首次出现顺序）
+function mbSubtitleDedup(items) {
+  const list = Array.isArray(items) ? items : [];
+  const seen = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    if (!it) continue;
+    const k = mbSubtitleKey(it);
+    if (!seen.has(k)) seen.set(k, it);
+  }
+  return Array.from(seen.values());
+}
+
+// 生成快照：去重后的列表 + 排序后的 key 串（与顺序无关，只反映集合是否变化）
+function mbSubtitleSnapshotOf(items) {
+  const tracks = mbSubtitleDedup(items);
+  const keys = tracks.map(mbSubtitleKey).sort();
+  return { tracks: tracks, snapshot: keys.join('\u0001') };
+}
+
+// 对比上次快照与本次条目：changed 为 true 才需要上报，避免刷屏
+function mbSubtitleDiff(prevSnapshot, items) {
+  const next = mbSubtitleSnapshotOf(items);
+  return {
+    changed: next.snapshot !== String(prevSnapshot == null ? '' : prevSnapshot),
+    tracks: next.tracks,
+    snapshot: next.snapshot
+  };
+}
+
+
 /**
  * webview 内部注入脚本（最小权限）。
  * 行为：页面内「可导航链接」的左键 / 中键 / Ctrl+左键点击，一律在新建标签页打开；
@@ -1673,6 +1824,13 @@ document.addEventListener(
 //    不会跨 frame 冒泡——播放器在 iframe 内时，主文档上的监听器根本收不到事件。
 function onContextMenu(e) {
   try {
+    // 右键拖动被判定为手势后，紧随其后的那一次 contextmenu 要吞掉（一次性标志 + 时间戳 + 坐标校验）；
+    // 普通右键（没拖出手势）不会 arm 这个标志，仍走原来的右键菜单分支。
+    if (mbGestureTakeContextMenuSuppress(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     onContextMenuInner(e);
   } catch (err) {
     // 【为什么要包 try/catch】
@@ -1866,6 +2024,562 @@ function docBaseUrl(doc) {
   }
 }
 
+// ===========================================================================
+// 鼠标手势采样（右键按住拖动；guest → 宿主 mb-gesture）
+// 为什么不在这里 preventDefault mousedown：普通右键点击、页面自己的右键行为不能受影响；
+// 只有松开时判定「确实拖出了轨迹」才上报，并只吞掉紧随其后的那一次 contextmenu。
+// ===========================================================================
+let mbGestureActive = null; // 进行中的右键拖动：{ points: [[x,y], ...] }；null = 未采样
+let mbGestureCtxSuppress = null; // 一次性 contextmenu 抑制：{ until, x, y }
+
+function onGestureCancel() {
+  // 页面滚动 / 输入框失焦(blur) / 指针离开文档 时丢掉进行中的轨迹：
+  // 否则 mouseup 收不到会留下「卡住」的手势状态，下一次右键直接误判。
+  mbGestureActive = null;
+}
+
+function mbGestureArmContextMenuSuppress(x, y) {
+  // 600ms 时间窗 + 松开点坐标校验，确保只命中「这次拖动松手后立刻冒出来的」那一个 contextmenu
+  mbGestureCtxSuppress = { until: Date.now() + 600, x: Number(x), y: Number(y) };
+}
+
+function mbGestureTakeContextMenuSuppress(e) {
+  const s = mbGestureCtxSuppress;
+  if (!s) return false;
+  mbGestureCtxSuppress = null; // 一次性：无论是否命中都清掉，绝不连带吞掉后续正常菜单
+  if (Date.now() > s.until) return false;
+  const ex = Number(e && e.clientX);
+  const ey = Number(e && e.clientY);
+  // 坐标也要落在松开点附近：万一这次 contextmenu 是随后另一次正常右键产生的，不能误吞
+  if (Number.isFinite(ex) && Number.isFinite(ey) && (Math.abs(ex - s.x) > 16 || Math.abs(ey - s.y) > 16)) {
+    return false;
+  }
+  return true;
+}
+
+// 输入框 / 文本域 / contenteditable 内是编辑操作，右键拖动作手势会抢走文本操作，直接跳过
+function mbGestureInEditable(e) {
+  try {
+    const path = typeof e.composedPath === 'function' ? e.composedPath() : [e.target];
+    for (let i = 0; i < path.length; i++) {
+      const n = path[i];
+      if (!n || n.nodeType !== 1) continue;
+      const tag = n.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return true;
+      if (n.isContentEditable) return true;
+      const ce = n.getAttribute && n.getAttribute('contenteditable');
+      if (ce !== null && ce !== undefined && String(ce).toLowerCase() !== 'false') return true;
+      if (tag === 'BODY' || tag === 'HTML') break;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return false;
+}
+
+function onGestureMouseDown(e) {
+  try {
+    if (!e || e.button !== 2) return;
+    mbGestureActive = null; // 新的右键按下总是重置旧状态，防止上次 mouseup 丢失
+    if (mbGestureInEditable(e)) return;
+    mbGestureActive = { points: [[Number(e.clientX), Number(e.clientY)]] };
+  } catch (_) {
+    mbGestureActive = null;
+  }
+}
+
+function onGestureMouseMove(e) {
+  const g = mbGestureActive;
+  if (!g) return;
+  try {
+    // 右键已松开却没收到 mouseup（典型：在窗口外松手）：buttons 里右键位没了 → 直接作废
+    if (typeof e.buttons === 'number' && (e.buttons & 2) === 0) {
+      mbGestureActive = null;
+      return;
+    }
+    const r = mbGestureNext(g.points, e.clientX, e.clientY, MB_GESTURE_SAMPLE_MIN_DIST, MB_GESTURE_MAX_POINTS);
+    if (r.added) g.points = r.points;
+  } catch (_) {
+    mbGestureActive = null;
+  }
+}
+
+function onGestureMouseUp(e) {
+  if (!e || e.button !== 2) return;
+  const g = mbGestureActive;
+  mbGestureActive = null;
+  if (!g) return;
+  try {
+    let pts = g.points;
+    const last = mbGestureNext(pts, e.clientX, e.clientY, 0, MB_GESTURE_MAX_POINTS); // 补上松手点
+    if (last.added) pts = last.points;
+    const v = mbGestureVerdict(pts);
+    if (!v.isGesture) return; // 位移太小 → 当作普通右键：不上报，也不抑制 contextmenu
+    mbGestureArmContextMenuSuppress(e.clientX, e.clientY);
+    ipcRenderer.sendToHost('mb-gesture', { points: v.points, trigger: 'right' });
+  } catch (_) {
+    /* 失败静默：不能影响页面与原有右键菜单 */
+  }
+}
+
+// ===========================================================================
+// 字幕地址探测（guest → 宿主 mb-subtitles-found）
+// 三处来源：DOM <track>、<video>/<audio> 的 textTracks、performance 资源条目。
+// 只读 performance 条目，绝不 hook fetch / XHR（改写站点网络 API 会破坏播放器行为）。
+// ===========================================================================
+const MB_SUBTITLE_NETWORK_MAX = 300;
+const mbSubtitleNetwork = new Set(); // 从 performance 条目里发现的字幕 URL
+let mbSubtitlePerfObserver = null;
+let mbSubtitleDomObserver = null;
+let mbSubtitleReportTimer = null;
+let mbSubtitleScanTimer = null;
+let mbSubtitleSnapshot = ''; // 上次上报的稳定 key 快照
+
+function mbSubtitleAddNetwork(url) {
+  try {
+    const s = String(url || '').trim();
+    if (!s) return false;
+    if (!mbSubtitleFormatOf(s)) return false; // 只收字幕扩展名，其余资源一律不看
+    const resolved = mbSubtitleResolveUrl(s, location.href);
+    if (!resolved || !mbSubtitleFormatOf(resolved)) return false;
+    if (mbSubtitleNetwork.has(resolved)) return false;
+    if (mbSubtitleNetwork.size >= MB_SUBTITLE_NETWORK_MAX) return false;
+    mbSubtitleNetwork.add(resolved);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+// 补扫所有可访问文档的 performance 资源条目：同源 iframe 里的字幕请求不会进顶层 PerformanceObserver
+function mbSubtitleScanPerformance() {
+  const docs = accessibleDocuments();
+  for (let d = 0; d < docs.length; d++) {
+    let entries = null;
+    try {
+      const win = docs[d].defaultView;
+      if (!win || !win.performance || typeof win.performance.getEntriesByType !== 'function') continue;
+      entries = win.performance.getEntriesByType('resource');
+    } catch (_) {
+      entries = null;
+    }
+    if (!entries) continue;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i] && entries[i].name) mbSubtitleAddNetwork(entries[i].name);
+    }
+  }
+}
+
+function mbSubtitleCollectItems() {
+  const items = [];
+  const docs = accessibleDocuments();
+  for (let d = 0; d < docs.length; d++) {
+    const doc = docs[d];
+    const base = docBaseUrl(doc);
+    // 1) <track> 元素：能直接拿到地址与 srclang / label / kind
+    let tracks = null;
+    try {
+      tracks = doc.querySelectorAll('track');
+    } catch (_) {
+      tracks = null;
+    }
+    if (tracks) {
+      for (let i = 0; i < tracks.length; i++) {
+        const el = tracks[i];
+        let src = '';
+        try {
+          src = el.getAttribute('src') || el.src || '';
+        } catch (_) {
+          src = '';
+        }
+        if (!src) continue;
+        const it = mbSubtitleNormalizeItem({
+          url: src,
+          label: (el.getAttribute && el.getAttribute('label')) || el.label || '',
+          lang: (el.getAttribute && el.getAttribute('srclang')) || el.srclang || '',
+          kind: (el.getAttribute && el.getAttribute('kind')) || el.kind || 'subtitles',
+          source: 'track'
+        }, base);
+        if (it) items.push(it);
+      }
+    }
+    // 2) textTracks：拿不到 URL，只上报「存在」（url / format 留空）
+    let media = null;
+    try {
+      media = doc.querySelectorAll('video, audio');
+    } catch (_) {
+      media = null;
+    }
+    if (media) {
+      for (let i = 0; i < media.length; i++) {
+        let list = null;
+        try {
+          list = media[i].textTracks;
+        } catch (_) {
+          list = null;
+        }
+        if (!list) continue;
+        for (let j = 0; j < list.length; j++) {
+          const t = list[j];
+          if (!t) continue;
+          const it = mbSubtitleNormalizeItem({
+            url: '',
+            label: t.label || '',
+            lang: t.language || '',
+            kind: t.kind || '',
+            source: 'textTrack'
+          }, base);
+          if (it) items.push(it);
+        }
+      }
+    }
+  }
+  // 3) performance 里捕获到的字幕资源
+  mbSubtitleNetwork.forEach((u) => {
+    const it = mbSubtitleNormalizeItem({ url: u, source: 'network' }, location.href);
+    if (it) items.push(it);
+  });
+  return items;
+}
+
+function mbSubtitleReportNow() {
+  mbSubtitleReportTimer = null;
+  try {
+    const diff = mbSubtitleDiff(mbSubtitleSnapshot, mbSubtitleCollectItems());
+    if (!diff.changed) return; // 集合没变化不上报，避免 MutationObserver 高频触发时刷屏
+    mbSubtitleSnapshot = diff.snapshot;
+    ipcRenderer.sendToHost('mb-subtitles-found', { tracks: diff.tracks, pageUrl: location.href });
+  } catch (_) {
+    /* 失败静默 */
+  }
+}
+
+function mbSubtitleScheduleReport() {
+  if (mbSubtitleReportTimer) return;
+  mbSubtitleReportTimer = setTimeout(mbSubtitleReportNow, 400);
+}
+
+function mbSubtitleInstall() {
+  // PerformanceObserver：只读 resource 条目，buffered 把注册前的请求也补进来
+  try {
+    if (typeof PerformanceObserver === 'function') {
+      mbSubtitlePerfObserver = new PerformanceObserver((list) => {
+        try {
+          const entries = list && typeof list.getEntries === 'function' ? list.getEntries() : [];
+          let added = false;
+          for (let i = 0; i < entries.length; i++) {
+            if (entries[i] && entries[i].name && mbSubtitleAddNetwork(entries[i].name)) added = true;
+          }
+          if (added) mbSubtitleScheduleReport();
+        } catch (_) {
+          /* ignore */
+        }
+      });
+      try {
+        mbSubtitlePerfObserver.observe({ type: 'resource', buffered: true });
+      } catch (_) {
+        mbSubtitlePerfObserver.observe({ entryTypes: ['resource'] });
+      }
+    }
+  } catch (_) {
+    mbSubtitlePerfObserver = null; // 老环境不支持时退化为定时补扫
+  }
+  // DOM 变化（track / video 增删、src 变化）→ 节流后重算
+  try {
+    if (typeof MutationObserver === 'function') {
+      mbSubtitleDomObserver = new MutationObserver(() => mbSubtitleScheduleReport());
+      const root = document.documentElement || document;
+      if (root) mbSubtitleDomObserver.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    }
+  } catch (_) {
+    mbSubtitleDomObserver = null;
+  }
+  mbSubtitleScanPerformance();
+  mbSubtitleScheduleReport();
+  // 前 60 秒低频补扫同源 iframe 的 performance 条目；之后停掉避免长期空转
+  try {
+    mbSubtitleScanTimer = setInterval(() => {
+      try {
+        const before = mbSubtitleNetwork.size;
+        mbSubtitleScanPerformance();
+        if (mbSubtitleNetwork.size !== before) mbSubtitleScheduleReport();
+      } catch (_) {
+        /* ignore */
+      }
+    }, 3000);
+    setTimeout(() => {
+      try {
+        if (mbSubtitleScanTimer) clearInterval(mbSubtitleScanTimer);
+      } catch (_) {
+        /* ignore */
+      }
+      mbSubtitleScanTimer = null;
+    }, 60000);
+  } catch (_) {
+    mbSubtitleScanTimer = null;
+  }
+}
+
+// ===========================================================================
+// 登录表单检测（C1：guest → 宿主，仅元数据）与凭据捕获（C2：guest → 主进程，含明文）
+// 安全口径：明文密码只出现在 ipcRenderer.send('mb-password-capture') 这一跳，
+// 宿主页面（sendToHost）永远收不到密码；这里不记录按键、不改表单、不 preventDefault。
+// ===========================================================================
+let mbLoginReported = false; // 本次页面生命周期内是否已上报
+let mbLoginReportedHref = ''; // 上次上报时的 URL（SPA 路由切换后可再报一次）
+let mbLoginCheckTimer = null;
+let mbLoginObserver = null;
+let mbLastLoginCapture = { pw: null, at: 0 }; // 用于 submit 与 Enter 兜底去重
+
+function mbLoginIsVisible(el) {
+  try {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    const doc = el.ownerDocument;
+    const win = doc && doc.defaultView;
+    const cs = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function mbLoginIsUsable(el) {
+  try {
+    if (!mbLoginIsVisible(el)) return false;
+    if (el.disabled || el.readOnly) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function mbLoginPasswordInputs(root) {
+  const out = [];
+  try {
+    if (!root || typeof root.querySelectorAll !== 'function') return out;
+    const list = root.querySelectorAll('input');
+    for (let i = 0; i < list.length; i++) {
+      let isPw = false;
+      try {
+        isPw = String(list[i].type || '').toLowerCase() === 'password';
+      } catch (_) {
+        isPw = false;
+      }
+      if (isPw) out.push(list[i]);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  return out;
+}
+
+function mbLoginHasVisiblePassword() {
+  const docs = accessibleDocuments();
+  for (let d = 0; d < docs.length; d++) {
+    const list = mbLoginPasswordInputs(docs[d]);
+    for (let i = 0; i < list.length; i++) {
+      if (mbLoginIsVisible(list[i])) return true;
+    }
+  }
+  return false;
+}
+
+function mbLoginPickPassword(root) {
+  const list = mbLoginPasswordInputs(root);
+  for (let i = 0; i < list.length; i++) {
+    if (mbLoginIsUsable(list[i])) return list[i];
+  }
+  return null;
+}
+
+// 取同一表单内密码框之前最近的可见用户名输入框的值；取不到返回空串
+function mbLoginUsernameFor(pw) {
+  try {
+    if (!pw) return '';
+    const root = pw.form || pw.ownerDocument || document;
+    if (!root || typeof root.querySelectorAll !== 'function') return '';
+    const all = root.querySelectorAll('input');
+    let bestAuto = '';
+    let bestText = '';
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (!el || el === pw) continue;
+      const t = String(el.type || '').toLowerCase();
+      if (t === 'password' || t === 'hidden') continue;
+      // 只取「密码框之前」的输入框（同表单内按文档顺序在密码框前面）
+      let pos = 0;
+      try {
+        pos = pw.compareDocumentPosition(el);
+      } catch (_) {
+        pos = 0;
+      }
+      const preceding = (pos & 2) !== 0 && (pos & 4) === 0; // DOCUMENT_POSITION_PRECEDING=2 / FOLLOWING=4
+      if (!preceding) continue;
+      if (!mbLoginIsUsable(el)) continue;
+      const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase();
+      const isAutoUser = /(^|\s)username(\s|$)/.test(ac);
+      const isText = t === '' || t === 'text' || t === 'email' || t === 'tel';
+      if (!isAutoUser && !isText) continue;
+      const val = String(el.value == null ? '' : el.value);
+      // 覆盖写：文档顺序里越靠后 = 离密码框越近，正好符合「之前最近的」
+      if (isAutoUser) bestAuto = val;
+      else bestText = val;
+    }
+    return bestAuto || bestText || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function mbLoginSendCapture(pw, pass, username) {
+  try {
+    const pwd = String(pass == null ? '' : pass);
+    if (!pwd) return false; // 密码为空不发送
+    const origin = String(location.origin || '');
+    if (!/^https?:\/\//i.test(origin)) return false; // 非 http(s) 页面（file: / about: 等）不发送
+    mbLastLoginCapture = { pw: pw || null, at: Date.now() };
+    ipcRenderer.send('mb-password-capture', {
+      url: String(location.href || ''),
+      origin: origin,
+      username: String(username == null ? '' : username),
+      password: pwd
+    });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function mbLoginCheckForm() {
+  try {
+    const has = mbLoginHasVisiblePassword();
+    const href = location.href;
+    if (!has) {
+      // 表单被移除：复位标志，等它重新出现还能再报一次
+      mbLoginReported = false;
+      mbLoginReportedHref = '';
+      return;
+    }
+    // 同一页面上报过一次；SPA 路由切换（href 变了）重新上报
+    if (mbLoginReported && mbLoginReportedHref === href) return;
+    mbLoginReported = true;
+    mbLoginReportedHref = href;
+    ipcRenderer.sendToHost('mb-login-form-detected', { url: href, origin: location.origin });
+  } catch (_) {
+    /* 失败静默 */
+  }
+}
+
+function mbLoginScheduleCheck() {
+  if (mbLoginCheckTimer) return; // 节流：连续 DOM 变更时约每 800ms 才认真检测一次
+  mbLoginCheckTimer = setTimeout(() => {
+    mbLoginCheckTimer = null;
+    mbLoginCheckForm();
+  }, 800);
+}
+
+function mbLoginInstall() {
+  mbLoginCheckForm();
+  try {
+    window.addEventListener('popstate', mbLoginScheduleCheck, true);
+    window.addEventListener('hashchange', mbLoginScheduleCheck, true);
+  } catch (_) {
+    /* ignore */
+  }
+  try {
+    if (typeof MutationObserver === 'function') {
+      mbLoginObserver = new MutationObserver(() => mbLoginScheduleCheck());
+      const root = document.documentElement || document;
+      if (root) {
+        // SPA 路由 DOM 重绘、弹窗显隐（class/style/hidden 变化）都要重新检测
+        mbLoginObserver.observe(root, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'type', 'disabled']
+        });
+      }
+    }
+  } catch (_) {
+    mbLoginObserver = null;
+  }
+  try {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', mbLoginScheduleCheck, { once: true });
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+// C2：表单 submit（捕获阶段）。只认 isTrusted 的用户提交，不 preventDefault、不改表单
+function onLoginFormSubmit(e) {
+  try {
+    if (!e || e.isTrusted !== true) return; // 脚本合成 / requestSubmit 触发的提交不算
+    const form = e.target;
+    if (!form || form.nodeType !== 1 || String(form.tagName || '').toUpperCase() !== 'FORM') return;
+    const pw = mbLoginPickPassword(form);
+    if (!pw) return;
+    const pass = String(pw.value == null ? '' : pw.value);
+    if (!pass) return;
+    mbLoginSendCapture(pw, pass, mbLoginUsernameFor(pw));
+  } catch (_) {
+    /* 失败静默：不能影响页面提交 */
+  }
+}
+
+// C2 兜底：密码框上的 Enter。只识别 Enter 这一个键，不记录按键，也不拦默认提交行为
+function onLoginPasswordEnter(e) {
+  try {
+    if (!e || e.isTrusted !== true) return;
+    if (e.key !== 'Enter' || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const t = e.target;
+    if (!t || t.nodeType !== 1) return;
+    if (String(t.tagName || '').toUpperCase() !== 'INPUT' || String(t.type || '').toLowerCase() !== 'password') return;
+    // 在用户事件当下就把值抓出来：有些站点会在后续处理器里立刻清空密码框
+    const pass = String(t.value == null ? '' : t.value);
+    if (!pass) return;
+    const username = mbLoginUsernameFor(t);
+    setTimeout(() => {
+      try {
+        // Enter 通常会继续触发 form submit：若 submit 捕获已经发送过同一个密码框，跳过避免重复
+        if (mbLastLoginCapture && mbLastLoginCapture.pw === t && Date.now() - mbLastLoginCapture.at < 600) return;
+        mbLoginSendCapture(t, pass, username);
+      } catch (_) {
+        /* ignore */
+      }
+    }, 0);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+// ---------- 新增 guest 能力的初始化与卸载清理 ----------
+function mbGuestCaptureCleanup() {
+  try { mbGestureActive = null; } catch (_) { /* ignore */ }
+  try { if (mbLoginObserver) mbLoginObserver.disconnect(); } catch (_) { /* ignore */ }
+  try { if (mbSubtitlePerfObserver) mbSubtitlePerfObserver.disconnect(); } catch (_) { /* ignore */ }
+  try { if (mbSubtitleDomObserver) mbSubtitleDomObserver.disconnect(); } catch (_) { /* ignore */ }
+  try { if (mbLoginCheckTimer) clearTimeout(mbLoginCheckTimer); } catch (_) { /* ignore */ }
+  try { if (mbSubtitleReportTimer) clearTimeout(mbSubtitleReportTimer); } catch (_) { /* ignore */ }
+  try { if (mbSubtitleScanTimer) clearInterval(mbSubtitleScanTimer); } catch (_) { /* ignore */ }
+  mbLoginCheckTimer = null;
+  mbSubtitleReportTimer = null;
+  mbSubtitleScanTimer = null;
+}
+
+try {
+  mbSubtitleInstall();
+  mbLoginInstall();
+  window.addEventListener('pagehide', mbGuestCaptureCleanup, true);
+} catch (_) {
+  /* 任何失败都不能影响页面与原有能力 */
+}
+
+
 // 6. Alt + 左键 → 拖动宿主窗口。
 //    <webview> 是独立 guest 渲染进程，鼠标事件不会冒泡到外壳 document，
 //    外壳自己听不到网页内的 mousedown，必须在这里检测后经 sendToHost 转出去。
@@ -1955,6 +2669,26 @@ function ensureDocListener(doc) {
     doc.addEventListener('mousedown', onPagePointerDown, true);
     // 应用快捷键转发同样要覆盖同源 iframe（播放器常在 iframe 里）
     doc.addEventListener('keydown', onKeyDown, true);
+    // 鼠标手势采样（右键按住拖动）：与 Alt+左键拖动窗口互不干扰（按键不同），
+    // 这里只记录、不 preventDefault，普通右键仍由 onContextMenu 处理。
+    doc.addEventListener('mousedown', onGestureMouseDown, true);
+    doc.addEventListener('mousemove', onGestureMouseMove, true);
+    doc.addEventListener('mouseup', onGestureMouseUp, true);
+    doc.addEventListener('mouseleave', onGestureCancel, true);
+    doc.addEventListener('scroll', onGestureCancel, true);
+    // 登录表单：submit 捕获阶段 + 密码框 Enter 兜底（见 onLoginFormSubmit / onLoginPasswordEnter）
+    doc.addEventListener('submit', onLoginFormSubmit, true);
+    doc.addEventListener('keydown', onLoginPasswordEnter, true);
+    // 失焦 / 页面隐藏时清掉可能卡住的手势状态（mouseup 丢失的兜底）
+    try {
+      const dwin = doc.defaultView;
+      if (dwin) {
+        dwin.addEventListener('blur', onGestureCancel);
+        dwin.addEventListener('pagehide', onGestureCancel);
+      }
+    } catch (_) {
+      /* ignore */
+    }
   } catch (_) {
     /* ignore */
   }

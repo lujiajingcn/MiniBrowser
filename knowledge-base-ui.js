@@ -28,7 +28,7 @@
 
   let entries = [];
   let tags = [];
-  let counts = { clip: 0, annotation: 0 };
+  let counts = { clip: 0, annotation: 0, note: 0 };
   let totalCount = 0;
   let matchedCount = 0;
   let hasMore = false;
@@ -86,6 +86,7 @@
       '.kb-item .badge.underline{background:#ffe3e3;color:#a40e26}',
       '.kb-item .badge.comment{background:#dbeafe;color:#0a4f9c}',
       '.kb-item .badge.bookmark{background:#ede9fe;color:#5b21b6}',
+      '.kb-item .badge.note{background:#fde68a;color:#92400e}',
       '.kb-item .chunk{color:#8b949e;white-space:nowrap}',
       '.kb-item .time{margin-left:auto;white-space:nowrap}',
       '.kb-item .title{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-bottom:2px}',
@@ -198,6 +199,7 @@
       '<option value="all">全部类型</option>',
       '<option value="clip">文字收藏</option>',
       '<option value="annotation">文档标注</option>',
+      '<option value="note">笔记</option>',
       '</select>',
       '<select id="mb-kb-sort" title="排序方式">',
       '<option value="relevance">相关度</option>',
@@ -242,6 +244,7 @@
         setDetailStatus('已复制正文');
         return;
       }
+      if (act === 'to-note') { saveEntryAsNote(); return; }
       if (act === 'delete-entry') { onDeleteEntryClick(btn); return; }
       if (act === 'tag-remove') {
         const tag = btn.getAttribute('data-tag') || '';
@@ -443,7 +446,8 @@
     const el = $('#mb-kb-stats');
     if (!el) return;
     const parts = [];
-    parts.push('共 ' + totalCount + ' 条（文字收藏 ' + (counts.clip || 0) + ' / 标注 ' + (counts.annotation || 0) + '）');
+    parts.push('共 ' + totalCount + ' 条（文字收藏 ' + (counts.clip || 0) + ' / 标注 ' + (counts.annotation || 0) +
+      ' / 笔记 ' + (counts.note || 0) + '）');
     if (state.query || state.tag || (state.type && state.type !== 'all')) {
       parts.push('命中 ' + matchedCount + ' 条');
     }
@@ -689,6 +693,14 @@
     copyBtn.setAttribute('data-act', 'copy-text');
     copyBtn.textContent = '复制正文';
     meta.appendChild(copyBtn);
+    if (currentEntry.type !== 'note') {
+      const toNoteBtn = document.createElement('button');
+      toNoteBtn.type = 'button';
+      toNoteBtn.setAttribute('data-act', 'to-note');
+      toNoteBtn.textContent = '存为笔记';
+      toNoteBtn.title = '把这条内容存成一条可编辑的 Markdown 笔记';
+      meta.appendChild(toNoteBtn);
+    }
     const target = currentEntry.url || currentEntry.docKey || '';
     if (target && /^(https?:|file:|mb-view:)/i.test(target)) {
       const openBtn = document.createElement('button');
@@ -710,7 +722,7 @@
     delBtn.className = 'kb-del';
     delBtn.setAttribute('data-act', 'delete-entry');
     delBtn.textContent = '删除条目';
-    delBtn.title = '删除该条目（文字收藏移入回收站；标注从文档标注中移除）';
+    delBtn.title = '删除该条目（文字收藏与笔记移入回收站；标注从文档标注中移除）';
     meta.appendChild(delBtn);
     wrap.appendChild(meta);
 
@@ -726,7 +738,9 @@
     edit.className = 'kb-edit';
 
     const tagLabel = document.createElement('label');
-    tagLabel.textContent = '标签（回车或点「添加」；可点 × 删除）';
+    tagLabel.textContent = currentEntry.tagsReadOnly
+      ? '标签（在笔记面板里管理）'
+      : '标签（回车或点「添加」；可点 × 删除）';
     edit.appendChild(tagLabel);
     const tagRow = document.createElement('div');
     tagRow.className = 'kb-edit-tags';
@@ -769,12 +783,14 @@
     if (!row || !currentEntry) return;
     row.textContent = '';
     const tagsList = Array.isArray(currentEntry.tags) ? currentEntry.tags : [];
+    const readOnly = !!currentEntry.tagsReadOnly; // 笔记条目的标签以 Notes/ 文件为准
     for (const t of tagsList) {
       const chip = document.createElement('span');
       chip.className = 'kb-edit-tag';
       const label = document.createElement('span');
       label.textContent = '#' + t;
       chip.appendChild(label);
+      if (readOnly) { row.appendChild(chip); continue; }
       const del = document.createElement('button');
       del.type = 'button';
       del.setAttribute('data-act', 'tag-remove');
@@ -784,6 +800,7 @@
       chip.appendChild(del);
       row.appendChild(chip);
     }
+    if (readOnly) return;
     const input = document.createElement('input');
     input.id = 'mb-kb-tag-input';
     input.type = 'text';
@@ -848,6 +865,29 @@
     }
   }
 
+  /** 把当前知识条目（收藏/标注）存成一条可编辑的 Markdown 笔记，交给笔记面板。 */
+  function saveEntryAsNote() {
+    if (!currentEntry) return;
+    const ui = window.__mbNotesUI;
+    if (!ui || typeof ui.createFrom !== 'function') {
+      setDetailStatus('笔记面板未就绪');
+      return;
+    }
+    const text = String(currentEntry.text || '').trim();
+    const title = String(currentEntry.title || '').slice(0, 200);
+    ui.createFrom({
+      title,
+      content: '> ' + text.split(/\r?\n/).join('\n> ') + '\n',
+      tags: Array.isArray(currentEntry.tags) ? currentEntry.tags.slice(0, 20) : [],
+      source: {
+        url: currentEntry.url || '',
+        title,
+        quote: text.slice(0, 20000),
+        docKey: currentEntry.docKey || ''
+      }
+    });
+  }
+
   /** 两步确认删除（避免原生 confirm 弹窗阻塞渲染进程）：第一次变「确认删除？」，第二次执行。 */
   function onDeleteEntryClick(btn) {
     if (!currentEntry) return;
@@ -861,8 +901,8 @@
       btn.textContent = '确认删除？';
       btn.classList.add('armed');
     }
-    const desc = currentEntry.type === 'clip'
-      ? '对应的文字收藏文件会移入系统回收站（可恢复）'
+    const desc = (currentEntry.type === 'clip' || currentEntry.type === 'note')
+      ? '对应的文件会移入系统回收站（可恢复）'
       : '该标注会从文档的 Annotations 记录中移除（不会修改原文档）';
     setDetailStatus('再次点击「确认删除？」执行：' + desc);
     clearTimeout(pendingDeleteTimer);
