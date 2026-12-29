@@ -307,7 +307,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   windowDragEnd: () => ipcRenderer.send('mb-window-drag-end'),
 
   // 智能体（侧边栏）：配置只回脱敏视图，密钥明文不进渲染进程。
-  agentConfigGet: () => ipcRenderer.invoke('mb-agent-config-get'),
+  agentConfigGet: (fresh) => ipcRenderer.invoke('mb-agent-config-get', !!fresh),
   agentConfigSet: (patch) => ipcRenderer.invoke('mb-agent-config-set', patch),
   agentTest: (patch) => ipcRenderer.invoke('mb-agent-test', patch),
   agentRenderMarkdown: (src) => ipcRenderer.invoke('mb-agent-render-markdown', src),

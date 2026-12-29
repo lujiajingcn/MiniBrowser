@@ -1045,6 +1045,13 @@ body.sidebar-resizing .sidebar-resizer-grip {
   color: var(--fg-secondary);
   background: var(--btn-ghost-bg);
 }
+/* 密钥异常态：未配置 / 已保存但解不开。放在 .apikey 之后，靠后写覆盖它的颜色 */
+.ag-auth-badge.unset,
+.ag-auth-badge.warn {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: transparent;
+}
 /* 历史会话列表：常驻在工具栏下方，限高可滚动，不挤压对话区 */
 .ag-history {
   flex: 0 0 auto;
@@ -1331,6 +1338,15 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-config-status { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); word-break: break-all; }
 .ag-config-status.warn { color: var(--danger); }
 .ag-config-status.ok { color: var(--accent); }
+/* 密钥状态常驻行：独立于 .ag-config-status，不会被「保存 / 测试连接」的提示冲掉 */
+.ag-key-status { font-size: 11px; line-height: 1.5; color: var(--fg-secondary); word-break: break-all; }
+.ag-key-status.ok { color: var(--accent); }
+.ag-key-status.unset { color: var(--fg-secondary); }
+.ag-key-status.warn { color: var(--danger); }
+/* 清除密钥：破坏性操作，与 .ag-batch-btn.danger 同一套红 */
+.ag-btn.danger { color: #e5484d; border-color: rgba(229, 72, 77, 0.4); }
+.ag-btn.danger:hover { background: rgba(229, 72, 77, 0.12); color: #e5484d; }
+.ag-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
 /* 按钮行：侧栏较窄时放不下就换行，避免「退出登录」等按钮溢出面板边界 */
 .ag-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .ag-adv-toggle {

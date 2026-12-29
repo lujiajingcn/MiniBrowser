@@ -52,6 +52,9 @@ const TITLE_MAX_CHARS = 24;
 const TITLE_BACKFILL_BATCH = 12;
 
 let configCache = null;
+// 已保存的加密密钥解不出明文（换机器 / 换用户目录 / 系统加密不可用）：
+// UI 必须能区分「从未配置」与「已保存但读不出来」，否则用户只会看到「未配置」。
+let keyUnreadable = false;
 let mcpClient = null; // 三期：MCP server 客户端（延迟创建，退出时 shutdown）
 const activeRequests = new Map(); // requestId -> { win, req, timer, aborted }
 const pendingContext = new Map(); // token -> resolve
@@ -88,14 +91,18 @@ function loadConfig() {
   if (configCache) return configCache;
   const raw = readRawConfig();
   let key = '';
+  keyUnreadable = false;
   if (raw.apiKeyEnc && safeStorage.isEncryptionAvailable()) {
     try {
       key = safeStorage.decryptString(Buffer.from(raw.apiKeyEnc, 'base64'));
     } catch (_) {
       key = '';
     }
+    keyUnreadable = !key; // 加密串在，但解不出明文
   } else if (typeof raw.apiKey === 'string') {
     key = raw.apiKey; // 仅当系统无加密能力时的降级路径，UI 会提示
+  } else if (raw.apiKeyEnc) {
+    keyUnreadable = true; // 系统加密不可用，又没有明文降级值
   }
   configCache = Object.assign({}, P.DEFAULT_CONFIG, raw, { apiKey: key });
   if (!configCache.workspaceRoot) configCache.workspaceRoot = defaultWorkspace();
@@ -120,6 +127,8 @@ function saveConfig(next) {
   fs.mkdirSync(path.dirname(configFile()), { recursive: true });
   fs.writeFileSync(configFile(), JSON.stringify(toWrite, null, 2), 'utf8', { mode: 0o600 });
   configCache = Object.assign({}, next);
+  // 刚写完盘：内存里的配置就是权威状态，不存在「读不出来」的密钥。
+  keyUnreadable = false;
   return getPublicConfig();
 }
 
@@ -133,6 +142,8 @@ function getPublicConfig() {
     hasKey: !!cfg.apiKey,
     keyPreview: P.maskApiKey(cfg.apiKey),
     keyPlain: !!raw.apiKeyPlain,
+    // 已保存但解不开：UI 要明确提示重新填写，而不是当成「未配置」。
+    keyUnreadable: !!keyUnreadable && !cfg.apiKey,
     includePage: !!cfg.includePage,
     // 登录方式与网页端服务商：网页端登录模式下不走模型接口。
     authMode: cfg.authMode === 'web' ? 'web' : 'apikey',
@@ -2884,7 +2895,11 @@ function setupAgent() {
   installed = true;
   UPLOAD.setupAgentUpload();
 
-  ipcMain.handle('mb-agent-config-get', () => getPublicConfig());
+  // fresh=true：丢弃内存缓存重新读盘（配置文件被外部改动后，打开设置面板要能看到最新状态）。
+  ipcMain.handle('mb-agent-config-get', (_e, fresh) => {
+    if (fresh) configCache = null;
+    return getPublicConfig();
+  });
   // 网页端对话落盘（网页端登录模式不走模型接口，没有 startChat 那条链路）。
   ipcMain.handle('mb-agent-session-save-raw', (_e, payload) => saveRawSession(payload));
   // 网页端登录模式的一轮：解析工具调用 → 执行 → 返回结果。

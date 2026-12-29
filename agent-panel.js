@@ -272,6 +272,9 @@
     keyInput.autocomplete = 'off';
     keyInput.placeholder = '留空表示不修改';
     keyRow.appendChild(keyInput);
+    // 密钥状态常驻行：与下面的 status 拆成两个节点，
+    // 「保存 / 测试连接」的提示不会再把「是否已配置密钥」冲掉。
+    const keyStatus = h('div', 'ag-key-status', '');
     const pageRow = h('label', 'ag-check');
     const pageChk = h('input');
     pageChk.type = 'checkbox';
@@ -284,7 +287,11 @@
     const actions = h('div', 'ag-config-actions');
     const saveBtn = h('button', 'ag-btn primary', '保存');
     const testBtn = h('button', 'ag-btn', '测试连接');
-    actions.append(saveBtn, testBtn);
+    // 清除密钥：表单留空只会「不修改」，删掉已保存的密钥必须有一个显式入口。
+    const keyClearBtn = h('button', 'ag-btn danger', '清除密钥');
+    keyClearBtn.type = 'button';
+    keyClearBtn.title = '删除本机保存的 API key（不可恢复，之后需要重新填写）';
+    actions.append(saveBtn, testBtn, keyClearBtn);
     // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）。
     // 这组设置挂在两个登录模式之外：MCP / 工作区两种模式都生效，角色 / 技能 /
     // 委派只在 API Key 模式生效，具体差异由 advancedScopeNote 说明。
@@ -407,7 +414,7 @@
 
     // API Key 模式：内容与原来完全一致。
     const apiPane = h('div', 'ag-pane');
-    apiPane.append(presetRow, baseRow, modelRow, keyRow, pageRow, titleRow, status, actions);
+    apiPane.append(presetRow, baseRow, modelRow, keyRow, keyStatus, pageRow, titleRow, status, actions);
     config.appendChild(apiPane);
 
     // 网页端登录模式：选择服务商 → 打开网页登录 → 检测登录状态。
@@ -513,7 +520,7 @@
       historyToggle, historyHeadRight,
       config, modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
       webLoginBtn, webProbeBtn, webLogoutBtn,
-      presetSel, baseInput, modelInput, keyInput, pageChk, titleChk, status, saveBtn, testBtn,
+      presetSel, baseInput, modelInput, keyInput, keyStatus, keyClearBtn, pageChk, titleChk, status, saveBtn, testBtn,
       advancedToggle, advanced, advancedScopeNote, advancedSaveBtn, advancedStatus,
       promptSettings,
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
@@ -1761,6 +1768,49 @@
     return patch;
   }
 
+  /** 最近一次从主进程拿到的密钥状态（只有脱敏字段，不含明文）。 */
+  // loaded：配置还没拉回来之前，徽标不许先喊「未配置密钥」，否则启动瞬间会闪一下红。
+  let keyState = { hasKey: false, keyPreview: '', keyPlain: false, keyUnreadable: false, loaded: false };
+
+  /**
+   * 记录密钥状态并刷新「状态行 + 输入框提示 + 工具栏徽标」。
+   * 只用脱敏字段，不碰输入框里用户正在输入的内容。
+   */
+  function applyKeyState(c) {
+    keyState = {
+      hasKey: !!(c && c.hasKey),
+      keyPreview: (c && c.keyPreview) || '',
+      keyPlain: !!(c && c.keyPlain),
+      keyUnreadable: !!(c && c.keyUnreadable),
+      loaded: true
+    };
+    syncKeyUi();
+  }
+
+  /** 把 keyState 画到界面上：常驻状态行、输入框 placeholder、清除按钮可用性、徽标。 */
+  function syncKeyUi() {
+    const preview = keyState.keyPreview || '****';
+    if (keyState.keyUnreadable) {
+      el.keyStatus.textContent =
+        '⚠ 本机保存过密钥，但已无法解密（换过机器 / 用户目录，或系统加密不可用）。请重新填写并保存。';
+      el.keyStatus.className = 'ag-key-status warn';
+      el.keyInput.placeholder = '原密钥已无法读取，请重新填写';
+    } else if (keyState.hasKey) {
+      el.keyStatus.textContent = keyState.keyPlain
+        ? '● 已配置密钥 ' + preview + '（警告：本机不支持加密，密钥以明文保存）'
+        : '● 已配置密钥 ' + preview + '（已加密保存在本机，界面不显示明文）';
+      el.keyStatus.className = keyState.keyPlain ? 'ag-key-status warn' : 'ag-key-status ok';
+      el.keyInput.placeholder = '已保存：' + preview + '，留空不修改';
+    } else {
+      el.keyStatus.textContent = '尚未配置密钥：填写后点「保存」，或改用上方的「网页端登录」。';
+      el.keyStatus.className = 'ag-key-status unset';
+      el.keyInput.placeholder = '留空表示不修改';
+    }
+    // 没有任何可清除的东西时，「清除密钥」置灰，避免误以为点它能改状态。
+    el.keyClearBtn.disabled = !keyState.hasKey && !keyState.keyUnreadable;
+    syncAuthBadge();
+  }
+
   function fillConfig(c) {
     if (!c) return;
     cfg = c;
@@ -1772,7 +1822,7 @@
     el.baseInput.value = c.baseUrl || '';
     el.modelInput.value = c.model || '';
     el.keyInput.value = '';
-    el.keyInput.placeholder = c.hasKey ? ('已保存：' + (c.keyPreview || '****') + '，留空不修改') : '留空表示不修改';
+    applyKeyState(c);
     el.pageChk.checked = !!c.includePage;
     el.titleChk.checked = c.autoTitle !== false;
     // 三期字段（旧版本配置没有这些字段时给出安全默认）
@@ -1791,13 +1841,9 @@
     el.presetSel.innerHTML = '';
     el.presetSel.appendChild(new Option('自定义…', ''));
     for (const p of c.presets || []) el.presetSel.appendChild(new Option(p.label, p.id));
-    if (c.keyPlain) {
-      el.status.textContent = '警告：系统不支持加密，密钥以明文保存在本机。';
-      el.status.className = 'ag-config-status warn';
-    } else {
-      el.status.textContent = c.hasKey ? '密钥已加密保存在本机，界面不会显示明文。' : '';
-      el.status.className = 'ag-config-status';
-    }
+    // 密钥相关提示全部交给常驻的 keyStatus 行；status 只留给「保存 / 测试连接」的结果。
+    el.status.textContent = '';
+    el.status.className = 'ag-config-status';
     syncAuthBadge();
   }
 
@@ -1834,11 +1880,26 @@
     const isWeb = currentAuthMode() === 'web';
     const vendor = isWeb ? currentWebVendor() : currentApiVendor();
     const base = isWeb ? '网页端' : 'API Key';
+    // API Key 模式下把密钥状态也带进徽标：不开设置就能看出配没配。
+    let keyNote = '';
+    let keyClass = '';
+    if (!isWeb && keyState.loaded) {
+      if (keyState.keyUnreadable) {
+        keyNote = '（密钥无法解密）';
+        keyClass = 'warn';
+      } else if (!keyState.hasKey) {
+        keyNote = '（未配置密钥）';
+        keyClass = 'unset';
+      }
+    }
     // 有厂商时显示「API·DeepSeek / 网页端·千问」，没有就只显示登录方式。
-    el.authBadge.textContent = vendor ? base + '·' + vendor : base;
+    el.authBadge.textContent = (vendor ? base + '·' + vendor : base) + keyNote;
     el.authBadge.classList.toggle('web', isWeb);
     el.authBadge.classList.toggle('apikey', !isWeb);
-    el.authBadge.title = '当前登录方式：' + base + (vendor ? '（' + vendor + '）' : '') + '（点「设置」切换）';
+    el.authBadge.classList.toggle('unset', keyClass === 'unset');
+    el.authBadge.classList.toggle('warn', keyClass === 'warn');
+    el.authBadge.title = '当前登录方式：' + base + (vendor ? '（' + vendor + '）' : '') +
+      keyNote + '（点「设置」切换）';
     el.authBadge.setAttribute('aria-label', el.authBadge.title);
   }
 
@@ -2340,7 +2401,21 @@
         }
       }
     });
-    el.setBtn.addEventListener('click', () => el.config.classList.toggle('hidden'));
+    el.setBtn.addEventListener('click', async () => {
+      const willOpen = el.config.classList.contains('hidden');
+      el.config.classList.toggle('hidden');
+      if (!willOpen) {
+        // 收起时清掉没保存的明文：面板只是隐藏，DOM 里不该继续留着它。
+        el.keyInput.value = '';
+        return;
+      }
+      // 打开时强制重读一次配置（fresh=true 让主进程丢掉内存缓存），
+      // 只刷新密钥状态，不覆盖用户正在编辑的其它字段。
+      if (!api.agentConfigGet) return;
+      try {
+        applyKeyState(await api.agentConfigGet(true));
+      } catch (_) { /* 读不到就保持当前显示 */ }
+    });
     // 登录方式切换：API Key（默认）/ 网页端登录
     el.modeSel.addEventListener('change', () => {
       applyAuthMode(el.modeSel.value, true);
@@ -2512,6 +2587,23 @@
         el.status.className = 'ag-config-status ok';
       } else {
         el.status.textContent = '连接失败：' + ((r && r.error) || '未知错误');
+        el.status.className = 'ag-config-status warn';
+      }
+    });
+    // 清除密钥：表单留空只会「不修改」，删除必须走这个显式入口（后端支持传空串清空）。
+    el.keyClearBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      if (!window.confirm('清除本机保存的 API key？清除后需要重新填写才能继续使用 API Key 模式。')) return;
+      el.status.textContent = '正在清除密钥…';
+      el.status.className = 'ag-config-status';
+      const r = await api.agentConfigSet({ apiKey: '' });
+      if (r && r.ok) {
+        el.keyInput.value = '';
+        applyKeyState(r.config);
+        el.status.textContent = '已清除本机保存的密钥。';
+        el.status.className = 'ag-config-status ok';
+      } else {
+        el.status.textContent = '清除失败：' + ((r && r.error) || '未知错误');
         el.status.className = 'ag-config-status warn';
       }
     });
