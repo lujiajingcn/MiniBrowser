@@ -2893,6 +2893,13 @@ function wireWebview(tab) {
       }
       return;
     }
+    if (e.channel === 'mb-page-title') {
+      // 页面级标题（og:title 优先）：跨域 iframe 里的视频没有 DOM 标题可用，
+      // 没有它这类下载就只能存成网站名。
+      lastPageSmartTitle = String((e.args && e.args[0]) || '').trim();
+      lastPageSmartTitleWv = wv;
+      return;
+    }
     if (e.channel === 'mb-videos-updated') {
       lastPageVideos = (e.args && e.args[0]) || [];
       lastPageVideosWv = wv; // 登记来源：requestDomVideos 据此判断列表是否属于当前标签
@@ -4733,7 +4740,17 @@ let lastPageVideos = []; // 最近一次上报的页面视频列表
 // 上报，防止切标签后拿到上一个标签的视频列表（上报事件不分来源，全局变量
 // 会被任何标签覆写）。
 let lastPageVideosWv = null;
+// 页面级标题（og:title 优先，剥掉站点后缀）：跨域 iframe 里的视频 DOM 探测不到，
+// 只能靠它给下载文件命名，否则这类视频一律存成网站名。
+let lastPageSmartTitle = '';
+let lastPageSmartTitleWv = null;
 let videoReportWaiters = []; // 等待「guest 上报视频列表」的回调
+
+// 取某个 webview 上报的页面级标题（不是本标签的上报则返回空串）
+function pageSmartTitleFor(wv) {
+  if (!wv) return '';
+  return lastPageSmartTitleWv === wv ? lastPageSmartTitle : '';
+}
 
 // 从一组源里挑「最适合下载」的那个：Vimeo config 最优先，其次 HLS，再次 mp4，最后兜底
 function pickVideoSource(sources) {
@@ -4983,7 +5000,12 @@ async function requestAndDownloadVideo() {
     /* 嗅探不可用时退化为仅 DOM 来源 */
   }
   const tab = activeTab();
-  const pageTitle = (domVideos[0] && domVideos[0].title) || (tab && tab.title) || 'video';
+  // 标题优先级：DOM 视频周边文字 > 页面级标题（og:title）> 标签标题
+  const pageTitle =
+    (domVideos[0] && domVideos[0].title) ||
+    pageSmartTitleFor(activeWebview()) ||
+    (tab && tab.title) ||
+    'video';
   const entries = buildVideoEntries(domVideos, sniffed, pageTitle);
   if (!entries.length) {
     toast('当前页面未检测到可下载的视频（可先播放几秒再试）');
@@ -5132,7 +5154,7 @@ async function showVideoContextMenu(payload, wv) {
   // await 期间用户可能点了页面或再次右键 → 本次结果作废，避免菜单闪回/串味
   if (seq !== videoMenuSeq) return;
 
-  const entries = buildVideoEntries(domVideos, sniffed, p.title || 'video');
+  const entries = buildVideoEntries(domVideos, sniffed, p.title || pageSmartTitleFor(wv) || 'video');
   contextMenuList.innerHTML = '';
   if (!entries.length) {
     const li = document.createElement('li');

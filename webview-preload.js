@@ -146,8 +146,224 @@ function shouldAttachPageM3u8(currentSrc, src) {
   return !(cur && !/^blob:/i.test(cur));
 }
 
+// ---------- 智能标题（纯逻辑）：把「视频元素周围的文字」变成可用的文件名 ----------
+//
+// 背景：下载文件名原先取页面标题，而不少站点的页面标题就是网站名（甚至干脆没有），
+// 于是同一站点下的所有视频都存成同一个名字 —— 这正是用户反馈的问题。
+//
+// 这里把「标题候选」抽象成一串纯数据 { text, source, score }：
+//   - 采集（需要 DOM）由 webview-preload.js 负责；
+//   - 清洗 / 去品牌化 / 择优（本模块）不依赖 DOM，可在 Node 里直接单测。
 
-const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint };
+// 候选文本长度上限：超过这个长度多半是简介、章节列表这类正文，不是标题
+const TITLE_TEXT_MAX = 160;
+
+// 最终标题长度上限（再长由主进程 safeBaseName 截断到 80）
+const TITLE_MAX_LEN = 120;
+
+// 常见导航/操作词：作为标题候选没有区分度，直接丢弃
+const TITLE_BLOCK_WORDS = [
+  '首页', '登录', '注册', '登入', '退出', '搜索', '更多', '视频', '下载', '上传',
+  '播放', '暂停', '全屏', '弹幕', '评论', '点赞', '投币', '收藏', '分享', '举报',
+  'home', 'login', 'sign in', 'sign up', 'register', 'logout', 'search', 'more',
+  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments'
+];
+
+// 各来源的权重：越大越优先。DOM 侧会在此基础上按「离视频的远近」再微调。
+const TITLE_SCORE = {
+  elementAttr: 100,  // <video> 自身的 title / aria-label / data-*
+  heading: 90,       // 视频**之前**最近的标题元素（h1~h6）
+  // 视频**之后**的标题元素：多半是别的区块的标题（真实站点实测：
+  // Wikimedia 文件页播放器下方的 <h2>Captions</h2> 会被误当成视频名），
+  // 因此权重压到 og:title / class 标题之下，只在实在没别的线索时才用。
+  headingAfter: 42,
+  metaOg: 78,        // og:title / twitter:title / <meta name="title">
+  containerAttr: 70, // 容器自身的 title / aria-label
+  classTitle: 65,    // class 名里带 title/name 的元素
+  docTitle: 30,      // 页面标题（剥掉站点后缀后）
+  host: 5            // 域名（最终兜底）
+};
+
+/**
+ * 归一化标题文本：去控制字符与零宽字符、折叠空白、去掉末尾的时长标记。
+ */
+function normalizeTitleText(raw) {
+  if (raw === null || raw === undefined) return '';
+  let s = String(raw);
+  s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u2028\u2029\ufeff]/g, '');
+  s = s.replace(/\u3000/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  // 末尾时长（12:34 / 01:02:03）：视频页标题里很常见的噪声
+  const noDur = s.replace(/\s*\d{1,2}:\d{2}(?::\d{2})?$/, '').trim();
+  if (noDur.length >= 2) s = noDur;
+  return s;
+}
+
+/**
+ * 由 host 推出站点短名：www.bilibili.com → bilibili
+ */
+function siteKeyFromHost(host) {
+  if (!host) return '';
+  let h = String(host).toLowerCase().trim();
+  h = h.split('/')[0].split(':')[0].split('?')[0].split('#')[0];
+  h = h.replace(/^www\d?\./, '');
+  const parts = h.split('.').filter(Boolean);
+  if (!parts.length) return '';
+  if (parts.length <= 2) return parts[0];
+  const last2 = parts.slice(-2).join('.');
+  if (/^(co|com|net|org|gov|edu|ac|ltd|group)\.[a-z]{2,}$/.test(last2)) return parts.slice(-3).join('.');
+  return last2;
+}
+
+/**
+ * 站点名的可比形式：'www.youtube.com' → ['www.youtube.com', 'youtube.com', 'youtube']
+ */
+function siteTextKeys(name) {
+  const keys = [];
+  const n = normalizeTitleText(name).toLowerCase();
+  if (!n) return keys;
+  keys.push(n);
+  const noWww = n.replace(/^www\d?\./, '');
+  if (noWww && noWww !== n) keys.push(noWww);
+  const bare = noWww.replace(/\.[a-z]{2,}(?:\.[a-z]{2,})?$/, '');
+  if (bare && bare !== noWww && bare.length >= 3) keys.push(bare);
+  return keys;
+}
+
+/**
+ * 文本是否只是网站名（没有区分度，不适合当文件名）
+ */
+function isSiteOnlyText(text, siteNames) {
+  const t = normalizeTitleText(text).toLowerCase();
+  if (!t) return true;
+  const names = Array.isArray(siteNames) ? siteNames : [siteNames];
+  for (let i = 0; i < names.length; i++) {
+    const keys = siteTextKeys(names[i]);
+    for (let j = 0; j < keys.length; j++) {
+      if (t === keys[j]) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 剥掉标题末尾的站点名：「视频标题 - YouTube」→「视频标题」
+ */
+function stripSiteSuffix(text, siteNames) {
+  let s = normalizeTitleText(text);
+  if (!s) return '';
+  const names = Array.isArray(siteNames) ? siteNames : [siteNames];
+  // '_'（无空格）也要认：B 站的 og:title 是「标题_哔哩哔哩_bilibili」这种写法。
+  // 只剥离**已知**站点名，所以不会误伤正常的「Foo_bar」式标题。
+  const seps = [' - ', ' | ', ' – ', ' — ', ' _ ', '_', ' · ', '－'];
+  for (let i = 0; i < names.length; i++) {
+    const keys = siteTextKeys(names[i]);
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j];
+      if (!k || k.length < 2) continue;
+      for (let m = 0; m < seps.length; m++) {
+        const suffix = seps[m] + k;
+        // lower 每次重算：剥掉一次后 s 已经变了，用旧的 lower 比会误判
+        const lower = s.toLowerCase();
+        if (s.length > suffix.length && lower.slice(-suffix.length) === suffix.toLowerCase()) {
+          s = s.slice(0, s.length - suffix.length).trim();
+        }
+      }
+    }
+  }
+  return s;
+}
+
+/**
+ * 是否是导航/操作词（对区分视频没有帮助）
+ */
+function isTitleBlockWord(text) {
+  const t = normalizeTitleText(text).toLowerCase();
+  if (!t) return true;
+  for (let i = 0; i < TITLE_BLOCK_WORDS.length; i++) {
+    if (t === TITLE_BLOCK_WORDS[i]) return true;
+  }
+  return false;
+}
+
+// 汇总「站点名」的各种叫法：host、去 www、去后缀、以及页面自报的 og:site_name
+function collectSiteNames(opts) {
+  const o = opts || {};
+  const names = [];
+  const push = (v) => {
+    if (v) names.push(String(v));
+  };
+  push(o.host);
+  if (o.host) push(String(o.host).replace(/^www\d?\./i, ''));
+  push(siteKeyFromHost(o.host || ''));
+  if (Array.isArray(o.siteNames)) o.siteNames.forEach(push);
+  return names;
+}
+
+/**
+ * 从候选标题里挑出最适合当文件名的一个。
+ * @param {Array<{text:string, source?:string, score?:number}>} candidates
+ * @param {{host?:string, siteNames?:string[], fallback?:string, maxLen?:number}} opts
+ * @returns {{text:string, source:string}}
+ */
+function pickSmartTitle(candidates, opts) {
+  const o = opts || {};
+  const maxLen = o.maxLen || TITLE_MAX_LEN;
+  const siteNames = collectSiteNames(o);
+  const list = Array.isArray(candidates) ? candidates : [];
+  let best = null;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (!c) continue;
+    let text = normalizeTitleText(c.text);
+    if (!text || text.length > TITLE_TEXT_MAX) continue;
+    text = stripSiteSuffix(text, siteNames);
+    if (!text) continue;
+    if (isSiteOnlyText(text, siteNames)) continue;
+    if (isTitleBlockWord(text)) continue;
+    const score = typeof c.score === 'number' ? c.score : 0;
+    if (!best || score > best.score) best = { text: text, source: c.source || '', score: score };
+  }
+  if (best) {
+    // 页面级标题（og:title / <title>）常常就是「周边标题 + 站点后缀」：
+    //   og:title = "File:Big Buck Bunny medium.ogv - Wikimedia Commons"
+    //   h1      = "File:Big Buck Bunny medium.ogv"
+    // 这种情况下要的是**更具体**的那个（h1），而不是带后缀的页面标题。
+    // 判据取「页面标题以周边标题开头」——足够紧，不会被无关的巧合子串误伤。
+    if (best.source === 'metaOg' || best.source === 'docTitle') {
+      for (let i = 0; i < list.length; i++) {
+        const h = list[i];
+        if (!h || h.source !== 'heading') continue;
+        const ht = normalizeTitleText(h.text);
+        if (ht.length < 2) continue;
+        const bt = best.text.toLowerCase();
+        const ct = ht.toLowerCase();
+        const trimmed = bt.replace(/^[\s\-_|–—·・]+/, '');
+        if (trimmed.indexOf(ct) === 0) {
+          best = { text: ht, source: 'heading', score: best.score };
+          break;
+        }
+      }
+    }
+    return { text: best.text.slice(0, maxLen), source: best.source };
+  }
+
+  // 全军覆没：退回文档标题（剥掉站点后缀）→ 域名
+  const fb = normalizeTitleText(o.fallback || '');
+  if (fb) {
+    const t = stripSiteSuffix(fb, siteNames);
+    if (t && !isSiteOnlyText(t, siteNames) && !isTitleBlockWord(t)) {
+      return { text: t.slice(0, maxLen), source: 'fallback' };
+    }
+  }
+  const host = normalizeTitleText(o.host || '');
+  if (host) return { text: host.slice(0, maxLen), source: 'host' };
+  return { text: '', source: '' };
+}
+
+
+const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint, MIN_VIDEO_EDGE, normalizeTitleText, siteKeyFromHost, siteTextKeys, isSiteOnlyText, stripSiteSuffix, isTitleBlockWord, pickSmartTitle, TITLE_TEXT_MAX, TITLE_MAX_LEN, TITLE_BLOCK_WORDS, TITLE_SCORE };
 // <<< END INLINED video-detect.js <<<
 // >>> BEGIN INLINED point-read-core.js (由 tools/inline-point-read.js 生成，请勿手改) >>>
 // 本段由 tools/inline-point-read.js 从 point-read-core.js 自动生成。
@@ -1872,7 +2088,8 @@ function onContextMenuInner(e) {
       dpr: window.devicePixelRatio || 1,
       sources,
       playing: videoEl.paused === false, // 用于提示「正在播放」，不影响下载源选择
-      title: topTitle(),
+      // 标题取「视频元素周围的文字」，而不是页面标题（页面标题常常只是网站名）
+      title: smartVideoTitle(videoEl),
       pageUrl: docBaseUrl(videoEl.ownerDocument)
     });
     e.preventDefault();
@@ -1924,13 +2141,325 @@ function onContextMenuInner(e) {
   e.preventDefault();
 }
 
-// 顶层文档标题（用于下载文件的默认命名）；拿不到时退回 host
-function topTitle() {
+// ---------- 智能标题：从视频元素周围的文字提炼下载文件名 ----------
+//
+// 需求：下载文件名原先取页面标题，而不少站点的页面标题就是网站名（甚至干脆没有），
+// 于是同一站点下的所有视频都存成同一个名字（文件名看不出是哪个视频）。
+// 这里改为采集「视频元素周边文字」作为标题候选，由 det.pickSmartTitle 统一清洗与
+// 择优 —— 择优规则是纯逻辑（video-detect.js），可在 Node 里单测；本文件只负责
+// 「把候选找出来」。
+//
+// 采集顺序（越靠前越具体，权重由 det.TITLE_SCORE 给出）：
+//   ① <video> 自身的 title / aria-label / data-*
+//   ② 沿祖先向上找：容器内的标题元素（h1~h6）、容器自身 title、class 带 title 的元素
+//   ③ 同源 iframe 里的播放器：标题常在父页面，顺带看一眼
+//   ④ 页面级 meta（og:title / twitter:title）
+//   ⑤ 页面标题 → ⑥ 域名（最终兜底）
+
+// <video> 自身可能带的标题属性
+const TITLE_OWN_ATTRS = ['title', 'data-title', 'data-video-title', 'data-name', 'aria-label'];
+
+// 页面级 meta：按优先级排列
+const TITLE_META_NAMES = ['og:title', 'twitter:title', 'title'];
+
+// 取元素属性文本（安全包装：跨世界 DOM 访问可能抛错）
+function attrTextOf(el, name) {
+  if (!el) return '';
   try {
-    return document.title || location.host || 'video';
+    return det.normalizeTitleText(el.getAttribute(name) || '');
   } catch (_) {
-    return 'video';
+    return '';
   }
+}
+
+// 取元素文本并剔除噪声（<time> / 时长 / 徽标）
+function cleanTextOf(el, max) {
+  if (!el) return '';
+  let node = el;
+  try {
+    // 克隆一份再剔除噪声，避免改动页面真实 DOM
+    node = el.cloneNode(true);
+    const junk = node.querySelectorAll('time, [class*="time" i], [class*="duration" i], [class*="badge" i]');
+    for (let i = 0; i < junk.length; i++) {
+      const j = junk[i];
+      if (j && j.parentNode) j.parentNode.removeChild(j);
+    }
+  } catch (_) {
+    node = el;
+  }
+  let t = '';
+  try {
+    t = node.textContent || '';
+  } catch (_) {
+    t = '';
+  }
+  return det.normalizeTitleText(t).slice(0, max || 120);
+}
+
+// 元素是否位于站点框架区（导航/页眉/页脚/侧栏）——那里的文字不是视频标题
+function inSiteChrome(el) {
+  let node = el;
+  let depth = 0;
+  while (node && node.nodeType === 1 && depth < 12) {
+    const tag = node.tagName;
+    if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') return true;
+    node = node.parentElement;
+    depth++;
+  }
+  return false;
+}
+
+// 容器内离视频最近的标题元素（h1~h6）。
+// 返回 { el, relation }：relation = 'before'（在视频之前）/ 'after'（在视频之后）。
+// 「之后」的标题多半属于别的区块（真实站点实测：Wikimedia 文件页播放器下方的
+// <h2>Captions</h2> 是字幕区标题，不是视频名），所以要区分开、权重压低。
+function nearestHeadingEl(container, videoEl) {
+  if (!container || !videoEl) return null;
+  let heads = null;
+  try {
+    heads = container.querySelectorAll('h1,h2,h3,h4,h5,h6');
+  } catch (_) {
+    return null;
+  }
+  if (!heads || !heads.length) return null;
+  let before = null;
+  let after = null;
+  for (let i = 0; i < heads.length; i++) {
+    const h = heads[i];
+    if (!h || h.nodeType !== 1) continue;
+    let pos = 0;
+    try {
+      pos = h.compareDocumentPosition(videoEl);
+    } catch (_) {
+      pos = 0;
+    }
+    // DOCUMENT_POSITION_FOLLOWING(4)：video 在 h 之后 → h 在视频之前
+    // DOCUMENT_POSITION_PRECEDING(2)：video 在 h 之前 → h 在视频之后
+    if (pos & 4) before = h;
+    else if (pos & 2 && !after) after = h;
+  }
+  if (before) return { el: before, relation: 'before' };
+  if (after) return { el: after, relation: 'after' };
+  return null;
+}
+
+// 容器内 class 名带 title/name 的元素里的文字（取最内层那个）
+function classTitleText(container, videoEl) {
+  let nodes = null;
+  try {
+    nodes = container.querySelectorAll(
+      '[class*="title"], [class*="Title"], [class*="name"], [class*="Name"], [class*="heading"], [class*="subject"]'
+    );
+  } catch (_) {
+    return '';
+  }
+  if (!nodes || !nodes.length) return '';
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!n || n.nodeType !== 1) continue;
+    try {
+      if (videoEl && n.contains(videoEl)) continue; // 这个元素把视频包住了
+    } catch (_) {
+      /* ignore */
+    }
+    let inner = null;
+    try {
+      inner = n.querySelector('[class*="title"], [class*="Title"], [class*="name"], [class*="Name"]');
+    } catch (_) {
+      inner = null;
+    }
+    if (inner) continue; // 外层容器，往里找更内层的
+    const t = cleanTextOf(n, 100);
+    if (t && t.length >= 2) return t;
+  }
+  return '';
+}
+
+// 取 meta 的 content
+function metaContentOf(doc, names) {
+  if (!doc) return '';
+  const list = Array.isArray(names) ? names : [names];
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    let el = null;
+    try {
+      el = doc.querySelector('meta[property="' + n + '"], meta[name="' + n + '"]');
+    } catch (_) {
+      el = null;
+    }
+    if (!el) continue;
+    const c = det.normalizeTitleText(el.getAttribute('content') || '');
+    if (c) return c;
+  }
+  return '';
+}
+
+// 文档的 host
+function docHost(doc) {
+  try {
+    return doc && doc.location ? String(doc.location.host || '') : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+// 页面自报的站点名（og:site_name），用于识别「这个候选只是网站名」
+function siteNameOf(doc) {
+  return metaContentOf(doc, ['og:site_name']).slice(0, 40);
+}
+
+// 采集视频元素周边的标题候选
+function videoTitleCandidates(videoEl) {
+  const cands = [];
+  if (!videoEl || videoEl.nodeType !== 1) return cands;
+  const doc = videoEl.ownerDocument;
+  if (!doc) return cands;
+
+  // ① <video> 自身的标题属性
+  for (let i = 0; i < TITLE_OWN_ATTRS.length; i++) {
+    const t = attrTextOf(videoEl, TITLE_OWN_ATTRS[i]);
+    if (t) cands.push({ text: t, source: 'elementAttr', score: det.TITLE_SCORE.elementAttr });
+  }
+
+  // ② 沿祖先向上找「周边文字」：越近的权重越高
+  // 深度上限 12：真实站点里 <h1> 往往在好几层之外
+  // （Wikimedia 文件页：video → span → div#file → div#mw-content-text →
+  //   div#bodyContent → div#content 才够到 h1），8 层不够。
+  let node = videoEl.parentElement;
+  let depth = 1;
+  while (node && depth <= 12) {
+    if (node.tagName === 'HTML') break;
+    if (!inSiteChrome(node)) {
+      const ca = attrTextOf(node, 'title') || attrTextOf(node, 'aria-label');
+      if (ca) {
+        cands.push({
+          text: ca,
+          source: 'containerAttr',
+          score: det.TITLE_SCORE.containerAttr - depth * 2
+        });
+      }
+      const h = nearestHeadingEl(node, videoEl);
+      if (h) {
+        const ht = cleanTextOf(h.el, 120);
+        if (ht) {
+          const base = h.relation === 'before' ? det.TITLE_SCORE.heading : det.TITLE_SCORE.headingAfter;
+          cands.push({
+            text: ht,
+            source: 'heading',
+            score: base - depth * (h.relation === 'before' ? 3 : 2)
+          });
+        }
+      }
+      // class 带 title/name 的元素：只看最近两层，避免抓到页面别处的标题
+      if (depth <= 3) {
+        const ct = classTitleText(node, videoEl);
+        if (ct) {
+          cands.push({
+            text: ct,
+            source: 'classTitle',
+            score: det.TITLE_SCORE.classTitle - depth * 2
+          });
+        }
+      }
+    }
+    node = node.parentElement;
+    depth++;
+  }
+
+  // ③ 同源 iframe 里的播放器：标题常在父页面（iframe 外面）
+  parentDocTitleCandidates(videoEl, cands);
+
+  // ④ 页面级 meta（og:title 等）
+  const meta = metaContentOf(doc, TITLE_META_NAMES);
+  if (meta) cands.push({ text: meta, source: 'metaOg', score: det.TITLE_SCORE.metaOg });
+
+  // ⑤ 页面标题（站点后缀会在择优时剥掉）
+  const dt = det.normalizeTitleText(doc.title || '');
+  if (dt) cands.push({ text: dt, source: 'docTitle', score: det.TITLE_SCORE.docTitle });
+
+  // ⑥ 域名（最终兜底）
+  const host = docHost(doc);
+  if (host) cands.push({ text: host, source: 'host', score: det.TITLE_SCORE.host });
+
+  return cands;
+}
+
+// 同源 iframe 里的播放器：标题常在父页面，父页面同样可访问时顺带看一眼
+function parentDocTitleCandidates(videoEl, cands) {
+  const doc = videoEl && videoEl.ownerDocument;
+  if (!doc) return;
+  let frame = null;
+  try {
+    const win = doc.defaultView;
+    frame = win && win.frameElement ? win.frameElement : null;
+  } catch (_) {
+    frame = null;
+  }
+  if (!frame || frame.nodeType !== 1) return;
+  let pdoc = null;
+  try {
+    pdoc = frame.ownerDocument;
+  } catch (_) {
+    pdoc = null;
+  }
+  if (!pdoc) return;
+  const h = nearestHeadingEl(pdoc.body || pdoc.documentElement, frame);
+  if (h && h.el) {
+    // nearestHeadingEl 现在返回 { el, relation }，这里要用 h.el（拿错会得到 "[object Object]"）
+    const ht = cleanTextOf(h.el, 120);
+    if (ht) cands.push({ text: ht, source: 'heading', score: det.TITLE_SCORE.heading - 26 });
+  }
+  const meta = metaContentOf(pdoc, TITLE_META_NAMES);
+  if (meta) cands.push({ text: meta, source: 'metaOg', score: det.TITLE_SCORE.metaOg - 12 });
+}
+
+// 视频的最终标题：周边文字优先，页面标题 / 域名兜底。
+// 缓存一下：同一页面的扫描每 2 秒一次，不缓存会反复遍历 DOM。
+const videoTitleCache = new WeakMap();
+
+function smartVideoTitle(videoEl) {
+  const doc = videoEl && videoEl.ownerDocument;
+  if (!doc) return 'video';
+  const host = docHost(doc);
+  const cacheKey = det.normalizeTitleText(doc.title || '') + '|' + (doc.location ? doc.location.href : '');
+  const now = Date.now();
+  const hit = videoTitleCache.get(videoEl);
+  if (hit && hit.key === cacheKey && now - hit.ts < 15000) return hit.text;
+
+  const picked = det.pickSmartTitle(videoTitleCandidates(videoEl), {
+    host: host,
+    siteNames: [siteNameOf(doc)],
+    fallback: doc.title || ''
+  });
+  const text = picked.text || 'video';
+  try {
+    videoTitleCache.set(videoEl, { key: cacheKey, ts: now, text: text });
+  } catch (_) {
+    /* ignore */
+  }
+  return text;
+}
+
+// 页面级标题（og:title 优先，剥掉站点后缀）。
+// 跨域 iframe 里的视频 DOM 探测不到，只能靠它给下载文件命名。
+let lastSentPageTitle = '';
+
+function pageSmartTitle() {
+  const doc = typeof document !== 'undefined' ? document : null;
+  if (!doc) return '';
+  const host = docHost(doc);
+  const cands = [];
+  const meta = metaContentOf(doc, TITLE_META_NAMES);
+  if (meta) cands.push({ text: meta, source: 'metaOg', score: det.TITLE_SCORE.metaOg });
+  const dt = det.normalizeTitleText(doc.title || '');
+  if (dt) cands.push({ text: dt, source: 'docTitle', score: det.TITLE_SCORE.docTitle });
+  if (host) cands.push({ text: host, source: 'host', score: det.TITLE_SCORE.host });
+  const picked = det.pickSmartTitle(cands, {
+    host: host,
+    siteNames: [siteNameOf(doc)],
+    fallback: doc.title || ''
+  });
+  return picked.text || '';
 }
 
 // ---------- 可访问文档集合：主文档 + 同源 iframe（递归）+ open shadow root 内的 iframe ----------
@@ -2952,10 +3481,17 @@ function reportVideos() {
   videoRegistry.forEach((v) => {
     const sources = sourcesOfVideoElement(v);
     if (sources.length) {
-      list.push({ sources, title: topTitle(), pageUrl: docBaseUrl(v.ownerDocument) });
+      list.push({ sources, title: smartVideoTitle(v), pageUrl: docBaseUrl(v.ownerDocument) });
     }
   });
   ipcRenderer.sendToHost('mb-videos-updated', list);
+  // 页面级标题：跨域 iframe 里的视频 DOM 探测不到，只能靠它给下载文件命名，
+  // 否则这类视频一律存成网站名。
+  const pt = pageSmartTitle();
+  if (pt !== lastSentPageTitle) {
+    lastSentPageTitle = pt;
+    ipcRenderer.sendToHost('mb-page-title', pt);
+  }
 }
 
 // ---------- 橡皮擦（删除页面元素）----------

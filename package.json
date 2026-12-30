@@ -29,6 +29,8 @@
     "diag:tile": "electron --disable-gpu --no-sandbox diag-tile-view.js",
     "diag:tab-drag": "electron --disable-gpu --no-sandbox diag-tab-drag.js",
     "diag:video": "electron --disable-gpu --no-sandbox diag-video-context.js",
+    "diag:video-title": "electron --disable-gpu --no-sandbox diag-video-title.js",
+    "diag:video-title-real": "electron --disable-gpu --no-sandbox diag-video-title-real.js",
     "diag:agent": "electron --disable-gpu --no-sandbox diag-agent.js",
     "diag:agent-history": "electron --disable-gpu --no-sandbox diag-agent-history-collapse.js",
     "diag:agent-approval": "electron --disable-gpu --no-sandbox diag-agent-approval.js",

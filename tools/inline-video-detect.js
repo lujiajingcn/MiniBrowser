@@ -64,12 +64,35 @@ function buildInlineBlock() {
   const inner = exportsObj.slice(objStart + 1, objEnd);
   const names = [];
   // 顶层成员名（不处理嵌套对象/计算属性，本模块的导出都是简单标识符）
-  // 末位成员后面没有逗号，直接跟 }；漏掉它会导致将来新增末位导出时
-  // 内联对象缺方法，而 --check 因为两侧「都按同一套漏掉的名字生成」不会报错。
-  for (const m of inner.matchAll(/^\s*([A-Za-z_$][\w$]*)\s*(?=:|,|\})/gm)) {
+  //
+  // 【末位成员必须补逗号再匹配】objEnd 定位的是对象字面量的收尾 '}'，那个 '}'
+  // 被排除在 inner 之外；而末位成员后面本来就没有逗号。于是正则里的
+  // (?=:|,|\}) 三个分支一个都命中不了，**末位成员会被静默漏掉**：
+  //   - 内联出来的 const det = { ... } 缺这个方法
+  //   - guest 里 det.xxx 变成 undefined，报错还指向调用方而非定义处，极难定位
+  //   - --check 因为「两侧都按同一套漏掉的名字生成」而看不出问题
+  // 补一个逗号即可覆盖末位成员。
+  const innerForMatch = inner.replace(/\s+$/, '') + ',';
+  for (const m of innerForMatch.matchAll(/^\s*([A-Za-z_$][\w$]*)\s*(?=:|,|\})/gm)) {
     names.push(m[1]);
   }
   if (!names.length) throw new Error('video-detect.js 没有导出任何成员');
+
+  // 交叉校验：Node 侧真正导出的成员必须都在内联对象里。
+  // 少了任何一个，guest 里 det.xxx 就是 undefined —— 这条断言把「漏成员」
+  // 从运行时的诡异报错提前到构建期。
+  try {
+    const mod = require(SRC);
+    const missing = Object.keys(mod).filter((k) => names.indexOf(k) < 0);
+    if (missing.length) {
+      console.error('[inline] ★ 导出成员没被内联：' + missing.join(', '));
+      console.error('[inline]   guest 里 det.xxx 会是 undefined，请检查成员名提取逻辑。');
+      process.exit(1);
+    }
+  } catch (e) {
+    if (e && (e.code === 'MODULE_NOT_FOUND' || e instanceof SyntaxError)) throw e;
+    // 模块自身运行报错不影响内联
+  }
 
   return [
     BEGIN,

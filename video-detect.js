@@ -137,6 +137,222 @@ function shouldAttachPageM3u8(currentSrc, src) {
   return !(cur && !/^blob:/i.test(cur));
 }
 
+// ---------- 智能标题（纯逻辑）：把「视频元素周围的文字」变成可用的文件名 ----------
+//
+// 背景：下载文件名原先取页面标题，而不少站点的页面标题就是网站名（甚至干脆没有），
+// 于是同一站点下的所有视频都存成同一个名字 —— 这正是用户反馈的问题。
+//
+// 这里把「标题候选」抽象成一串纯数据 { text, source, score }：
+//   - 采集（需要 DOM）由 webview-preload.js 负责；
+//   - 清洗 / 去品牌化 / 择优（本模块）不依赖 DOM，可在 Node 里直接单测。
+
+// 候选文本长度上限：超过这个长度多半是简介、章节列表这类正文，不是标题
+const TITLE_TEXT_MAX = 160;
+
+// 最终标题长度上限（再长由主进程 safeBaseName 截断到 80）
+const TITLE_MAX_LEN = 120;
+
+// 常见导航/操作词：作为标题候选没有区分度，直接丢弃
+const TITLE_BLOCK_WORDS = [
+  '首页', '登录', '注册', '登入', '退出', '搜索', '更多', '视频', '下载', '上传',
+  '播放', '暂停', '全屏', '弹幕', '评论', '点赞', '投币', '收藏', '分享', '举报',
+  'home', 'login', 'sign in', 'sign up', 'register', 'logout', 'search', 'more',
+  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments'
+];
+
+// 各来源的权重：越大越优先。DOM 侧会在此基础上按「离视频的远近」再微调。
+const TITLE_SCORE = {
+  elementAttr: 100,  // <video> 自身的 title / aria-label / data-*
+  heading: 90,       // 视频**之前**最近的标题元素（h1~h6）
+  // 视频**之后**的标题元素：多半是别的区块的标题（真实站点实测：
+  // Wikimedia 文件页播放器下方的 <h2>Captions</h2> 会被误当成视频名），
+  // 因此权重压到 og:title / class 标题之下，只在实在没别的线索时才用。
+  headingAfter: 42,
+  metaOg: 78,        // og:title / twitter:title / <meta name="title">
+  containerAttr: 70, // 容器自身的 title / aria-label
+  classTitle: 65,    // class 名里带 title/name 的元素
+  docTitle: 30,      // 页面标题（剥掉站点后缀后）
+  host: 5            // 域名（最终兜底）
+};
+
+/**
+ * 归一化标题文本：去控制字符与零宽字符、折叠空白、去掉末尾的时长标记。
+ */
+function normalizeTitleText(raw) {
+  if (raw === null || raw === undefined) return '';
+  let s = String(raw);
+  s = s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u2028\u2029\ufeff]/g, '');
+  s = s.replace(/\u3000/g, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  // 末尾时长（12:34 / 01:02:03）：视频页标题里很常见的噪声
+  const noDur = s.replace(/\s*\d{1,2}:\d{2}(?::\d{2})?$/, '').trim();
+  if (noDur.length >= 2) s = noDur;
+  return s;
+}
+
+/**
+ * 由 host 推出站点短名：www.bilibili.com → bilibili
+ */
+function siteKeyFromHost(host) {
+  if (!host) return '';
+  let h = String(host).toLowerCase().trim();
+  h = h.split('/')[0].split(':')[0].split('?')[0].split('#')[0];
+  h = h.replace(/^www\d?\./, '');
+  const parts = h.split('.').filter(Boolean);
+  if (!parts.length) return '';
+  if (parts.length <= 2) return parts[0];
+  const last2 = parts.slice(-2).join('.');
+  if (/^(co|com|net|org|gov|edu|ac|ltd|group)\.[a-z]{2,}$/.test(last2)) return parts.slice(-3).join('.');
+  return last2;
+}
+
+/**
+ * 站点名的可比形式：'www.youtube.com' → ['www.youtube.com', 'youtube.com', 'youtube']
+ */
+function siteTextKeys(name) {
+  const keys = [];
+  const n = normalizeTitleText(name).toLowerCase();
+  if (!n) return keys;
+  keys.push(n);
+  const noWww = n.replace(/^www\d?\./, '');
+  if (noWww && noWww !== n) keys.push(noWww);
+  const bare = noWww.replace(/\.[a-z]{2,}(?:\.[a-z]{2,})?$/, '');
+  if (bare && bare !== noWww && bare.length >= 3) keys.push(bare);
+  return keys;
+}
+
+/**
+ * 文本是否只是网站名（没有区分度，不适合当文件名）
+ */
+function isSiteOnlyText(text, siteNames) {
+  const t = normalizeTitleText(text).toLowerCase();
+  if (!t) return true;
+  const names = Array.isArray(siteNames) ? siteNames : [siteNames];
+  for (let i = 0; i < names.length; i++) {
+    const keys = siteTextKeys(names[i]);
+    for (let j = 0; j < keys.length; j++) {
+      if (t === keys[j]) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 剥掉标题末尾的站点名：「视频标题 - YouTube」→「视频标题」
+ */
+function stripSiteSuffix(text, siteNames) {
+  let s = normalizeTitleText(text);
+  if (!s) return '';
+  const names = Array.isArray(siteNames) ? siteNames : [siteNames];
+  // '_'（无空格）也要认：B 站的 og:title 是「标题_哔哩哔哩_bilibili」这种写法。
+  // 只剥离**已知**站点名，所以不会误伤正常的「Foo_bar」式标题。
+  const seps = [' - ', ' | ', ' – ', ' — ', ' _ ', '_', ' · ', '－'];
+  for (let i = 0; i < names.length; i++) {
+    const keys = siteTextKeys(names[i]);
+    for (let j = 0; j < keys.length; j++) {
+      const k = keys[j];
+      if (!k || k.length < 2) continue;
+      for (let m = 0; m < seps.length; m++) {
+        const suffix = seps[m] + k;
+        // lower 每次重算：剥掉一次后 s 已经变了，用旧的 lower 比会误判
+        const lower = s.toLowerCase();
+        if (s.length > suffix.length && lower.slice(-suffix.length) === suffix.toLowerCase()) {
+          s = s.slice(0, s.length - suffix.length).trim();
+        }
+      }
+    }
+  }
+  return s;
+}
+
+/**
+ * 是否是导航/操作词（对区分视频没有帮助）
+ */
+function isTitleBlockWord(text) {
+  const t = normalizeTitleText(text).toLowerCase();
+  if (!t) return true;
+  for (let i = 0; i < TITLE_BLOCK_WORDS.length; i++) {
+    if (t === TITLE_BLOCK_WORDS[i]) return true;
+  }
+  return false;
+}
+
+// 汇总「站点名」的各种叫法：host、去 www、去后缀、以及页面自报的 og:site_name
+function collectSiteNames(opts) {
+  const o = opts || {};
+  const names = [];
+  const push = (v) => {
+    if (v) names.push(String(v));
+  };
+  push(o.host);
+  if (o.host) push(String(o.host).replace(/^www\d?\./i, ''));
+  push(siteKeyFromHost(o.host || ''));
+  if (Array.isArray(o.siteNames)) o.siteNames.forEach(push);
+  return names;
+}
+
+/**
+ * 从候选标题里挑出最适合当文件名的一个。
+ * @param {Array<{text:string, source?:string, score?:number}>} candidates
+ * @param {{host?:string, siteNames?:string[], fallback?:string, maxLen?:number}} opts
+ * @returns {{text:string, source:string}}
+ */
+function pickSmartTitle(candidates, opts) {
+  const o = opts || {};
+  const maxLen = o.maxLen || TITLE_MAX_LEN;
+  const siteNames = collectSiteNames(o);
+  const list = Array.isArray(candidates) ? candidates : [];
+  let best = null;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (!c) continue;
+    let text = normalizeTitleText(c.text);
+    if (!text || text.length > TITLE_TEXT_MAX) continue;
+    text = stripSiteSuffix(text, siteNames);
+    if (!text) continue;
+    if (isSiteOnlyText(text, siteNames)) continue;
+    if (isTitleBlockWord(text)) continue;
+    const score = typeof c.score === 'number' ? c.score : 0;
+    if (!best || score > best.score) best = { text: text, source: c.source || '', score: score };
+  }
+  if (best) {
+    // 页面级标题（og:title / <title>）常常就是「周边标题 + 站点后缀」：
+    //   og:title = "File:Big Buck Bunny medium.ogv - Wikimedia Commons"
+    //   h1      = "File:Big Buck Bunny medium.ogv"
+    // 这种情况下要的是**更具体**的那个（h1），而不是带后缀的页面标题。
+    // 判据取「页面标题以周边标题开头」——足够紧，不会被无关的巧合子串误伤。
+    if (best.source === 'metaOg' || best.source === 'docTitle') {
+      for (let i = 0; i < list.length; i++) {
+        const h = list[i];
+        if (!h || h.source !== 'heading') continue;
+        const ht = normalizeTitleText(h.text);
+        if (ht.length < 2) continue;
+        const bt = best.text.toLowerCase();
+        const ct = ht.toLowerCase();
+        const trimmed = bt.replace(/^[\s\-_|–—·・]+/, '');
+        if (trimmed.indexOf(ct) === 0) {
+          best = { text: ht, source: 'heading', score: best.score };
+          break;
+        }
+      }
+    }
+    return { text: best.text.slice(0, maxLen), source: best.source };
+  }
+
+  // 全军覆没：退回文档标题（剥掉站点后缀）→ 域名
+  const fb = normalizeTitleText(o.fallback || '');
+  if (fb) {
+    const t = stripSiteSuffix(fb, siteNames);
+    if (t && !isSiteOnlyText(t, siteNames) && !isTitleBlockWord(t)) {
+      return { text: t.slice(0, maxLen), source: 'fallback' };
+    }
+  }
+  const host = normalizeTitleText(o.host || '');
+  if (host) return { text: host.slice(0, maxLen), source: 'host' };
+  return { text: '', source: '' };
+}
+
 module.exports = {
   classifyVideoUrl,
   normalizeUrl,
@@ -144,5 +360,16 @@ module.exports = {
   findVideoInPath,
   shouldAttachPageM3u8,
   pickVideoAtPoint,
-  MIN_VIDEO_EDGE
+  MIN_VIDEO_EDGE,
+  normalizeTitleText,
+  siteKeyFromHost,
+  siteTextKeys,
+  isSiteOnlyText,
+  stripSiteSuffix,
+  isTitleBlockWord,
+  pickSmartTitle,
+  TITLE_TEXT_MAX,
+  TITLE_MAX_LEN,
+  TITLE_BLOCK_WORDS,
+  TITLE_SCORE
 };

@@ -657,5 +657,106 @@ eq('已是 origin 形式则不变', proxy.safeReferer('https://missav.ws/', 'htt
 eq('空值返回空', proxy.safeReferer('', 'https://x/y'), '');
 eq('非法地址返回空', proxy.safeReferer('not a url', 'https://x/y'), '');
 
+console.log('[17] 智能标题（从视频元素周边文字提取文件名）');
+// —— 文本清洗 ——
+eq('折叠空白', det.normalizeTitleText('  视频   标题 \n '), '视频 标题');
+eq('去末尾时长', det.normalizeTitleText('猫猫的一生 12:34'), '猫猫的一生');
+eq('纯时长不被清空', det.normalizeTitleText('12:34'), '12:34');
+eq('空值', det.normalizeTitleText(''), '');
+eq('null 安全', det.normalizeTitleText(null), '');
+
+// —— 站点名识别 ——
+eq('去 www 取主域', det.siteKeyFromHost('www.bilibili.com'), 'bilibili');
+eq('二级域名', det.siteKeyFromHost('www.example.com'), 'example');
+eq('带端口', det.siteKeyFromHost('www.x.com:8080'), 'x');
+eq('空 host', det.siteKeyFromHost(''), '');
+ok('站点名本身没有区分度', det.isSiteOnlyText('B站', ['B站']));
+ok('host 变体没有区分度', det.isSiteOnlyText('youtube', ['www.youtube.com']));
+ok('正常标题不算站点名', !det.isSiteOnlyText('如何做红烧肉', ['www.youtube.com']));
+
+// —— 剥离标题里的站点后缀 ——
+eq('剥离 - 站点名', det.stripSiteSuffix('红烧肉做法 - YouTube', ['www.youtube.com']), '红烧肉做法');
+eq('剥离 | 站点名', det.stripSiteSuffix('红烧肉做法 | bilibili', ['www.bilibili.com']), '红烧肉做法');
+eq('无后缀不动', det.stripSiteSuffix('红烧肉做法', ['www.youtube.com']), '红烧肉做法');
+eq('整段就是站点名时不动', det.stripSiteSuffix('YouTube', ['www.youtube.com']), 'YouTube');
+// B 站真实写法：og:title 是「标题_哔哩哔哩_bilibili」（无空格下划线）
+eq('剥离无空格下划线后缀', det.stripSiteSuffix('红烧肉的做法_哔哩哔哩_bilibili', ['www.bilibili.com', '哔哩哔哩']), '红烧肉的做法');
+eq('下划线不是站点名就不动', det.stripSiteSuffix('深度解析_第2集', ['www.bilibili.com', '哔哩哔哩']), '深度解析_第2集');
+
+// —— 候选择优 ——
+const th = 'www.bilibili.com';
+const tn = ['bilibili'];
+eq('周边标题优先于页面标题',
+  det.pickSmartTitle([
+    { text: '红烧肉做法', source: 'heading', score: 87 },
+    { text: '首页', source: 'docTitle', score: 20 }
+  ], { host: th, siteNames: tn, fallback: '首页' }).text,
+  '红烧肉做法');
+eq('没有周边文字时用页面标题（剥后缀）',
+  det.pickSmartTitle([
+    { text: '红烧肉做法 - bilibili', source: 'docTitle', score: 20 }
+  ], { host: th, siteNames: tn, fallback: '' }).text,
+  '红烧肉做法');
+eq('只剩网站名时退回域名',
+  det.pickSmartTitle([
+    { text: 'bilibili', source: 'docTitle', score: 20 }
+  ], { host: th, siteNames: tn, fallback: 'bilibili' }).text,
+  'www.bilibili.com');
+eq('导航词被丢弃',
+  det.pickSmartTitle([
+    { text: '首页', source: 'heading', score: 87 },
+    { text: '红烧肉做法', source: 'metaOg', score: 75 }
+  ], { host: th, siteNames: tn, fallback: '' }).text,
+  '红烧肉做法');
+eq('超长段落不算标题',
+  det.pickSmartTitle([
+    { text: 'x'.repeat(200), source: 'heading', score: 87 },
+    { text: '红烧肉做法', source: 'metaOg', score: 75 }
+  ], { host: th, siteNames: tn, fallback: '' }).text,
+  '红烧肉做法');
+eq('权重高的胜出',
+  det.pickSmartTitle([
+    { text: 'A 标题', source: 'metaOg', score: 75 },
+    { text: 'B 标题', source: 'heading', score: 87 }
+  ], { host: th, siteNames: tn, fallback: '' }).text,
+  'B 标题');
+eq('标题超长被截断',
+  det.pickSmartTitle([
+    { text: 'y'.repeat(150), source: 'metaOg', score: 75 }
+  ], { host: th, siteNames: tn, fallback: '', maxLen: 40 }).text.length,
+  40);
+// —— 真实站点实测场景（Wikimedia 文件页）——
+// 页面标题/og:title = "File:Big Buck Bunny medium.ogv - Wikimedia Commons"
+// h1 = "File:Big Buck Bunny medium.ogv"；播放器下方还有 <h2>Captions</h2>（字幕区标题）
+eq('页面标题以周边标题开头时用更具体的周边标题',
+  det.pickSmartTitle([
+    { text: 'File:Big Buck Bunny medium.ogv - Wikimedia Commons', source: 'metaOg', score: det.TITLE_SCORE.metaOg },
+    { text: 'File:Big Buck Bunny medium.ogv', source: 'heading', score: det.TITLE_SCORE.heading - 15 }
+  ], { host: 'commons.wikimedia.org', siteNames: [], fallback: '' }).text,
+  'File:Big Buck Bunny medium.ogv');
+eq('后置标题权重低于 og:title',
+  det.TITLE_SCORE.headingAfter < det.TITLE_SCORE.metaOg, true);
+eq('后置标题不会盖过页面标题',
+  det.pickSmartTitle([
+    { text: 'Captions', source: 'heading', score: det.TITLE_SCORE.headingAfter - 6 },
+    { text: 'File:Big Buck Bunny medium.ogv - Wikimedia Commons', source: 'metaOg', score: det.TITLE_SCORE.metaOg }
+  ], { host: 'commons.wikimedia.org', siteNames: [], fallback: '' }).text,
+  'File:Big Buck Bunny medium.ogv - Wikimedia Commons');
+eq('靠近视频的前置标题优先于页面标题',
+  det.pickSmartTitle([
+    { text: '猫猫的一生', source: 'heading', score: det.TITLE_SCORE.heading - 3 },
+    { text: '红烧肉的做法', source: 'metaOg', score: det.TITLE_SCORE.metaOg }
+  ], { host: 'www.bilibili.com', siteNames: [], fallback: '' }).text,
+  '猫猫的一生');
+eq('周边标题离得太远时让位给页面标题',
+  det.pickSmartTitle([
+    { text: '参考资料', source: 'heading', score: det.TITLE_SCORE.heading - 30 },
+    { text: '红烧肉的做法', source: 'metaOg', score: det.TITLE_SCORE.metaOg }
+  ], { host: 'www.bilibili.com', siteNames: [], fallback: '' }).text,
+  '红烧肉的做法');
+eq('空候选且无兜底返回空串',
+  det.pickSmartTitle([], { host: '', siteNames: [], fallback: '' }).text,
+  '');
+
 console.log('\n==== RESULT: ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail === 0 ? 0 : 1);
