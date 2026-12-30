@@ -203,6 +203,111 @@ function writeIndex(docKey, index) {
   }
 }
 
+// ---------- 非 PDF 文档取文 ----------
+//
+// 全文索引原本只处理 PDF。这里补上本地文本类文档：txt / md 直接读，
+// docx / epub / rtf / csv 等复用 content-convert 的转换器，再把 HTML 剥成纯文本。
+// 取文失败就明确报错，不静默产出空索引。
+
+const TEXT_TAB = String.fromCharCode(9);
+const TEXT_LF = String.fromCharCode(10);
+const TEXT_CR = String.fromCharCode(13);
+const REPLACEMENT_CHAR = String.fromCharCode(65533);
+
+// 容器型文档：扩展名 → content-convert 的 kind
+const CONVERT_KINDS = {
+  '.docx': 'docx', '.epub': 'epub', '.rtf': 'rtf', '.csv': 'csv',
+  '.mobi': 'mobi', '.azw': 'azw', '.azw3': 'azw3', '.xlsx': 'xlsx', '.pptx': 'pptx'
+};
+// 纯文本型文档
+const PLAIN_EXTS = ['.txt', '.text', '.md', '.markdown', '.log'];
+
+function isIndexableFile(filePath) {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  if (ext === '.pdf') return true;
+  if (PLAIN_EXTS.indexOf(ext) >= 0) return true;
+  if (CONVERT_KINDS[ext]) return true;
+  return ext === '.html' || ext === '.htm';
+}
+
+/** HTML → 纯文本（按块级标签断行，去脚本样式与实体） */
+function htmlToText(html) {
+  let t = String(html || '');
+  t = t.replace(new RegExp('<script[^>]*>[^]*?</script[^>]*>', 'gi'), ' ');
+  t = t.replace(new RegExp('<style[^>]*>[^]*?</style[^>]*>', 'gi'), ' ');
+  // <title> 是文档名不是正文，去掉，否则标题会在索引里重复一遍
+  t = t.replace(new RegExp('<title[^>]*>[^]*?</title[^>]*>', 'gi'), ' ');
+  t = t.replace(new RegExp('</(?:p|div|h[1-6]|li|tr|section|article|blockquote|pre)[^>]*>', 'gi'), TEXT_LF);
+  t = t.replace(new RegExp('<br[^>]*>', 'gi'), TEXT_LF);
+  t = t.replace(new RegExp('<[^>]*>', 'g'), ' ');
+  t = t.split('&nbsp;').join(' ').split('&amp;').join('&').split('&lt;').join('<')
+    .split('&gt;').join('>').split('&quot;').join('"').split('&#39;').join("'");
+  t = t.split(TEXT_CR).join('').split(TEXT_TAB).join(' ');
+  t = t.replace(new RegExp(' {2,}', 'g'), ' ');
+  t = t.replace(new RegExp('(?:' + TEXT_LF + '){3,}', 'g'), TEXT_LF + TEXT_LF);
+  return t.trim();
+}
+
+/** 读文本文件：UTF-8 优先，出现替换字符再按 GBK 解 */
+function decodeTextBuffer(buf) {
+  const utf8 = buf.toString('utf8');
+  if (utf8.indexOf(REPLACEMENT_CHAR) < 0) return utf8;
+  try {
+    const iconv = require('iconv-lite');
+    return iconv.decode(buf, 'gbk');
+  } catch (_) {
+    try { return require('./vendor/iconv-lite').decode(buf, 'gbk'); } catch (__) { return utf8; }
+  }
+}
+
+/** 非 PDF 文档取纯文本 */
+function extractPlainText(filePath) {
+  const fp = String(filePath || '');
+  const ext = path.extname(fp).toLowerCase();
+  let buf;
+  try { buf = fs.readFileSync(fp); } catch (e) { return { ok: false, error: '读取文件失败：' + ((e && e.message) || String(e)) }; }
+  if (ext === '.html' || ext === '.htm') return { ok: true, text: htmlToText(decodeTextBuffer(buf)) };
+  if (ext === '.md' || ext === '.markdown') {
+    // Markdown 走一次转换：索引里不留 # ** 这些标记，目录推断也才认得出标题
+    const raw = decodeTextBuffer(buf);
+    try {
+      const conv = require('./content-convert.js');
+      return { ok: true, text: htmlToText(String(conv.renderDocument('markdown', raw, { filePath: fp }) || '')) };
+    } catch (_) {
+      return { ok: true, text: raw.trim() };
+    }
+  }
+  if (PLAIN_EXTS.indexOf(ext) >= 0) return { ok: true, text: decodeTextBuffer(buf).trim() };
+  const kind = CONVERT_KINDS[ext];
+  if (!kind) return { ok: false, error: '暂不支持为该格式建立全文索引' };
+  try {
+    const conv = require('./content-convert.js');
+    // renderDocument 返回的是整页 HTML 字符串（不是对象）
+    const html = String(conv.renderDocument(kind, buf, { filePath: fp }) || '');
+    return { ok: true, text: htmlToText(html) };
+  } catch (e) {
+    return { ok: false, error: '解析文档失败：' + ((e && e.message) || String(e)) };
+  }
+}
+
+/** 长文本切块（尽量在换行处断开） */
+function chunkText(text) {
+  const out = [];
+  const s = String(text || '');
+  let pos = 0;
+  while (pos < s.length && out.length < 4000) {
+    let end = Math.min(s.length, pos + MAX_CHUNK_CHARS);
+    if (end < s.length) {
+      const cut = s.slice(pos, end).lastIndexOf(TEXT_LF);
+      if (cut > MAX_CHUNK_CHARS / 2) end = pos + cut + 1;
+    }
+    const piece = s.slice(pos, end).trim();
+    if (piece) out.push({ p: out.length + 1, t: piece, img: 0 });
+    pos = end;
+  }
+  return out;
+}
+
 /** 从每页开头几行推断目录；不追求精确，作为 AI 的阅读地图。 */
 function inferOutline(chunks) {
   const rules = [
@@ -283,7 +388,7 @@ async function buildIndex(opts) {
   if (!fp) {
     try { fp = PDFURL.filePathOf(url) || ''; } catch (_) { /* ignore */ }
   }
-  if (!fp) return { ok: false, error: '全文索引目前仅支持本地 PDF 文件' };
+  if (!fp) return { ok: false, error: '全文索引目前仅支持本地文档（PDF / TXT / Markdown / DOCX / EPUB 等）' };
 
   // 已构建且文件未变：直接返回
   const st = getStatus(key, fp);
@@ -314,6 +419,39 @@ async function buildIndex(opts) {
   building.set(key, task);
 
   task.promise = (async () => {
+    // 非 PDF（txt / md / docx / epub 等）走纯文本索引：块的序号当作段号用
+    if (path.extname(fp).toLowerCase() !== '.pdf') {
+      const r = extractPlainText(fp);
+      if (!r.ok) throw new Error(r.error || '无法提取正文');
+      const chunks = chunkText(r.text);
+      if (!chunks.length) throw new Error('文档里没有可索引的文字');
+      const stat = fs.statSync(fp);
+      let chars = 0;
+      for (const c of chunks) chars += c.t.length;
+      const index = {
+        type: 'book-index-doc',
+        version: INDEX_VERSION,
+        docKey: key,
+        filePath: fp,
+        title: String(o.title || '').slice(0, MAX_TITLE_LEN),
+        totalPages: chunks.length,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        builtAt: new Date().toISOString(),
+        chars: chars,
+        chunks: chunks,
+        imagePages: [],
+        outline: inferOutline(chunks)
+      };
+      const w = writeIndex(key, index);
+      if (!w.ok) throw new Error(w.error);
+      cachePut(key, index);
+      task.state = 'done';
+      task.totalPages = chunks.length;
+      task.imagePages = 0;
+      return { ok: true, totalPages: chunks.length, imagePages: 0, chars: chars, text: true };
+    }
+
     const reader = pdf();
     const total = await reader.readTotalPages(fp);
     if (!Number(total) || total <= 0) throw new Error('无法读取 PDF 页数，可能是文件损坏或已加密');
@@ -395,7 +533,7 @@ function ensureIndex(opts) {
   if (!fp) {
     try { fp = PDFURL.filePathOf(url) || ''; } catch (_) { /* ignore */ }
   }
-  if (!fp) return { ok: false, started: false, error: '仅支持本地 PDF' };
+  if (!fp) return { ok: false, started: false, error: '仅支持本地文档' };
   const st = getStatus(key, fp);
   if (st.status === 'ready' || st.status === 'building') {
     return { ok: true, started: false, status: st.status };
@@ -587,6 +725,10 @@ module.exports = {
   bookOutline,
   inferOutline,
   clearIndex,
+  extractPlainText,
+  chunkText,
+  htmlToText,
+  isIndexableFile,
   DIR_NAME,
   BATCH_PAGES
 };

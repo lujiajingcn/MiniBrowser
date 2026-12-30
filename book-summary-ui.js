@@ -118,15 +118,32 @@
       return String(url || '').split('#')[0].split('?')[0];
     }
   }
+  function isIndexableUrl(url) {
+    if (isLocalPdf(url)) return true;
+    const p = toFilePath(url);
+    if (!p) return false;
+    return new RegExp('[.](txt|text|md|markdown|log|docx|epub|rtf|csv|mobi|azw3?|html?)$', 'i').test(p);
+  }
   function activeWebview() {
-    // 摘要只服务当前激活的本地 PDF；网页和后台标签一律不显示。
-    return LD.activeWebview({ pdfOnly: true }) || null;
+    // 摘要服务当前激活的本地文档（PDF 与文本类文档）；网页和后台标签一律不显示。
+    const wv = LD.activeWebview() || null;
+    if (!wv) return null;
+    return isIndexableUrl(safeUrl(wv)) ? wv : null;
+  }
+  function localPathOf(url) {
+    // mb-view://<kind>/<encodeURIComponent(绝对路径)>：还原原始文件路径
+    const m = new RegExp('^mb-view://([a-z][a-z0-9]*)/([^?#]*)', 'i').exec(String(url || ''));
+    if (!m) return '';
+    if (String(m[1]).toLowerCase() === 'pdf') return ''; // PDF 由 pdfFilePathOf 处理
+    try { return decodeURIComponent(m[2]); } catch (_) { return ''; }
   }
   function toFilePath(fileUrl) {
     if (API.pdfFilePathOf && API.pdfIsViewUrl && API.pdfIsViewUrl(fileUrl)) {
       const p = API.pdfFilePathOf(fileUrl);
       if (p) return p;
     }
+    const mv = localPathOf(fileUrl);
+    if (mv) return mv;
     let s = String(fileUrl || '').split('#')[0].split('?')[0].replace(/^file:\/\//i, '');
     try { s = decodeURIComponent(s); } catch (_) { /* ignore */ }
     s = s.replace(/^\/+/, '').replace(/\//g, '\\');

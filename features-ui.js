@@ -92,6 +92,18 @@
       return t || tab.title || '';
     } catch (_) { return tab.title || ''; }
   }
+  // 批量下载的文件名：嗅探候选只描述网络请求，本身没有标题。
+  // 用页面级智能标题（og:title 优先，剥掉站点后缀）兜底，
+  // 否则这批文件会统统存成 video.mp4。
+  function videoBatchTitle(tab) {
+    if (!tab) return '';
+    var smart = '';
+    try {
+      var wv = tab.webview;
+      smart = typeof pageSmartTitleFor === 'function' ? pageSmartTitleFor(wv) : '';
+    } catch (_) { smart = ''; }
+    return smart || tabTitle(tab) || '';
+  }
   function tabWcId(tab) {
     try {
       const wv = tab && tab.webview;
@@ -422,8 +434,27 @@
       theme: o.theme === 'sepia' || o.theme === 'dark' ? o.theme : 'light',
       fontSize: Number(o.fontSize) > 8 ? Number(o.fontSize) : 18,
       fontFamily: o.fontFamily === 'sans' ? 'sans' : 'serif',
-      maxWidth: Number(o.maxWidth) > 200 ? Number(o.maxWidth) : 720
+      maxWidth: Number(o.maxWidth) > 200 ? Number(o.maxWidth) : 720,
+      lineHeight: Number(o.lineHeight) > 1 ? Number(o.lineHeight) : 1.8,
+      paragraphGap: Number(o.paragraphGap) >= 0 ? Number(o.paragraphGap) : 1.15,
+      textIndent: Number(o.textIndent) > 0 ? Math.min(3, Math.round(Number(o.textIndent))) : 0,
+      justify: o.justify === true,
+      columns: Number(o.columns) === 2 ? 2 : 1,
+      hideImages: o.hideImages === true
     };
+  }
+
+  /**
+   * 阅读模式开着时把新参数热更新进去：不退出重进，滚动位置与朗读进度都不丢。
+   */
+  async function applyReaderOpts() {
+    const tab = hostActiveTab();
+    if (!tab || !tab.webview) return;
+    try {
+      const on = await guestExec(tab, '!!(window.__mbReaderMode&&window.__mbReaderMode.isOn&&window.__mbReaderMode.isOn())');
+      if (!on) return;
+      await guestExec(tab, 'window.__mbReaderMode.applyOptions(' + JSON.stringify(readerOpts()) + ')');
+    } catch (_) { /* 应用失败不影响面板本身 */ }
   }
 
   function updateToolbarState() {
@@ -1004,8 +1035,25 @@
     summarize: function () { summarizePage(); },
     readerOpt: function (ds, t) {
       const o = readerOpts();
-      o[ds.key] = t.value;
+      const key = ds.key;
+      let v = t.value;
+      if (key === 'justify') v = (t.value === 'justify');
+      else if (key === 'hideImages') v = !!(t.checked);
+      else if (key === 'fontSize' || key === 'maxWidth' || key === 'lineHeight' ||
+               key === 'paragraphGap' || key === 'textIndent' || key === 'columns') v = Number(t.value);
+      o[key] = v;
       lsSet(LS_READER, o);
+      applyReaderOpts(); // 阅读模式开着时立刻生效
+    },
+    readAloud: async function () {
+      const tab = hostActiveTab();
+      if (!tab || !tab.webview) return hostToast('没有可操作的页面');
+      try {
+        const on = await guestExec(tab, '!!(window.__mbReaderMode&&window.__mbReaderMode.isOn&&window.__mbReaderMode.isOn())');
+        if (!on) return hostToast('先进入阅读模式，再朗读');
+        const r = await guestExec(tab, 'window.__mbReaderMode.toggleSpeak()');
+        hostToast(r && r.on ? '开始朗读（阅读视图里点「停止」可结束）' : '已停止朗读');
+      } catch (e) { hostToast('朗读失败：' + errText(e)); }
     },
 
     rlAdd: function () { addCurrentToReadingList(); },
@@ -1256,7 +1304,11 @@
       if (!tab || !tab.webview) return hostToast('没有可下载的页面');
       const items = state.videos.filter(function (v, i) { return state.selectedVideos[i]; }).slice(0, 20);
       if (!items.length) return hostToast('先勾选要下载的视频');
-      const r = await API.videoDownloadBatch({ webContentsId: tabWcId(tab), items: items });
+      const batchTitle = videoBatchTitle(tab);
+      const payload = items.map(function (v) {
+        return Object.assign({}, v, { title: v.title || batchTitle });
+      });
+      const r = await API.videoDownloadBatch({ webContentsId: tabWcId(tab), items: payload });
       if (!r || !r.ok) return hostToast('批量下载失败：' + ((r && r.error) || '未知错误'));
       const results = r.results || [];
       const okCount = results.filter(function (x) { return x.ok; }).length;
@@ -1353,7 +1405,46 @@
           return '<option value="' + v + '"' + (Number(o.fontSize) === v ? ' selected' : '') + '>' + v + 'px</option>';
         }).join('') +
         '</select>' +
-        '</div>';
+        '<select data-change="readerOpt" data-key="maxWidth">' +
+        [560, 720, 860, 1000].map(function (v) {
+          return '<option value="' + v + '"' + (Number(o.maxWidth) === v ? ' selected' : '') + '>栏宽 ' + v + '</option>';
+        }).join('') +
+        '</select>' +
+        '</div>' +
+        '<div class="mb-row">' +
+        '<select data-change="readerOpt" data-key="lineHeight">' +
+        [[1.5, '紧凑'], [1.8, '舒适'], [2.2, '宽松']].map(function (p) {
+          return '<option value="' + p[0] + '"' + (Number(o.lineHeight) === p[0] ? ' selected' : '') + '>行高 ' + p[1] + '</option>';
+        }).join('') +
+        '</select>' +
+        '<select data-change="readerOpt" data-key="paragraphGap">' +
+        [[0.6, '紧凑'], [1.15, '舒适'], [1.8, '宽松']].map(function (p) {
+          return '<option value="' + p[0] + '"' + (Number(o.paragraphGap) === p[0] ? ' selected' : '') + '>段距 ' + p[1] + '</option>';
+        }).join('') +
+        '</select>' +
+        '<select data-change="readerOpt" data-key="textIndent">' +
+        [[0, '无缩进'], [2, '首行缩进 2 字']].map(function (p) {
+          return '<option value="' + p[0] + '"' + (Number(o.textIndent) === p[0] ? ' selected' : '') + '>' + p[1] + '</option>';
+        }).join('') +
+        '</select>' +
+        '</div>' +
+        '<div class="mb-row">' +
+        '<select data-change="readerOpt" data-key="columns">' +
+        [[1, '单栏'], [2, '双栏（自动加宽）']].map(function (p) {
+          return '<option value="' + p[0] + '"' + (Number(o.columns) === p[0] ? ' selected' : '') + '>' + p[1] + '</option>';
+        }).join('') +
+        '</select>' +
+        '<select data-change="readerOpt" data-key="justify">' +
+        '<option value="left"' + (!o.justify ? ' selected' : '') + '>左对齐</option>' +
+        '<option value="justify"' + (o.justify ? ' selected' : '') + '>两端对齐</option>' +
+        '</select>' +
+        '<label style="font-size:12px"><input type="checkbox" data-change="readerOpt" data-key="hideImages"' +
+        (o.hideImages ? ' checked' : '') + ' /> 隐藏图片</label>' +
+        '</div>' +
+        '<div class="mb-row">' +
+        '<button class="mb-b" data-act="readAloud">朗读本文</button>' +
+        '</div>' +
+        '<div class="mb-note">阅读视图右上角还有「目录 / 搜索 / 朗读」：目录按正文标题生成，搜索可上一处、下一处，朗读会逐句高亮。改排版时阅读模式不必退出。</div>';
     },
 
     sitetools: function (body) {

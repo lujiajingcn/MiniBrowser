@@ -9,7 +9,7 @@
  *   - 必须是 webview.active（非 active 标签不参与）
  *   - 不能是 agent 的隐藏 webview
  *   - URL 必须是 mb-view:// 转换文档，或 file:// 下的受支持文档扩展名
- *   - 全文索引/摘要只认本地 PDF（对应模块目前只处理 PDF）
+ *   - 全文索引/摘要认本地 PDF 与文本类文档（txt/md/docx/epub 等），网页不参与
  *
  * 对外通过 window.MbLocalDocUI 暴露，并在状态变化时派发
  * mb-local-doc-change 事件；各伴读 UI 订阅后统一隐藏或恢复。

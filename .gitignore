@@ -39,3 +39,5 @@ probe-*.png
 # 测试/演示日志（diag 与 npm run demo 的产物，不应入库）
 bm-test.log
 start.log
+diag-reader-report.txt
+diag-reader-out.txt
