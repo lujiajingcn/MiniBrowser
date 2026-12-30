@@ -291,6 +291,27 @@ function isTitleBlockWord(text) {
   return false;
 }
 
+/**
+ * 文本是否像「类名 / 标识符」而不是人话标题。
+ *
+ * 【真实站点实测】微博首页的视频：video.js 的字幕设置面板里有一个
+ * <select>，它的 <option> 文字（White/Black/Red/Green/Blue/Yellow/Magenta）
+ * 拼在一起就成了「ColorWhiteBlackRedGreenBlueYellowMagenta」，
+ * 被当成「描述文案」取了进去，下载出来的文件名是这串类名。
+ *
+ * 判据：无空格、长度够长、纯字母且含内部大写（CamelCase 拼接）。
+ * 正常的英文标题都有空格（「How to cook steak」），单个大写词
+ * （Internationalization）不含内部大写，不会被误伤。
+ */
+function looksLikeIdentifier(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return true;
+  if (/[\s\u3000]/.test(t)) return false;      // 有空白 → 是句子
+  if (t.length < 16) return false;                 // 太短，不可能是类名
+  if (!/^[A-Za-z]+$/.test(t)) return false;        // 含数字/符号 → 不是纯类名
+  return /[a-z][A-Z]/.test(t);                     // 内部大写 → CamelCase 拼接
+}
+
 // 汇总「站点名」的各种叫法：host、去 www、去后缀、以及页面自报的 og:site_name
 function collectSiteNames(opts) {
   const o = opts || {};
@@ -373,6 +394,7 @@ function pickSmartTitle(candidates, opts) {
     if (!text) continue;
     if (isSiteOnlyText(text, siteNames)) continue;
     if (isTitleBlockWord(text)) continue;
+    if (looksLikeIdentifier(text)) continue;
     const score = typeof c.score === 'number' ? c.score : 0;
     if (!best || score > best.score) best = { text: text, source: c.source || '', score: score };
   }
@@ -427,6 +449,7 @@ module.exports = {
   isSiteOnlyText,
   stripSiteSuffix,
   isTitleBlockWord,
+  looksLikeIdentifier,
   pickSmartTitle,
   isRelativeTimeText,
   containsRelativeTime,

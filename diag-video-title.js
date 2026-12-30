@@ -48,6 +48,42 @@ const CASE_B = `<!doctype html>
   <iframe id="playerFrame" src="/player.html" width="640" height="360"></iframe>
 </body></html>`;
 
+// F：微博首页信息流复现场景（用户实测下载出「ColorWhiteBlackRedGreenBlueYellowMagenta.mp4」）
+//   - 左栏有 <h3>自定义分组</h3>：在文档顺序上排在视频前面，但不是视频的标题
+//   - 播放器里有隐藏的字幕设置面板，<select> 的选项拼成类名串
+//   - 真正的标题是帖子正文
+const CASE_F = `<!doctype html>
+<html><head>${HEAD}<title>微博 – 随时随地发现新鲜事</title>
+<style>.vjs-hidden{display:none}.layout{display:flex;gap:24px}</style>
+</head><body>
+  <div class="layout">
+    <div class="side-panel" style="width:200px">
+      <div class="panel-main">
+        <h3 class="side-title">自定义分组</h3>
+        <div class="side-links"><a href="#">首页</a><a href="#">最新微博</a></div>
+      </div>
+    </div>
+    <div class="main-col" style="flex:1">
+      <div class="card">
+        <div class="card-text weibo-text">这是一条真实的微博正文，用来验证下载文件名取的是正文而不是别处的文字。</div>
+        <div class="video-box">
+          <div class="video-js">
+            <video id="v" src="/media/clip-f.mp4" width="480" height="270"></video>
+            <div class="vjs-modal-dialog vjs-hidden vjs-text-track-settings">
+              <div class="vjs-modal-dialog-content">
+                <select class="vjs-text-color">
+                  <option>Color</option><option>White</option><option>Black</option><option>Red</option>
+                  <option>Green</option><option>Blue</option><option>Yellow</option><option>Magenta</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body></html>`;
+
 // E：同一页面多个视频，每个视频应拿到**自己**那一块的标题
 const CASE_E = `<!doctype html>
 <html><head>${HEAD}<title>示例视频站</title>
@@ -117,6 +153,7 @@ function startServer(hostHtml) {
     if (url === '/case-c.html') return send('text/html; charset=utf-8', CASE_C);
     if (url === '/case-d.html') return send('text/html; charset=utf-8', CASE_D);
     if (url === '/case-e.html') return send('text/html; charset=utf-8', CASE_E);
+    if (url === '/case-f.html') return send('text/html; charset=utf-8', CASE_F);
     if (url === '/player.html') return send('text/html; charset=utf-8', PLAYER);
     res.writeHead(404);
     res.end('not found');
@@ -202,7 +239,8 @@ async function main() {
     { id: 'A', url: base + '/case-a.html', target: 'top', want: '红烧肉的三种做法' },
     { id: 'B', url: base + '/case-b.html', target: 'frame', want: 'iframe 里的视频标题' },
     { id: 'C', url: base + '/case-c.html', target: 'top', want: 'og 里的视频标题' },
-    { id: 'D', url: base + '/case-d.html', target: 'top', want: '127.0.0.1:' + port }
+    { id: 'D', url: base + '/case-d.html', target: 'top', want: '127.0.0.1:' + port },
+    { id: 'F', url: base + '/case-f.html', target: 'top', want: '这是一条真实的微博正文，用来验证下载文件名取的是正文而不是别处的文字' }
   ];
   // 期望的最终文件名：走生产用的 safeBaseName（主进程 video-ffmpeg.js 同一个函数）
   const { safeBaseName } = require('./video-ffmpeg');

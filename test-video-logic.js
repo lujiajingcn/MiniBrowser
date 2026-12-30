@@ -818,5 +818,32 @@ eq('微博博文页取正文首句',
   '当你意识到，人生本来就是由苦难、误解和遗憾共同铸造的');
 
 
+// —— 微博信息流实测场景（用户下载出「ColorWhiteBlackRedGreenBlueYellowMagenta.mp4」）——
+// 那个名字是 video.js 字幕设置弹窗里 <select> 的选项拼成的类名串。
+console.log('[19] 类名串过滤（微博信息流实测）');
+ok('颜色名拼接的类名被判为标识符',
+  det.looksLikeIdentifier('ColorWhiteBlackRedGreenBlueYellowMagenta'));
+ok('带 Cyan 的同样判为标识符',
+  det.looksLikeIdentifier('ColorWhiteBlackRedGreenBlueYellowMagentaCyan'));
+ok('普通英文标题不是标识符', !det.looksLikeIdentifier('How to cook steak'));
+ok('单个长单词不是标识符', !det.looksLikeIdentifier('Internationalization'));
+ok('短词不是标识符', !det.looksLikeIdentifier('iPhone'));
+ok('中文不是标识符', !det.looksLikeIdentifier('当你意识到，人生本来'));
+ok('空串按标识符处理', det.looksLikeIdentifier(''));
+
+// 类名串不得成为文件名
+eq('类名串被丢弃，取真正的标题',
+  det.pickSmartTitle([
+    { text: 'ColorWhiteBlackRedGreenBlueYellowMagenta', source: 'desc', score: det.TITLE_SCORE.desc },
+    { text: '本来是想认真拍条VCR的', source: 'desc', score: det.TITLE_SCORE.desc - 1 }
+  ], { host: 'weibo.com', siteNames: [], fallback: '' }).text,
+  '本来是想认真拍条VCR的');
+eq('只有类名串时退回页面标题',
+  det.pickSmartTitle([
+    { text: 'ColorWhiteBlackRedGreenBlueYellowMagenta', source: 'desc', score: det.TITLE_SCORE.desc }
+  ], { host: 'weibo.com', siteNames: [], fallback: '微博 – 随时随地发现新鲜事' }).text,
+  '微博 – 随时随地发现新鲜事');
+
+
 console.log('\n==== RESULT: ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail === 0 ? 0 : 1);

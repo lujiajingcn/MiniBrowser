@@ -300,6 +300,27 @@ function isTitleBlockWord(text) {
   return false;
 }
 
+/**
+ * 文本是否像「类名 / 标识符」而不是人话标题。
+ *
+ * 【真实站点实测】微博首页的视频：video.js 的字幕设置面板里有一个
+ * <select>，它的 <option> 文字（White/Black/Red/Green/Blue/Yellow/Magenta）
+ * 拼在一起就成了「ColorWhiteBlackRedGreenBlueYellowMagenta」，
+ * 被当成「描述文案」取了进去，下载出来的文件名是这串类名。
+ *
+ * 判据：无空格、长度够长、纯字母且含内部大写（CamelCase 拼接）。
+ * 正常的英文标题都有空格（「How to cook steak」），单个大写词
+ * （Internationalization）不含内部大写，不会被误伤。
+ */
+function looksLikeIdentifier(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return true;
+  if (/[\s\u3000]/.test(t)) return false;      // 有空白 → 是句子
+  if (t.length < 16) return false;                 // 太短，不可能是类名
+  if (!/^[A-Za-z]+$/.test(t)) return false;        // 含数字/符号 → 不是纯类名
+  return /[a-z][A-Z]/.test(t);                     // 内部大写 → CamelCase 拼接
+}
+
 // 汇总「站点名」的各种叫法：host、去 www、去后缀、以及页面自报的 og:site_name
 function collectSiteNames(opts) {
   const o = opts || {};
@@ -382,6 +403,7 @@ function pickSmartTitle(candidates, opts) {
     if (!text) continue;
     if (isSiteOnlyText(text, siteNames)) continue;
     if (isTitleBlockWord(text)) continue;
+    if (looksLikeIdentifier(text)) continue;
     const score = typeof c.score === 'number' ? c.score : 0;
     if (!best || score > best.score) best = { text: text, source: c.source || '', score: score };
   }
@@ -423,7 +445,7 @@ function pickSmartTitle(candidates, opts) {
 }
 
 
-const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint, MIN_VIDEO_EDGE, normalizeTitleText, siteKeyFromHost, siteTextKeys, isSiteOnlyText, stripSiteSuffix, isTitleBlockWord, pickSmartTitle, isRelativeTimeText, containsRelativeTime, titleFromDescription, TITLE_TEXT_MAX, TITLE_MAX_LEN, TITLE_BLOCK_WORDS, TITLE_SCORE };
+const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint, MIN_VIDEO_EDGE, normalizeTitleText, siteKeyFromHost, siteTextKeys, isSiteOnlyText, stripSiteSuffix, isTitleBlockWord, looksLikeIdentifier, pickSmartTitle, isRelativeTimeText, containsRelativeTime, titleFromDescription, TITLE_TEXT_MAX, TITLE_MAX_LEN, TITLE_BLOCK_WORDS, TITLE_SCORE };
 // <<< END INLINED video-detect.js <<<
 // >>> BEGIN INLINED point-read-core.js (由 tools/inline-point-read.js 生成，请勿手改) >>>
 // 本段由 tools/inline-point-read.js 从 point-read-core.js 自动生成。
@@ -2267,7 +2289,7 @@ function isInsidePlayer(el, videoRoot) {
 
 // 视频附近的描述/正文文本：社交站点（微博等）没有真正的标题元素，
 // 视频的说明文字就在播放器旁边。返回「像标题」的部分（首句，最多 40 字）。
-function descriptionCandidate(container, videoRoot) {
+function descriptionCandidate(container, videoRoot, videoEl) {
   let nodes = null;
   try {
     nodes = container.querySelectorAll(
@@ -2278,6 +2300,7 @@ function descriptionCandidate(container, videoRoot) {
   }
   if (!nodes || !nodes.length) return '';
   let best = '';
+  let bestEl = null;
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     if (!n || n.nodeType !== 1) continue;
@@ -2292,12 +2315,20 @@ function descriptionCandidate(container, videoRoot) {
     // 排除播放器控件 / 按钮 / 图标等 UI 元素
     // （微博的 vjs-control-text 就是这类，否则会抽出「正在加载 视频播放器。」）
     if (/control|btn|button|label|icon|menu|toolbar|player|count|time|meta|tag|dialog|modal|tip|tooltip|hint|alert|toast/i.test(cls)) continue;
+    // 隐藏的面板里的文字不是标题（见 elVisible 注释里的真实案例）
+    if (!elVisible(n)) continue;
+    // 不在视频所在那一列的（侧栏等）不算标题
+    if (!horizontallyAligned(n, videoEl)) continue;
     const t = rawTextOf(n);
     const len = t.length;
     if (len < 20 || len > 400) continue;
-    if (len > best.length) best = t;
+    if (!bestEl || len > best.length) {
+      best = t;
+      bestEl = n;
+    }
   }
-  return best ? det.titleFromDescription(best, 40) : '';
+  if (!best) return null;
+  return { text: det.titleFromDescription(best, 40), el: bestEl };
 }
 
 // 取元素文本并剔除噪声（<time> / 时长 / 徽标）
@@ -2333,6 +2364,122 @@ function inSiteChrome(el) {
     if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') return true;
     node = node.parentElement;
     depth++;
+  }
+  return false;
+}
+
+// 元素是否「看得见」：隐藏的播放器面板里的文字不能当标题。
+// 真实站点实测（微博首页）：video.js 的字幕设置弹窗里有一个 <select>，
+// 它的 <option> 文字（White/Black/Red/Green/Blue/Yellow/Magenta）拼起来是
+// 「ColorWhiteBlackRedGreenBlueYellowMagenta」——那串类名就是这么变成文件名的。
+// display:none 的元素宽高都是 0，先用矩形快速筛掉。
+function elVisible(el) {
+  if (!el) return false;
+  try {
+    if (el.isConnected === false) return false;
+    const r = el.getBoundingClientRect();
+    if (!r || (r.width <= 0 && r.height <= 0)) return false;
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    if (view && typeof view.getComputedStyle === 'function') {
+      const cs = view.getComputedStyle(el);
+      if (cs) {
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+        if (parseFloat(cs.opacity || '1') === 0) return false;
+      }
+    }
+    return true;
+  } catch (_) {
+    return true; // 判断不了时保守放行
+  }
+}
+
+// 候选元素与视频的「最近公共祖先」离视频有多远（层数）。
+// 数值越小说明这个候选离视频越近、越可能是视频自己的标题。
+// 真实站点实测（微博首页信息流）：
+//   本帖正文 → 8；旁边帖子的正文 → 13。用它给候选打分，
+//   本帖的正文自然赢过别的帖子的正文。
+function caDepthFromVideo(el, videoEl) {
+  if (!el || !videoEl) return 40;
+  const chain = [];
+  let n = el;
+  let guard = 0;
+  while (n && n.nodeType === 1 && guard++ < 60) {
+    chain.push(n);
+    n = n.parentElement;
+  }
+  let d = 0;
+  n = videoEl;
+  guard = 0;
+  while (n && n.nodeType === 1 && guard++ < 60) {
+    if (chain.indexOf(n) >= 0) return d;
+    n = n.parentElement;
+    d++;
+  }
+  return 40;
+}
+
+// 视频是不是「挂在页面根上的悬浮播放器」（微博右下角那个迷你播放器）。
+// 判据：往上走 4 层就到了 BODY —— 说明这个视频挂在页面根上，
+// 周围没有任何「属于它的文字」，取到的只会是同页别处的标题
+// （微博左侧导航的 <h3>自定义分组</h3>）。这种直接用页面级标题。
+//
+// 注意不能用 position:fixed 来判：微博移动页的视频也放在 fixed 的
+// 浮层里（.mwb-layer），那样会把正常页面里的视频也误判掉。
+function isFloatingPageVideo(videoEl) {
+  let node = videoEl;
+  let guard = 0;
+  while (node && node.nodeType === 1 && guard++ < 5) {
+    const tag = node.tagName;
+    if (tag === 'BODY' || tag === 'HTML') return true;
+    node = node.parentElement;
+  }
+  return false;
+}
+
+// 候选元素与视频是否「横向对齐」：完全不在视频所在那一列里（侧栏）的文字不是标题。
+//
+// 【真实站点实测】微博首页左侧导航里的 <h3>自定义分组</h3>：
+// 它在文档顺序上排在视频前面，于是被当成了视频的标题，下载出「自定义分组.mp4」。
+// 但它在左栏，视频在中间的内容栏，两者横向完全不重叠 —— 这就是判据。
+//
+// 判据要留一点容差：宽的标题元素（比如 Wikimedia 文件页横跨内容区的 h1）
+// 本身就能覆盖视频所在的列；但容差不能大（40px 会把只差 24px 的两列
+// 当成同一列），实测 8px 足够。
+function horizontallyAligned(el, videoEl) {
+  if (!el || !videoEl) return true;
+  try {
+    const a = el.getBoundingClientRect();
+    const b = videoEl.getBoundingClientRect();
+    if (!a || !b) return true;
+    // 视频还没布局出来（信息流里的懒加载视频）就判不了，放行
+    if (b.width <= 0 || b.height <= 0) return true;
+    const tol = 8;
+    return a.left <= b.right + tol && a.right + tol >= b.left;
+  } catch (_) {
+    return true;
+  }
+}
+
+// 候选元素是否与视频「同块」：它的祖先里必须有一个（6 层以内）包含这个视频。
+//
+// 【为什么需要】微博首页左侧导航里有个 <h3>自定义分组</h3>，它在文档顺序上排在
+// 视频前面，于是被当成了视频的标题（实测下载出「自定义分组.mp4」）。
+// 但它跟视频根本不在同一个区块里 —— 它的祖先没有一个包含视频。
+// 反例（不能误伤）：
+//   Wikimedia 文件页 h1 → 2 层祖先就包含视频；
+//   B 站视频页 h1 → 4 层祖先包含视频。
+function sameBlockWithVideo(el, videoEl) {
+  if (!el || !videoEl) return false;
+  let node = el;
+  let level = 0;
+  while (node && node.nodeType === 1 && level < 6) {
+    try {
+      if (node.contains && node.contains(videoEl)) return true;
+    } catch (_) {
+      /* ignore */
+    }
+    node = node.parentElement;
+    level++;
   }
   return false;
 }
@@ -2386,6 +2533,8 @@ function classTitleText(container, videoEl, videoRoot) {
     const n = nodes[i];
     if (!n || n.nodeType !== 1) continue;
     if (isInsidePlayer(n, videoRoot)) continue;
+    if (!elVisible(n)) continue;
+    if (!sameBlockWithVideo(n, videoEl)) continue;
     let cls = '';
     try {
       cls = (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
@@ -2408,9 +2557,9 @@ function classTitleText(container, videoEl, videoRoot) {
     }
     if (inner) continue; // 外层容器，往里找更内层的
     const t = cleanTextOf(n, 100);
-    if (t && t.length >= 2) return t;
+    if (t && t.length >= 2) return { text: t, el: n };
   }
-  return '';
+  return null;
 }
 
 // 取 meta 的 content
@@ -2479,44 +2628,48 @@ function videoTitleCandidates(videoEl) {
         });
       }
       const h = nearestHeadingEl(node, videoEl);
-      if (h) {
+      // 必须与视频同块：否则会取到别的区块的标题（微博左侧导航的 <h3>自定义分组</h3>）
+      if (h && sameBlockWithVideo(h.el, videoEl) && horizontallyAligned(h.el, videoEl)) {
         const raw = rawTextOf(h.el);
         const ht = cleanTextOf(h.el, 120);
         // 「1分钟前 来自 华为Mate XT 非凡大师」这类是发布元数据，不是标题 → 直接丢
         if (ht && !det.isRelativeTimeText(raw)) {
           let score;
+          // 距离用「最近公共祖先离视频有多远」：同一个区块里的标题才拿得到高分，
+          // 别的区块（微博左侧导航、信息流里别的帖子）的标题分数自然低下去
+          const hDist = Math.max(depth, caDepthFromVideo(h.el, videoEl));
           if (h.relation === 'before') {
-            score = det.TITLE_SCORE.heading - depth * 3;
+            score = det.TITLE_SCORE.heading - hDist * 3;
             // 短标题 + 父容器里有相对时间 → 是「作者名 + 时间」的署名栏，不是视频名
             // （真实站点实测：微博博文页的 <h3> 是博主昵称）
             if (ht.length <= 6 && det.containsRelativeTime(parentTextOf(h.el))) {
               score = det.TITLE_SCORE.headingByline;
             }
           } else {
-            score = det.TITLE_SCORE.headingAfter - depth * 2;
+            score = det.TITLE_SCORE.headingAfter - hDist * 2;
           }
           cands.push({ text: ht, source: 'heading', score: score });
         }
       }
       // 描述/正文文本：社交站点的视频说明就在播放器旁边
-      if (depth <= 5) {
-        const dt = descriptionCandidate(node, videoRoot);
+      if (depth <= 10) {
+        const dt = descriptionCandidate(node, videoRoot, videoEl);
         if (dt) {
           cands.push({
-            text: dt,
+            text: dt.text,
             source: 'desc',
-            score: det.TITLE_SCORE.desc - depth
+            score: det.TITLE_SCORE.desc - Math.max(depth, caDepthFromVideo(dt.el, videoEl))
           });
         }
       }
       // class 带 title/name 的元素：只看最近两层，避免抓到页面别处的标题
-      if (depth <= 3) {
+      if (depth <= 6) {
         const ct = classTitleText(node, videoEl, videoRoot);
         if (ct) {
           cands.push({
-            text: ct,
+            text: ct.text,
             source: 'classTitle',
-            score: det.TITLE_SCORE.classTitle - depth * 2
+            score: det.TITLE_SCORE.classTitle - Math.max(depth, caDepthFromVideo(ct.el, videoEl)) * 2
           });
         }
       }
