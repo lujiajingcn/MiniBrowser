@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>站点工具面板诊断</title>
+</head>
+<body>
+<script>
+(function () {
+  window.FAKE_NO_INSTANCE = false;
+
+  function feature(id, title, accent) {
+    return {
+      featureId: id,
+      type: 'pick-save',
+      name: title,
+      config: {
+        cardSelector: '.card',
+        toolbarTitle: title,
+        accent: accent,
+        saveLabel: '保存为 JSON',
+        dirName: 'Clips'
+      }
+    };
+  }
+
+  window.electronAPI = {
+    siteToolsGet: function () { return Promise.resolve({ ok: true, doc: { sites: [] } }); },
+    siteToolsForUrl: function (url) {
+      var feats = [];
+      if (url.indexOf('zhihu.com/question/') >= 0) feats.push(feature('zhihu-answers', '知乎 · 选中回答', '#0969da'));
+      else if (url.indexOf('weibo.com') >= 0) feats.push(feature('weibo-posts', '微博 · 选中微博', '#f5222d'));
+      return Promise.resolve({ ok: true, features: feats });
+    },
+    siteToolsSaveItems: function () { return Promise.resolve({ ok: true, count: 0 }); },
+    siteToolsDir: function () { return Promise.resolve({ ok: true }); }
+  };
+
+  function fakeWebview(url, total) {
+    return {
+      getURL: function () { return url; },
+      executeJavaScript: function (code) {
+        var isPoll = code.indexOf('.poll()') >= 0;
+        var isSetAll = code.indexOf('setAll(') >= 0;
+        if (isPoll || isSetAll) {
+          if (window.FAKE_NO_INSTANCE) return Promise.resolve(null);
+          return Promise.resolve({ ok: true, selected: 0, total: total });
+        }
+        return Promise.resolve(true);
+      }
+    };
+  }
+
+  window.tabs = [
+    { id: 1, url: 'https://www.zhihu.com/question/111', webview: fakeWebview('https://www.zhihu.com/question/111', 5) },
+    { id: 2, url: 'https://weibo.com/', webview: fakeWebview('https://weibo.com/', 6) },
+    { id: 3, url: 'https://www.zhihu.com/question/222', webview: fakeWebview('https://www.zhihu.com/question/222', 8) }
+  ];
+  window.activeTabId = 1;
+  window.activeTab = function () {
+    for (var i = 0; i < window.tabs.length; i++) {
+      if (window.tabs[i].id === window.activeTabId) return window.tabs[i];
+    }
+    return null;
+  };
+  window.toast = function (msg) { window.__lastToast = String(msg); };
+})();
+</script>
+<script src="site-tools-ui.js"></script>
+</body>
+</html>

@@ -21,8 +21,21 @@
   const POLL_MS = 1500;
 
   let doc = { sites: [] };
-  // featureId -> { selected, total, ready, dismissed, saving }
+  // 运行态按「标签页 → 功能」两层存放：同一个功能在两个标签页里各有一份计数，
+  // 切换标签时不会把上一个页面的「已选 N 条」带过来。
   const rt = {};
+
+  // 运行态键：标签页 id + 功能 id。
+  function rtKey(tab, fid) {
+    const id = tab && tab.id != null ? String(tab.id) : '';
+    return id + '::' + fid;
+  }
+
+  function rtState(tab, fid) {
+    const k = rtKey(tab, fid);
+    if (!rt[k]) rt[k] = {};
+    return rt[k];
+  }
 
   // ------------------------------------------------------------ 宿主桥接
   function hostTabs() { try { return tabs; } catch (_) { return []; } }
@@ -608,15 +621,18 @@
   }
 
   function renderBar(feat) {
-    const s = rt[feat.featureId] || (rt[feat.featureId] = {});
+    const s = rtState(hostActiveTab(), feat.featureId);
     const bar = ensureBar(feat);
     const countEl = bar.querySelector('[data-role="count"]');
     const saveBtn = bar.querySelector('[data-act="save"]');
     if (countEl) {
-      if (s.total === 0) countEl.textContent = '本页还没有加载出内容，往下滚动即可加载更多';
-      else countEl.innerHTML = '已选 <b>' + (s.selected || 0) + '</b> / 本页已加载 <b>' + s.total + '</b> 条';
+      const total = Number(s.total);
+      const selected = Number(s.selected);
+      if (!Number.isFinite(total)) countEl.textContent = '正在读取页面…';
+      else if (total === 0) countEl.textContent = '本页还没有加载出内容，往下滚动即可加载更多';
+      else countEl.innerHTML = '已选 <b>' + (Number.isFinite(selected) ? selected : 0) + '</b> / 本页已加载 <b>' + total + '</b> 条';
     }
-    if (saveBtn) saveBtn.disabled = !!s.saving || !s.ready || !(s.selected > 0);
+    if (saveBtn) saveBtn.disabled = !!s.saving || !s.ready || !(Number(s.selected) > 0);
   }
 
   function showBar(feat) {
@@ -670,8 +686,18 @@
     if (!tab) return;
     try {
       const c = await guestExec(tab, guestCall(feat.featureId, 'setAll(' + (on ? 'true' : 'false') + ')'));
-      const s = rt[feat.featureId] || (rt[feat.featureId] = {});
-      if (c) { s.selected = Number(c.selected) || 0; s.total = Number(c.total) || 0; }
+      const s = rtState(tab, feat.featureId);
+      if (c && typeof c === 'object') {
+        s.selected = Number(c.selected) || 0;
+        s.total = Number(c.total) || 0;
+      } else {
+        // 页面里没有这个功能的实例（面板可能是上一个标签页残留的）：
+        // 说清楚原因，别在面板上显示「undefined 条」。
+        s.ready = false;
+        s.selected = 0;
+        s.total = 0;
+        hostToast('当前页面里没有这个功能，请刷新页面后再试');
+      }
       clearSaved(feat);
       renderBar(feat);
     } catch (e) {
@@ -681,8 +707,9 @@
 
   async function doSave(feat) {
     const tab = hostActiveTab();
-    const s = rt[feat.featureId] || (rt[feat.featureId] = {});
-    if (!tab || s.saving) return;
+    if (!tab) return;
+    const s = rtState(tab, feat.featureId);
+    if (s.saving) return;
     s.saving = true;
     renderBar(feat);
     try {
@@ -727,7 +754,7 @@
     else if (act === 'none') doSetAll(feat, false);
     else if (act === 'save') doSave(feat);
     else if (act === 'dismiss') {
-      const s = rt[feat.featureId] || (rt[feat.featureId] = {});
+      const s = rtState(hostActiveTab(), feat.featureId);
       s.dismissed = true;
       hideBar(feat.featureId);
       const tab = hostActiveTab();
@@ -752,14 +779,24 @@
     }
     const st = tabState(tab);
     if (force || st.url !== url) {
-      st.url = url;
-      st.done = {};
+      // 查功能清单是异步的：等待期间页面可能已经跳走，拿到结果后必须确认地址没变才采用，
+      // 否则上一个站点的功能会挂到新页面上（知乎面板跑到微博页就是这么来的）。
+      st.want = url;
+      st.seq = (st.seq || 0) + 1;
+      const seq = st.seq;
+      st.loading = true;
+      let feats = [];
       try {
         const r = await API.siteToolsForUrl(url);
-        st.feats = (r && r.features) || [];
+        feats = (r && r.features) || [];
       } catch (_) {
-        st.feats = [];
+        feats = [];
       }
+      if (st.seq === seq) st.loading = false;
+      if (st.seq !== seq || st.want !== url) return;
+      st.url = url;
+      st.feats = feats;
+      st.done = {};
     }
     // 注入类功能：每个 URL 只做一次
     for (let i = 0; i < st.feats.length; i++) {
@@ -788,11 +825,17 @@
     polling = true;
     try {
       const st = tabState(tab);
+      if (st.loading) return; // 功能清单还没查回来，先保持现状，别急着收面板
+      // 当前生效的功能始终跟着这个标签页走：切标签时清空过，这里补回来，
+      // 否则地址没变的标签页会一直点不动「全选 / 清空 / 保存」。
+      activeFeats = st.feats;
+      const mine = {};
       let anyVisible = false;
       for (let i = 0; i < st.feats.length; i++) {
         const f = st.feats[i];
         if (f.type !== 'pick-save') continue;
-        const s = rt[f.featureId] || (rt[f.featureId] = {});
+        mine[f.featureId] = true;
+        const s = rtState(tab, f.featureId);
         if (s.dismissed) { hideBar(f.featureId); continue; }
         let r = null;
         try { r = await guestExec(tab, guestCall(f.featureId, 'poll()')); } catch (_) { r = null; }
@@ -815,6 +858,13 @@
         else hideBar(f.featureId);
       }
       const host = document.getElementById(BARS_ID);
+      if (host) {
+        // 只显示当前标签页的功能面板：别的站点/别的标签页残留的面板一律收掉。
+        host.querySelectorAll('.mb-st-bar').forEach(function (b) {
+          const fid = b.getAttribute('data-fid');
+          if (!mine[fid]) b.classList.add('hidden');
+        });
+      }
       if (host && !anyVisible) host.classList.add('hidden');
     } finally {
       polling = false;
@@ -826,7 +876,7 @@
     if (!payload || typeof payload !== 'object') return;
     const feat = featById(String(payload.featureId || ''));
     if (!feat) return;
-    const s = rt[feat.featureId] || (rt[feat.featureId] = {});
+    const s = rtState(tab, feat.featureId);
     s.ready = true;
     s.selected = Number(payload.selected) || 0;
     s.total = Number(payload.total) || 0;
@@ -871,13 +921,20 @@
         if (channel === 'mb-site-tool') onGuestMessage(tab, payload);
       });
       chain('__mbOnGuestReady', function (tab) {
-        // 导航后页面主世界已重置：清掉这个标签页的注入记录与用户隐藏态。
+        // 导航后页面主世界已重置：清掉这个标签页的注入记录与运行状态。
         try { delete tab.__mbSt; } catch (_) { tab.__mbSt = null; }
-        Object.keys(rt).forEach(function (k) { delete rt[k]; });
-        hideAllBars();
+        const pre = rtKey(tab, '');
+        Object.keys(rt).forEach(function (k) { if (k.indexOf(pre) === 0) delete rt[k]; });
+        // 只有当前显示的标签页才需要收面板：后台标签页加载不该打断正在看的页面。
+        if (tab && tab.id === hostActiveId()) {
+          activeFeats = [];
+          hideAllBars();
+        }
         applyToTab(tab, true);
       });
       chain('__mbOnTabActivated', function (tab) {
+        // 先清空「当前生效的功能」：查询是异步的，这期间不该再操作上一个标签页的面板。
+        activeFeats = [];
         hideAllBars();
         applyToTab(tab || hostActiveTab(), false);
       });

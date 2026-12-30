@@ -89,6 +89,7 @@
     "lint:book": "node --check book-index.js && node --check book-index-ui.js && node --check agent-core.js && node --check agent-protocol.js && node --check preload.js && node --check text-clips.js",
     "diag:book": "electron --disable-gpu --no-sandbox diag-book-index.js",
     "diag:reader": "electron --disable-gpu --no-sandbox diag-reader-mode.js",
+    "diag:site": "electron --disable-gpu --no-sandbox diag-site-tools.js",
     "test:summary": "node test-book-summary.js",
     "lint:summary": "node --check book-summary.js && node --check book-summary-ui.js && node --check agent-core.js && node --check agent-protocol.js && node --check preload.js && node --check text-clips.js",
     "diag:summary": "electron --disable-gpu --no-sandbox diag-book-summary.js",
