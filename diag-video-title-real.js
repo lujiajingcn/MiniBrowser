@@ -217,6 +217,15 @@ async function main() {
   const guest = guests[0];
   try { guest.setAudioMuted(true); } catch (_) { /* 页面可能已跳转 */ }
 
+  // 滚动页面：微博信息流的视频是滚到视口里才加载 src 的
+  async function tryScroll() {
+    try {
+      await guest.executeJavaScript('try{window.scrollBy(0,900);}catch(e){}');
+    } catch (e) {
+      /* 页面可能正在跳转 */
+    }
+  }
+
   // 自动点播放：懒加载的视频要点一下才会有 src（微博博文页就是这种）
   async function tryPlay() {
     if (!WANT_PLAY) return;
@@ -242,6 +251,7 @@ async function main() {
   for (let i = 0; i < 90 && !entry; i++) {
     await sleep(1000);
     if (i > 2) await tryPlay();
+    if (i > 1) await tryScroll();
     const msgs = await readMsgs(win);
     const lists = msgs.filter((m) => m.channel === 'mb-videos-updated');
     for (const l of lists) {
@@ -311,7 +321,9 @@ async function main() {
   // ---- 可选：走生产下载链路，核对落盘文件名 ----
   if (WANT_DOWNLOAD) {
     const src = (entry.sources || [])[0];
-    check('上报的源可直接下载', !!src && /\.webm|\.ogv|\.mp4|\.m4v/i.test(src.url),
+    // 只要求是 http(s) 链接：微博信息流里的视频源可能是 video.weibo.com 的
+    // livephoto 代理地址（URL 里没有扩展名），但生产下载链路照样能下下来。
+    check('上报的源是 http(s) 链接', !!src && /^https?:\/\//i.test(src.url || ''),
       src ? src.url : 'no source');
     if (src) {
       const descriptor = {
