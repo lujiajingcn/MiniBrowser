@@ -25,6 +25,7 @@
  */
 const { BrowserWindow, ipcMain } = require('electron');
 const { computeSidebarAdjustedBounds } = require('./window-bounds');
+const { isMaximized: isWindowMaximized } = require('./window-maximize');
 
 /**
  * 注册侧边栏遮罩 / 窗口调整相关的 IPC（需在 app ready 后调用）。
@@ -264,7 +265,7 @@ function setupSidebarCover() {
   async function prepareSidebarCover(event, payload) {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return { ok: false };
-    if (win.isMaximized() || win.isFullScreen() || win.isMinimized()) return { ok: false };
+    if (isWindowMaximized(win) || win.isFullScreen() || win.isMinimized()) return { ok: false };
     if (!payload || !payload.rect) return { ok: false };
     const delta = Number(payload.delta);
     if (!Number.isFinite(delta) || delta === 0) return { ok: false };
@@ -376,7 +377,7 @@ function setupSidebarCover() {
   const adjustWindowForSidebar = (event, delta) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return null;
-    if (win.isMaximized() || win.isFullScreen() || win.isMinimized()) return null;
+    if (isWindowMaximized(win) || win.isFullScreen() || win.isMinimized()) return null;
     const d = Number(delta);
     if (!Number.isFinite(d) || d === 0) return null;
     const bounds = win.getBounds();
@@ -397,7 +398,7 @@ function setupSidebarCover() {
   ipcMain.on('mb-can-adjust-window-for-sidebar', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     event.returnValue = !!(win && !win.isDestroyed() &&
-      !win.isMaximized() && !win.isFullScreen() && !win.isMinimized());
+      !isWindowMaximized(win) && !win.isFullScreen() && !win.isMinimized());
   });
   ipcMain.on('mb-adjust-window-for-sidebar-sync', (event, delta) => {
     event.returnValue = adjustWindowForSidebar(event, delta);

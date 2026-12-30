@@ -23,6 +23,7 @@
 
 const { app, BrowserWindow, ipcMain, screen } = require('electron');
 const { computePositionLimits, clampPosition } = require('./window-bounds');
+const { isMaximized: isWindowMaximized, restore: restoreWindowMaximize } = require('./window-maximize');
 
 /**
  * 调试开关：设 MB_DRAG_DEBUG=1 可打印拖动过程
@@ -177,7 +178,8 @@ function beginDrag(win) {
   if (!win || win.isDestroyed()) return;
   // 最大化 / 全屏状态下没有「窗口位置」可言，先还原成普通窗口再拖，
   // 否则 setPosition 对最大化窗口无效，表现为「拖不动」。
-  if (win.isMaximized()) win.unmaximize();
+  // 还原要同时覆盖「原生最大化」与本工程模拟的最大化（见 window-maximize.js）。
+  if (isWindowMaximized(win)) restoreWindowMaximize(win);
   if (win.isFullScreen()) win.setFullScreen(false);
 
   // ★ 从源头消除 Chromium 的不可见 resize 边框。

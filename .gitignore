@@ -36,6 +36,9 @@ diag-*.png
 f2-e2e.png
 probe-*.png
 
+# 各 diag 脚本产出的日志，同样是每次运行重新生成，不入库
+diag-*.log
+
 # 测试/演示日志（diag 与 npm run demo 的产物，不应入库）
 bm-test.log
 start.log

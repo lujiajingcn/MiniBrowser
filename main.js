@@ -132,6 +132,7 @@ const { setupNotes } = require('./notes');
 const { setupWordbook } = require('./wordbook');
 const { buildNetscapeBookmarks } = require('./bookmarks-io');
 const { setupWindowDrag } = require('./window-drag');
+const { setupWindowMaximize, toggle: toggleWindowMaximize } = require('./window-maximize');
 const { setupSidebarCover } = require('./sidebar-cover');
 const { setupWebDark } = require('./web-dark');
 const { setupAgent } = require('./agent-core');
@@ -647,6 +648,8 @@ app.whenReady().then(() => {
   require('./agent-artifacts').setupAgentArtifacts();
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
+  // 无边框窗口的「最大化」：显式铺到显示器工作区，避免原生 maximize 的隐形边框压住任务栏
+  setupWindowMaximize();
   // 新增能力：打印/导出 PDF、稍后读、密码库、用户脚本、字幕与批量下载、整页翻译
   setupPagePrint();
   setupReadingList();
@@ -888,8 +891,11 @@ app.whenReady().then(() => {
     if (!win) return;
     if (action === 'min') win.minimize();
     else if (action === 'max') {
-      if (win.isMaximized()) win.unmaximize();
-      else win.maximize();
+      // 不用原生 maximize：无边框窗口的 maximized 矩形会多出 Chromium 的隐形 resize
+      // 边框（实测四边各 8~9px），正好压在系统任务栏上；而最大化状态下 setBounds
+      // 又会被 Windows 忽略，事后没法收敛。改成显式铺到工作区，窗口矩形严格等于
+      // 工作区，从结构上保证盖不住任务栏。详见 window-maximize.js。
+      toggleWindowMaximize(win);
     } else if (action === 'close') win.close();
   });
 
