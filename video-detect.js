@@ -157,20 +157,33 @@ const TITLE_BLOCK_WORDS = [
   '首页', '登录', '注册', '登入', '退出', '搜索', '更多', '视频', '下载', '上传',
   '播放', '暂停', '全屏', '弹幕', '评论', '点赞', '投币', '收藏', '分享', '举报',
   'home', 'login', 'sign in', 'sign up', 'register', 'logout', 'search', 'more',
-  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments'
+  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments',
+  // 播放器控件 / UI 标签：真实站点实测，微博视频页的播放器容器 title 就是「视频播放器」，
+  // 当成标题会存出「视频播放器.mp4」，毫无信息量。
+  '视频播放器', '播放器', '正在加载', '加载完成', '静音', '当前时间', '时长',
+  '媒体流类型', '全屏播放', 'player', 'video player', 'loading', 'mute', 'muted',
+  'play', 'pause', 'fullscreen', 'media stream type', 'duration'
 ];
 
 // 各来源的权重：越大越优先。DOM 侧会在此基础上按「离视频的远近」再微调。
 const TITLE_SCORE = {
   elementAttr: 100,  // <video> 自身的 title / aria-label / data-*
   heading: 90,       // 视频**之前**最近的标题元素（h1~h6）
+  // 视频附近的描述/正文文本（取首句）：社交站点（微博等）没有真正的标题元素，
+  // 视频的说明文字就在旁边。它比「class 带 name 的元素」更贴近视频本身
+  // （微博视频页那种其实是「下一个视频」的作者名），所以排在 classTitle 之上。
+  desc: 58,
+  // 「作者名 + 时间」这类署名栏里的短标题：真实站点实测微博博文页的 <h3> 是博主昵称，
+  // 不是视频标题，权重压到描述之下。
+  headingByline: 45,
   // 视频**之后**的标题元素：多半是别的区块的标题（真实站点实测：
   // Wikimedia 文件页播放器下方的 <h2>Captions</h2> 会被误当成视频名），
   // 因此权重压到 og:title / class 标题之下，只在实在没别的线索时才用。
   headingAfter: 42,
   metaOg: 78,        // og:title / twitter:title / <meta name="title">
-  containerAttr: 70, // 容器自身的 title / aria-label
-  classTitle: 65,    // class 名里带 title/name 的元素
+  // 容器自身的 title / aria-label：多数是 tooltip（「视频播放器」这类），权重压低
+  containerAttr: 50,
+  classTitle: 56,    // class 名里带 title/name 的元素
   docTitle: 30,      // 页面标题（剥掉站点后缀后）
   host: 5            // 域名（最终兜底）
 };
@@ -292,6 +305,53 @@ function collectSiteNames(opts) {
   return names;
 }
 
+// 相对时间（刚刚 / 3 分钟前 / 2 hours ago …）：出现在文字开头说明这是
+// 「发布于 xx」这类元数据，不是标题。
+const TITLE_REL_TIME_HEAD = /^(刚刚|刚才|今天|昨天|前天|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|ago\b|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago\b)/i;
+
+// 容器里任意位置出现相对时间 → 该容器是「署名/时间栏」的上下文
+const TITLE_REL_TIME_ANY = /(刚刚|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)\s+ago\b)/i;
+
+/**
+ * 文字是否以相对时间开头（是则属于「发布于 xx」这类元数据，不是标题）。
+ */
+function isRelativeTimeText(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return false;
+  return TITLE_REL_TIME_HEAD.test(t);
+}
+
+/**
+ * 文字里是否含相对时间（用于判断某个容器是不是「作者 + 时间」的署名栏）。
+ */
+function containsRelativeTime(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return false;
+  return TITLE_REL_TIME_ANY.test(t);
+}
+
+/**
+ * 从一段描述文字里取「像标题」的部分：优先首句，其次按逗号切，最多 max 字。
+ */
+function titleFromDescription(text, max) {
+  let t = normalizeTitleText(text);
+  if (!t) return '';
+  const lim = max || 40;
+  // 正文后面常跟着「作者名 + 链接」（真实站点实测微博视频页：
+  // 「小猫会用手探主人鼻息 http://t.cn/AXQODGCR 都是猫狗5」），链接之前的才是标题
+  const link = t.match(/^([^\s]{1,120}?)\s*(https?:\/\/|www\.)\S+/i);
+  if (link && link[1]) t = link[1].trim();
+  const sent = t.match(/^[\s\S]{0,200}?[。！？!?；;…]/);
+  if (sent) t = sent[0].replace(/[。！？!?；;…\s]+$/, '');
+  if (t.length > lim) {
+    // 贪婪匹配：取窗口内**最后一个**逗号/顿号，保留尽可能多的正文。
+    // （惰性匹配会取第一个逗号，「当你意识到，人生本来…」会被砍成「当你意识到」。）
+    const part = t.slice(0, lim).match(/^[\s\S]*[，,、]/);
+    t = (part ? part[0] : t.slice(0, lim)).replace(/[，,、\s]+$/, '');
+  }
+  return t.slice(0, lim);
+}
+
 /**
  * 从候选标题里挑出最适合当文件名的一个。
  * @param {Array<{text:string, source?:string, score?:number}>} candidates
@@ -368,6 +428,9 @@ module.exports = {
   stripSiteSuffix,
   isTitleBlockWord,
   pickSmartTitle,
+  isRelativeTimeText,
+  containsRelativeTime,
+  titleFromDescription,
   TITLE_TEXT_MAX,
   TITLE_MAX_LEN,
   TITLE_BLOCK_WORDS,

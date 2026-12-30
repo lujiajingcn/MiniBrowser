@@ -26,8 +26,15 @@ const { pathToFileURL } = require('node:url');
 
 const TARGET = process.argv.find((a) => /^https?:\/\//.test(a)) || '';
 const WANT_DOWNLOAD = process.argv.indexOf('--download') >= 0;
+// --profile：把**真实** MiniBrowser 配置里的 Cookie 复制到隔离的临时 userData。
+// 微博/B 站这类站点没有 Cookie 就是登录墙，视频元素根本不会加载，
+// 复制过来（只读复制，不动用户原配置）才能测到真实页面上的标题。
+const USE_PROFILE = process.argv.indexOf('--profile') >= 0;
+// --play：页面上视频是懒加载的（微博博文页的视频要点播放才有 src），自动点一下播放
+const WANT_PLAY = process.argv.indexOf('--play') >= 0;
 
-const TMP = path.join(__dirname, '.tmp-title-real');
+// 每次运行用独立子目录：多个实例并行时不会互相删掉对方的临时数据
+const TMP = path.join(__dirname, '.tmp-title-real-' + process.pid);
 const USER_DATA = path.join(TMP, 'userdata');
 const DL_DIR = path.join(TMP, 'downloads');
 const HOST_HTML = path.join(TMP, 'host.html');
@@ -39,12 +46,71 @@ try {
 fs.mkdirSync(USER_DATA, { recursive: true });
 fs.mkdirSync(DL_DIR, { recursive: true });
 // 必须在 app ready 之前改 userData，否则 settings-store 会读到用户真实设置
+if (USE_PROFILE) {
+  const srcProfile = process.env.MB_USER_DATA_DIR
+    ? path.resolve(process.env.MB_USER_DATA_DIR)
+    : path.join(app.getPath('appData'), 'MiniBrowser');
+  console.log('  [info] 从真实配置复制登录态：' + srcProfile);
+  const copied = copyProfileInto(srcProfile, USER_DATA);
+  console.log('  [info] 已复制：' + JSON.stringify(copied));
+}
 app.setPath('userData', USER_DATA);
+// 注意：settings.json 必须在复制之后写，否则会被真实配置里的同名文件盖掉
 fs.writeFileSync(
   path.join(USER_DATA, 'settings.json'),
   JSON.stringify({ downloadDir: DL_DIR }, null, 2),
   'utf8'
 );
+
+// 页面跳转（微博无 Cookie 时会跳登录页）会让 guest 的渲染帧被销毁，
+// Electron 内部会抛出 "Render frame was disposed" —— 诊断脚本里忽略即可。
+process.on('uncaughtException', (e) => {
+  console.log('  [info] 忽略未捕获异常：' + (e && e.message ? e.message : String(e)));
+});
+process.on('unhandledRejection', (e) => {
+  console.log('  [info] 忽略未处理拒绝：' + (e && e.message ? e.message : String(e)));
+});
+
+// 复制真实配置里跟登录态相关的部分（只读源文件，目标在临时目录里）
+function copyProfileInto(srcDir, dstDir) {
+  const copied = [];
+  const copyOne = (rel) => {
+    const s = path.join(srcDir, rel);
+    const d = path.join(dstDir, rel);
+    try {
+      if (!fs.existsSync(s) || !fs.statSync(s).isFile()) return;
+      fs.mkdirSync(path.dirname(d), { recursive: true });
+      try {
+        fs.copyFileSync(s, d);
+      } catch (e) {
+        // 文件被正在运行的实例占用时，copyFile 会失败：退回到自己读写
+        fs.writeFileSync(d, fs.readFileSync(s));
+      }
+      copied.push(rel);
+    } catch (e) {
+      console.log('  [info] 复制 ' + rel + ' 失败：' + (e && e.message));
+    }
+  };
+  const copyDir = (rel) => {
+    const s = path.join(srcDir, rel);
+    const d = path.join(dstDir, rel);
+    try {
+      if (!fs.existsSync(s)) return;
+      fs.mkdirSync(d, { recursive: true });
+      const names = fs.readdirSync(s);
+      for (let i = 0; i < names.length; i++) copyOne(path.join(rel, names[i]));
+    } catch (e) {
+      console.log('  [info] 复制目录 ' + rel + ' 失败：' + (e && e.message));
+    }
+  };
+  // Local State 里有 os_crypt.encrypted_key（DPAPI 保护，同一 Windows 账号可解密）
+  copyOne('Local State');
+  copyOne('Network/Cookies');
+  copyOne('Network/Cookies-journal');
+  copyOne('Network/Network Persistent State');
+  copyDir('Local Storage');
+  return copied;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = [];
@@ -149,7 +215,24 @@ async function main() {
     return;
   }
   const guest = guests[0];
-  guest.setAudioMuted(true);
+  try { guest.setAudioMuted(true); } catch (_) { /* 页面可能已跳转 */ }
+
+  // 自动点播放：懒加载的视频要点一下才会有 src（微博博文页就是这种）
+  async function tryPlay() {
+    if (!WANT_PLAY) return;
+    try {
+      await guest.executeJavaScript(
+        "(function(){try{" +
+        "var b=document.querySelectorAll('.vjs-big-play-button,.wbpv-big-play-button,.vjs-play-button,[class*=play-btn],[class*=btn-play]');" +
+        "for(var i=0;i<b.length;i++){try{b[i].click();}catch(e){}}" +
+        "var v=document.querySelectorAll('video');" +
+        "for(var j=0;j<v.length;j++){try{var p=v[j].play();if(p&&p.catch)p.catch(function(){});}catch(e){}}" +
+        "return 1;}catch(e){return 0;}})()"
+      );
+    } catch (e) {
+      /* 页面可能正在跳转 */
+    }
+  }
 
   console.log('  [info] 目标页面：' + TARGET);
   console.log('  [info] 等待页面上报视频（真实站点可能要十几秒）...');
@@ -158,6 +241,7 @@ async function main() {
   let entry = null;
   for (let i = 0; i < 90 && !entry; i++) {
     await sleep(1000);
+    if (i > 2) await tryPlay();
     const msgs = await readMsgs(win);
     const lists = msgs.filter((m) => m.channel === 'mb-videos-updated');
     for (const l of lists) {
@@ -175,31 +259,49 @@ async function main() {
     return;
   }
 
-  const signals = JSON.parse(await guest.executeJavaScript(PAGE_SIGNALS_JS));
+  // 先把上报内容打出来：即使页面随后跳转导致读不到页面信号，这次的核心结论也已经在手
+  console.log('  [info] 上报条目：' + JSON.stringify({
+    title: entry.title,
+    pageUrl: entry.pageUrl,
+    sources: (entry.sources || []).map((s) => ({ kind: s.kind, url: String(s.url || '').slice(0, 180) }))
+  }, null, 2));
+
+  // 页面可能随时跳转（微博无 Cookie 时会跳登录页），读信号要能容忍失败
+  let signals = null;
+  for (let attempt = 0; attempt < 6 && !signals; attempt++) {
+    try {
+      const g2 = webContents.getAllWebContents().filter((wc) => wc.getType() === 'webview')[0] || guest;
+      signals = JSON.parse(await g2.executeJavaScript(PAGE_SIGNALS_JS));
+    } catch (err) {
+      signals = null;
+      await sleep(1500);
+    }
+  }
+  if (!signals) console.log('  [info] 页面已跳转/销毁，读不到页面自身信号（信号类校验跳过）');
   const { safeBaseName } = require('./video-ffmpeg');
   const title = String(entry.title || '');
-  const oldTitle = signals.title || signals.host; // 旧行为：document.title || location.host
+  const oldTitle = (signals && (signals.title || signals.host)) || ''; // 旧行为：document.title || location.host
   const fileName = safeBaseName(title, 'video') + '.mp4';
 
-  console.log('  [info] 页面自身信号：' + JSON.stringify(signals, null, 2));
+  if (signals) console.log('  [info] 页面自身信号：' + JSON.stringify(signals, null, 2));
   console.log('  [info] 上报标题    ：' + JSON.stringify(title));
   console.log('  [info] 旧行为标题  ：' + JSON.stringify(oldTitle));
   console.log('  [info] 期望文件名  ：' + JSON.stringify(fileName));
 
   check('上报标题非空', !!title);
-  check('上报标题不是纯域名', title !== signals.host, title);
+  check('上报标题不是纯域名', !signals || title !== signals.host, title);
   check(
     '上报标题与旧行为（页面标题/域名）不同 —— 说明做了改进',
-    title !== oldTitle,
+    !oldTitle || title !== oldTitle,
     'title=' + JSON.stringify(title) + ' old=' + JSON.stringify(oldTitle)
   );
   // 最强的证据：标题等于页面里离视频最近的标题文字
-  if (signals.h1) {
+  if (signals && signals.h1) {
     const h1n = signals.h1.replace(/\s+/g, ' ').trim();
     check('上报标题与页面首个 h1 文字一致（取自视频周边文字）', h1n === title,
       'h1=' + JSON.stringify(h1n) + ' title=' + JSON.stringify(title));
   }
-  if (signals.ogTitle) {
+  if (signals && signals.ogTitle) {
     const ogN = signals.ogTitle.replace(/\s+/g, ' ').trim();
     const ogBare = ogN.replace(/[_\-–—|·]*\s*\S+\s*$/, '');
     check('标题至少包含 og:title 的主体文字', title.indexOf(ogBare.slice(0, 8)) === 0 || ogBare.indexOf(title) === 0,

@@ -758,5 +758,65 @@ eq('空候选且无兜底返回空串',
   det.pickSmartTitle([], { host: '', siteNames: [], fallback: '' }).text,
   '');
 
+// —— 微博实测场景（本轮修复）——
+// 独立视频页：播放器容器 title 是「视频播放器」，真正的标题是播放器旁边的文案；
+// 博文页：<h3> 是博主昵称（署名栏），正文首句才是视频的说明文字。
+console.log('[18] 微博场景（描述文案取标题 / 相对时间 / 署名栏降权）');
+
+// 相对时间：以相对时间开头的是「发布于 xx」这类元数据，不是标题
+ok('相对时间开头判为元数据', det.isRelativeTimeText('1分钟前 来自 华为Mate XT 非凡大师'));
+ok('「8分钟前 来自 …」也是元数据', det.isRelativeTimeText('8分钟前 来自 华为Mate XT 非凡大师'));
+ok('正常标题不是相对时间', !det.isRelativeTimeText('猫：烤肉什么时候上'));
+ok('正文首句不是相对时间', !det.isRelativeTimeText('当你意识到，人生本来就是由苦难'));
+ok('容器含相对时间', det.containsRelativeTime('价值缠绕 8分钟前 来自 华为Mate XT 非凡大师'));
+ok('普通文案不含相对时间', !det.containsRelativeTime('猫：烤肉什么时候上'));
+
+// 播放器 UI 文案没有区分度
+ok('播放器 UI 词被丢弃', det.isTitleBlockWord('视频播放器'));
+ok('播放器 UI 词（英文）被丢弃', det.isTitleBlockWord('video player'));
+
+// 描述文案取标题
+eq('正文首句取标题（贪婪逗号，不会砍成「当你意识到」）',
+  det.titleFromDescription(
+    '当你意识到，人生本来就是由苦难、误解和遗憾共同铸造的，你反而更容易乐观地活在这个世界上。悲观是清醒，乐观是选择。',
+    40),
+  '当你意识到，人生本来就是由苦难、误解和遗憾共同铸造的');
+eq('首句不超长时整句保留',
+  det.titleFromDescription('小猫会用手探主人鼻息。都是猫狗5', 40),
+  '小猫会用手探主人鼻息');
+eq('链接之前的文字才是标题',
+  det.titleFromDescription('小猫会用手探主人鼻息 http://t.cn/AXQODGCR 都是猫狗5', 40),
+  '小猫会用手探主人鼻息');
+eq('短描述原样返回',
+  det.titleFromDescription('猫：烤肉什么时候上', 40),
+  '猫：烤肉什么时候上');
+
+// 权重关系：描述文案 > class 标题 > 署名栏 > 容器属性
+ok('描述文案权重高于 class 标题', det.TITLE_SCORE.desc > det.TITLE_SCORE.classTitle, true);
+ok('描述文案权重高于署名栏', det.TITLE_SCORE.desc > det.TITLE_SCORE.headingByline, true);
+ok('容器属性权重低于描述文案', det.TITLE_SCORE.containerAttr < det.TITLE_SCORE.desc, true);
+ok('署名栏权重低于普通标题', det.TITLE_SCORE.headingByline < det.TITLE_SCORE.heading, true);
+
+// 微博独立视频页：真实候选集合下的择优
+eq('微博视频页取播放器旁边的文案',
+  det.pickSmartTitle([
+    { text: '视频播放器', source: 'containerAttr', score: det.TITLE_SCORE.containerAttr },
+    { text: '猫：烤肉什么时候上', source: 'desc', score: det.TITLE_SCORE.desc },
+    { text: '都是猫狗的微博视频 - @都是猫狗 的视频 - 视频 - 微博', source: 'docTitle', score: det.TITLE_SCORE.docTitle },
+    { text: 'weibo.com', source: 'host', score: det.TITLE_SCORE.host }
+  ], { host: 'weibo.com', siteNames: [], fallback: '都是猫狗的微博视频 - @都是猫狗 的视频 - 视频 - 微博' }).text,
+  '猫：烤肉什么时候上');
+
+// 微博博文页：署名栏昵称不能盖过正文文案
+eq('微博博文页取正文首句',
+  det.pickSmartTitle([
+    { text: '视频播放器', source: 'containerAttr', score: det.TITLE_SCORE.containerAttr },
+    { text: '价值缠绕', source: 'heading', score: det.TITLE_SCORE.headingByline },
+    { text: '当你意识到，人生本来就是由苦难、误解和遗憾共同铸造的', source: 'desc', score: det.TITLE_SCORE.desc },
+    { text: '微博', source: 'docTitle', score: det.TITLE_SCORE.docTitle }
+  ], { host: 'm.weibo.cn', siteNames: [], fallback: '微博' }).text,
+  '当你意识到，人生本来就是由苦难、误解和遗憾共同铸造的');
+
+
 console.log('\n==== RESULT: ' + pass + ' passed, ' + fail + ' failed ====');
 process.exit(fail === 0 ? 0 : 1);

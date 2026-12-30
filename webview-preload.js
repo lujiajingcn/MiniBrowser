@@ -166,20 +166,33 @@ const TITLE_BLOCK_WORDS = [
   '首页', '登录', '注册', '登入', '退出', '搜索', '更多', '视频', '下载', '上传',
   '播放', '暂停', '全屏', '弹幕', '评论', '点赞', '投币', '收藏', '分享', '举报',
   'home', 'login', 'sign in', 'sign up', 'register', 'logout', 'search', 'more',
-  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments'
+  'video', 'download', 'upload', 'play', 'pause', 'fullscreen', 'comments',
+  // 播放器控件 / UI 标签：真实站点实测，微博视频页的播放器容器 title 就是「视频播放器」，
+  // 当成标题会存出「视频播放器.mp4」，毫无信息量。
+  '视频播放器', '播放器', '正在加载', '加载完成', '静音', '当前时间', '时长',
+  '媒体流类型', '全屏播放', 'player', 'video player', 'loading', 'mute', 'muted',
+  'play', 'pause', 'fullscreen', 'media stream type', 'duration'
 ];
 
 // 各来源的权重：越大越优先。DOM 侧会在此基础上按「离视频的远近」再微调。
 const TITLE_SCORE = {
   elementAttr: 100,  // <video> 自身的 title / aria-label / data-*
   heading: 90,       // 视频**之前**最近的标题元素（h1~h6）
+  // 视频附近的描述/正文文本（取首句）：社交站点（微博等）没有真正的标题元素，
+  // 视频的说明文字就在旁边。它比「class 带 name 的元素」更贴近视频本身
+  // （微博视频页那种其实是「下一个视频」的作者名），所以排在 classTitle 之上。
+  desc: 58,
+  // 「作者名 + 时间」这类署名栏里的短标题：真实站点实测微博博文页的 <h3> 是博主昵称，
+  // 不是视频标题，权重压到描述之下。
+  headingByline: 45,
   // 视频**之后**的标题元素：多半是别的区块的标题（真实站点实测：
   // Wikimedia 文件页播放器下方的 <h2>Captions</h2> 会被误当成视频名），
   // 因此权重压到 og:title / class 标题之下，只在实在没别的线索时才用。
   headingAfter: 42,
   metaOg: 78,        // og:title / twitter:title / <meta name="title">
-  containerAttr: 70, // 容器自身的 title / aria-label
-  classTitle: 65,    // class 名里带 title/name 的元素
+  // 容器自身的 title / aria-label：多数是 tooltip（「视频播放器」这类），权重压低
+  containerAttr: 50,
+  classTitle: 56,    // class 名里带 title/name 的元素
   docTitle: 30,      // 页面标题（剥掉站点后缀后）
   host: 5            // 域名（最终兜底）
 };
@@ -301,6 +314,53 @@ function collectSiteNames(opts) {
   return names;
 }
 
+// 相对时间（刚刚 / 3 分钟前 / 2 hours ago …）：出现在文字开头说明这是
+// 「发布于 xx」这类元数据，不是标题。
+const TITLE_REL_TIME_HEAD = /^(刚刚|刚才|今天|昨天|前天|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|ago\b|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago\b)/i;
+
+// 容器里任意位置出现相对时间 → 该容器是「署名/时间栏」的上下文
+const TITLE_REL_TIME_ANY = /(刚刚|\d+\s*(秒|分钟|分|小时|天|周|个?月|年)前|just now|\d+\s*(seconds?|minutes?|mins?|hours?|hrs?|days?|weeks?)\s+ago\b)/i;
+
+/**
+ * 文字是否以相对时间开头（是则属于「发布于 xx」这类元数据，不是标题）。
+ */
+function isRelativeTimeText(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return false;
+  return TITLE_REL_TIME_HEAD.test(t);
+}
+
+/**
+ * 文字里是否含相对时间（用于判断某个容器是不是「作者 + 时间」的署名栏）。
+ */
+function containsRelativeTime(text) {
+  const t = normalizeTitleText(text);
+  if (!t) return false;
+  return TITLE_REL_TIME_ANY.test(t);
+}
+
+/**
+ * 从一段描述文字里取「像标题」的部分：优先首句，其次按逗号切，最多 max 字。
+ */
+function titleFromDescription(text, max) {
+  let t = normalizeTitleText(text);
+  if (!t) return '';
+  const lim = max || 40;
+  // 正文后面常跟着「作者名 + 链接」（真实站点实测微博视频页：
+  // 「小猫会用手探主人鼻息 http://t.cn/AXQODGCR 都是猫狗5」），链接之前的才是标题
+  const link = t.match(/^([^\s]{1,120}?)\s*(https?:\/\/|www\.)\S+/i);
+  if (link && link[1]) t = link[1].trim();
+  const sent = t.match(/^[\s\S]{0,200}?[。！？!?；;…]/);
+  if (sent) t = sent[0].replace(/[。！？!?；;…\s]+$/, '');
+  if (t.length > lim) {
+    // 贪婪匹配：取窗口内**最后一个**逗号/顿号，保留尽可能多的正文。
+    // （惰性匹配会取第一个逗号，「当你意识到，人生本来…」会被砍成「当你意识到」。）
+    const part = t.slice(0, lim).match(/^[\s\S]*[，,、]/);
+    t = (part ? part[0] : t.slice(0, lim)).replace(/[，,、\s]+$/, '');
+  }
+  return t.slice(0, lim);
+}
+
 /**
  * 从候选标题里挑出最适合当文件名的一个。
  * @param {Array<{text:string, source?:string, score?:number}>} candidates
@@ -363,7 +423,7 @@ function pickSmartTitle(candidates, opts) {
 }
 
 
-const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint, MIN_VIDEO_EDGE, normalizeTitleText, siteKeyFromHost, siteTextKeys, isSiteOnlyText, stripSiteSuffix, isTitleBlockWord, pickSmartTitle, TITLE_TEXT_MAX, TITLE_MAX_LEN, TITLE_BLOCK_WORDS, TITLE_SCORE };
+const det = { classifyVideoUrl, normalizeUrl, collectVideoSources, findVideoInPath, shouldAttachPageM3u8, pickVideoAtPoint, MIN_VIDEO_EDGE, normalizeTitleText, siteKeyFromHost, siteTextKeys, isSiteOnlyText, stripSiteSuffix, isTitleBlockWord, pickSmartTitle, isRelativeTimeText, containsRelativeTime, titleFromDescription, TITLE_TEXT_MAX, TITLE_MAX_LEN, TITLE_BLOCK_WORDS, TITLE_SCORE };
 // <<< END INLINED video-detect.js <<<
 // >>> BEGIN INLINED point-read-core.js (由 tools/inline-point-read.js 生成，请勿手改) >>>
 // 本段由 tools/inline-point-read.js 从 point-read-core.js 自动生成。
@@ -2172,6 +2232,74 @@ function attrTextOf(el, name) {
   }
 }
 
+// 元素的原始文字（不做时长剔除等清洗）：判断「是否以相对时间开头」必须用原文
+function rawTextOf(el) {
+  if (!el) return '';
+  try {
+    return det.normalizeTitleText(el.textContent || '');
+  } catch (_) {
+    return '';
+  }
+}
+
+// 元素父容器的文字（判断是否处于「作者 + 时间」的署名栏）
+function parentTextOf(el) {
+  if (!el) return '';
+  try {
+    const p = el.parentElement;
+    return p ? det.normalizeTitleText(p.textContent || '') : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+// 播放器自己的 UI 文字（控件、菜单、弹窗）永远不是标题：
+// 微博的 vjs-control-text / wbpv-menu-* 全是这类，抽出来是「播放视频」「当前时间」
+// 这种毫无信息量的东西。videoRoot = 播放器根元素（video 的父节点）。
+function isInsidePlayer(el, videoRoot) {
+  if (!el || !videoRoot) return false;
+  try {
+    return videoRoot.contains(el);
+  } catch (_) {
+    return false;
+  }
+}
+
+// 视频附近的描述/正文文本：社交站点（微博等）没有真正的标题元素，
+// 视频的说明文字就在播放器旁边。返回「像标题」的部分（首句，最多 40 字）。
+function descriptionCandidate(container, videoRoot) {
+  let nodes = null;
+  try {
+    nodes = container.querySelectorAll(
+      '[class*="desc"], [class*="caption"], [class*="summary"], [class*="intro"], [class*="abstract"], [class*="content"], [class*="text"]'
+    );
+  } catch (_) {
+    return '';
+  }
+  if (!nodes || !nodes.length) return '';
+  let best = '';
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (!n || n.nodeType !== 1) continue;
+    // 注意：这里**不能**排除播放器内部的元素 —— 微博视频页的文案就显示在
+    // 播放器浮层里。播放器的控件文字靠下面的 class 规则排除（control/menu/dialog…）。
+    let cls = '';
+    try {
+      cls = (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
+    } catch (_) {
+      cls = '';
+    }
+    // 排除播放器控件 / 按钮 / 图标等 UI 元素
+    // （微博的 vjs-control-text 就是这类，否则会抽出「正在加载 视频播放器。」）
+    if (/control|btn|button|label|icon|menu|toolbar|player|count|time|meta|tag|dialog|modal|tip|tooltip|hint|alert|toast/i.test(cls)) continue;
+    const t = rawTextOf(n);
+    const len = t.length;
+    if (len < 20 || len > 400) continue;
+    if (len > best.length) best = t;
+  }
+  return best ? det.titleFromDescription(best, 40) : '';
+}
+
 // 取元素文本并剔除噪声（<time> / 时长 / 徽标）
 function cleanTextOf(el, max) {
   if (!el) return '';
@@ -2244,7 +2372,7 @@ function nearestHeadingEl(container, videoEl) {
 }
 
 // 容器内 class 名带 title/name 的元素里的文字（取最内层那个）
-function classTitleText(container, videoEl) {
+function classTitleText(container, videoEl, videoRoot) {
   let nodes = null;
   try {
     nodes = container.querySelectorAll(
@@ -2257,6 +2385,16 @@ function classTitleText(container, videoEl) {
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
     if (!n || n.nodeType !== 1) continue;
+    if (isInsidePlayer(n, videoRoot)) continue;
+    let cls = '';
+    try {
+      cls = (typeof n.className === 'string' ? n.className : '') + ' ' + (n.id || '');
+    } catch (_) {
+      cls = '';
+    }
+    // 排除「下一个视频 / 推荐视频 / 相关推荐」这类**别的视频**的标题元素
+    // （真实站点实测微博视频页的 wbpv-next-video-name 是「下一个视频」的作者名）
+    if (/next|prev|recommend|related|others|similar|more/i.test(cls)) continue;
     try {
       if (videoEl && n.contains(videoEl)) continue; // 这个元素把视频包住了
     } catch (_) {
@@ -2325,6 +2463,8 @@ function videoTitleCandidates(videoEl) {
   // 深度上限 12：真实站点里 <h1> 往往在好几层之外
   // （Wikimedia 文件页：video → span → div#file → div#mw-content-text →
   //   div#bodyContent → div#content 才够到 h1），8 层不够。
+  // 播放器根元素：它内部的文字都是播放器 UI（控件、菜单、弹窗），不是标题
+  const videoRoot = videoEl.parentElement || null;
   let node = videoEl.parentElement;
   let depth = 1;
   while (node && depth <= 12) {
@@ -2340,19 +2480,38 @@ function videoTitleCandidates(videoEl) {
       }
       const h = nearestHeadingEl(node, videoEl);
       if (h) {
+        const raw = rawTextOf(h.el);
         const ht = cleanTextOf(h.el, 120);
-        if (ht) {
-          const base = h.relation === 'before' ? det.TITLE_SCORE.heading : det.TITLE_SCORE.headingAfter;
+        // 「1分钟前 来自 华为Mate XT 非凡大师」这类是发布元数据，不是标题 → 直接丢
+        if (ht && !det.isRelativeTimeText(raw)) {
+          let score;
+          if (h.relation === 'before') {
+            score = det.TITLE_SCORE.heading - depth * 3;
+            // 短标题 + 父容器里有相对时间 → 是「作者名 + 时间」的署名栏，不是视频名
+            // （真实站点实测：微博博文页的 <h3> 是博主昵称）
+            if (ht.length <= 6 && det.containsRelativeTime(parentTextOf(h.el))) {
+              score = det.TITLE_SCORE.headingByline;
+            }
+          } else {
+            score = det.TITLE_SCORE.headingAfter - depth * 2;
+          }
+          cands.push({ text: ht, source: 'heading', score: score });
+        }
+      }
+      // 描述/正文文本：社交站点的视频说明就在播放器旁边
+      if (depth <= 5) {
+        const dt = descriptionCandidate(node, videoRoot);
+        if (dt) {
           cands.push({
-            text: ht,
-            source: 'heading',
-            score: base - depth * (h.relation === 'before' ? 3 : 2)
+            text: dt,
+            source: 'desc',
+            score: det.TITLE_SCORE.desc - depth
           });
         }
       }
       // class 带 title/name 的元素：只看最近两层，避免抓到页面别处的标题
       if (depth <= 3) {
-        const ct = classTitleText(node, videoEl);
+        const ct = classTitleText(node, videoEl, videoRoot);
         if (ct) {
           cands.push({
             text: ct,
