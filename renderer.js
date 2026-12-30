@@ -541,6 +541,10 @@ function setActiveTab(id) {
   else runFind(true);
   // 擦除模式下切标签：把橡皮擦应用到新标签的页面，否则切过去就没反应
   if (eraserActive) applyEraser(t.webview, true);
+  // 新增能力（整页翻译的场景限制）需要在切换标签时刷新按钮可用态。
+  try {
+    if (typeof window.__mbOnTabActivated === 'function') window.__mbOnTabActivated(t);
+  } catch (_) { /* 新增能力的通知失败不影响标签切换 */ }
   saveTabs();
 }
 

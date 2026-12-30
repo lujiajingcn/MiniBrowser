@@ -995,6 +995,19 @@ html.mb-reader-on > body { display: none !important; }
   let state = { on: false, root: null, scroll: null, scrollPos: null };
   let keyHandler = null;
 
+  /**
+   * 把阅读模式的开/关状态告诉宿主：工具栏按钮的高亮与面板文案要跟着真实状态走。
+   * 退出可能由页面内的「退出阅读」按钮或 Esc 触发，宿主并不知情，之前表现为按钮一直亮着。
+   * 这里在主世界派发事件，由 webview-preload 监听后转成 sendToHost（与 mb-pdf-* 同一套形态）。
+   * Node 下没有 dispatchEvent，直接跳过；派发失败也绝不能影响阅读模式本身。
+   */
+  function notifyHost(on) {
+    try {
+      if (!win || typeof win.dispatchEvent !== 'function' || typeof win.CustomEvent !== 'function') return;
+      win.dispatchEvent(new win.CustomEvent('mb-reader-state', { detail: { on: !!on } }));
+    } catch (_) { /* 通知宿主失败不影响阅读模式本身 */ }
+  }
+
   /** 取当前文档：Node 下没有 document，返回 null，浏览器入口据此返回 ok:false */
   function getDoc() {
     try {
@@ -1114,10 +1127,12 @@ html.mb-reader-on > body { display: none !important; }
     keyHandler = null;
 
     const staleIds = [ROOT_ID, STYLE_ID];
+    let removedStale = false; // 脚本被重复注入时，旧闭包留下的视图也要算「曾经开着」
     for (let i = 0; i < staleIds.length; i++) {
       let n = null;
       try { n = typeof d.getElementById === 'function' ? d.getElementById(staleIds[i]) : null; } catch (_) { n = null; }
       if (n && n.parentNode) {
+        removedStale = true;
         try { n.parentNode.removeChild(n); } catch (_) { /* ignore */ }
       }
     }
@@ -1134,6 +1149,8 @@ html.mb-reader-on > body { display: none !important; }
     state.scroll = null;
     state.scrollPos = null;
     if (wasOn) restoreScroll(d, pos);
+    // 视图确实存在过才通知：宿主据此取消按钮选中态（页面内退出 / Esc / 重复注入清理都走这里）
+    if (wasOn || removedStale) notifyHost(false);
   }
 
   function focusQuietly(el) {
@@ -1203,6 +1220,7 @@ html.mb-reader-on > body { display: none !important; }
       state.scrollPos = scrollPos;
 
       focusQuietly(parts.scroll);
+      notifyHost(true);
       return { ok: true, title: article.title, textLength: textLength };
     } catch (e) {
       try { teardown(); } catch (_) { /* ignore */ }

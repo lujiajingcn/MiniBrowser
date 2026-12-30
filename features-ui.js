@@ -107,6 +107,8 @@
       '.mb-feat-btn{display:inline-flex;align-items:center;justify-content:center;background:transparent;border:0;cursor:pointer;padding:4px;border-radius:6px;color:inherit}',
       '.mb-feat-btn:hover{background:var(--toolbar-hover,rgba(127,127,127,.15))}',
       '.mb-feat-btn.active{background:var(--toolbar-active,rgba(127,127,127,.28))}',
+      '.mb-feat-btn.mb-off{opacity:.38;cursor:not-allowed}',
+      '.mb-feat-btn.mb-off:hover{background:transparent}',
       '.mb-feat-btn svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}',
       '#' + PANEL_ID + '{position:fixed;right:14px;top:92px;width:440px;max-width:calc(100vw - 28px);max-height:78vh;display:flex;flex-direction:column;background:#fff;border:1px solid #d0d7de;border-radius:10px;box-shadow:0 10px 32px rgba(0,0,0,.24);z-index:10020;font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328;-webkit-app-region:no-drag}',
       '#' + PANEL_ID + '.hidden{display:none}',
@@ -214,6 +216,7 @@
     if (!host || document.getElementById('mb-feat-hub')) return;
     host.appendChild(makeBtn('mb-feat-reader', '阅读模式', 'reader', function () { toggleReader(); }));
     host.appendChild(makeBtn('mb-feat-translate', '整页翻译', 'translate', function () { translatePage(); }));
+    updateTranslateAvailability();
     host.appendChild(makeBtn('mb-feat-readlater', '加入稍后读', 'readlater', function () { addCurrentToReadingList(); }));
     host.appendChild(makeBtn('mb-feat-hub', '更多功能', 'hub', function () { togglePanel(); }));
   }
@@ -227,6 +230,7 @@
     { id: 'privacy', label: '隐私与拦截' },
     { id: 'hibernate', label: '标签休眠' },
     { id: 'userscript', label: '用户脚本' },
+    { id: 'sitetools', label: '站点功能' },
     { id: 'password', label: '密码' },
     { id: 'video', label: '视频' }
   ];
@@ -446,12 +450,64 @@
       hostToast('阅读模式不可用：' + errText(e));
     }
     updateToolbarState();
+    refreshIfOpen('page'); // 面板里的按钮文案要跟着变（阅读模式 ⇄ 退出阅读模式）
+  }
+
+  // ------------------------------------------------------------ 整页翻译的场景限制
+  // 整页翻译靠「改写页面真实文本节点」生效，只有正文确实在主文档 DOM 里的页面才支持：
+  //  - 自带 PDF 阅读器（mb-view://pdf/）：正文画在 canvas 上，文本层是 transparent 的选择层，
+  //    改写后一个字都看不见，还会打乱标注的字符偏移；
+  //  - file:// 纯文本 / 代码页：Chromium 内建渲染成单个 <pre> 文本节点，配合 4000 字符截断
+  //    只能翻到开头一段，却提示「已翻译 1 段文字」，属于误导；
+  //  - 其他非内容协议（about: / data: 等）：没有可翻译的正文。
+  const FILE_TEXT_EXT_RE = /\.(txt|text|md|markdown|json|jsonl|ndjson|xml|log|yaml|yml|toml|ini|conf|cfg|env|properties|sql|rst|tex|srt|vtt|css|js|mjs|cjs|jsx|tsx|ts|py|sh|c|cpp|h|hpp|java|go|rs|kt|php|rb|lua|tsv|csv|rtf)$/i;
+
+  function translateSupport(tab) {
+    if (!tab || !tab.webview) return { ok: false, reason: '没有可翻译的页面' };
+    let url = '';
+    try { url = String(tabUrl(tab) || ''); } catch (_) { url = ''; }
+    if (/^mb-view:\/\/pdf\//i.test(url)) {
+      return { ok: false, reason: 'PDF 阅读器不支持整页翻译：正文画在画布上，译文不会显示，还会打乱标注位置；请改用划词翻译或智能体侧边栏。' };
+    }
+    if (/^file:\/\//i.test(url)) {
+      let path = url.split(/[?#]/)[0];
+      try { path = decodeURIComponent(path); } catch (_) { /* 非法编码时按原串判断 */ }
+      if (/\.pdf$/i.test(path)) {
+        return { ok: false, reason: 'PDF 不支持整页翻译：正文不在页面文本节点里，译文不会显示；请改用划词翻译或智能体侧边栏。' };
+      }
+      if (FILE_TEXT_EXT_RE.test(path)) {
+        return { ok: false, reason: '纯文本 / 代码页不支持整页翻译：整篇通常只有一个文本节点，只会翻到开头一段；请改用划词翻译。' };
+      }
+    }
+    if (!/^(https?:|file:|mb-view:)/i.test(url)) {
+      return { ok: false, reason: '当前页面不支持整页翻译。' };
+    }
+    return { ok: true, reason: '' };
+  }
+
+  /** 工具栏「整页翻译」按钮的可用态：不支持的页面上置灰，悬停说明原因（点击仍会给出原因）。 */
+  function updateTranslateAvailability() {
+    const b = document.getElementById('mb-feat-translate');
+    if (!b) return;
+    const sup = translateSupport(hostActiveTab());
+    b.classList.toggle('mb-off', !sup.ok);
+    b.setAttribute('aria-disabled', sup.ok ? 'false' : 'true');
+    b.title = sup.ok ? '整页翻译' : '整页翻译（当前页面不支持）';
+    b.setAttribute('aria-label', b.title);
   }
 
   // ------------------------------------------------------------ 整页翻译 / 摘要
   async function translatePage() {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return hostToast('没有可翻译的页面');
+    // 场景限制：只在译文能真正显示出来的页面开放（判定见 translateSupport）。
+    const sup = translateSupport(tab);
+    if (!sup.ok) {
+      state.translateNote = sup.reason;
+      hostToast(sup.reason);
+      refreshIfOpen('page');
+      return;
+    }
     if (state.translating) return hostToast('正在翻译…');
     state.translating = true;
     state.translateNote = '正在收集页面文字…';
@@ -881,11 +937,30 @@
   }
 
   // ------------------------------------------------------------ guest 通道
+  // 页面内（退出按钮 / Esc）改变阅读模式状态时，主世界派发的 mb-reader-state 会经
+  // webview-preload 回传到这里：按钮高亮与面板文案必须跟着真实状态走，不能只认宿主自己发起的切换。
+  function onReaderState(tab, payload) {
+    try {
+      if (!tab || tab.id !== hostActiveId()) return; // 后台标签的状态不该改当前按钮
+      state.readerOn = !!(payload && payload.on);
+      updateToolbarState();
+      refreshIfOpen('page');
+    } catch (_) { /* 状态同步失败不影响页面 */ }
+  }
+
   window.__mbOnGuestMessage = function (tab, channel, payload) {
     try {
       if (channel === 'mb-gesture') onGesture(tab, payload);
       else if (channel === 'mb-subtitles-found') onSubtitles(tab, payload);
       else if (channel === 'mb-login-form-detected') onLoginForm(tab, payload);
+      else if (channel === 'mb-reader-state') onReaderState(tab, payload);
+      else if (channel === 'mb-page-pointer-down') {
+        // 网页内容区在独立的 guest 进程里，左键点击不会冒泡到宿主 document，
+        // 上面那个 document mousedown 监听器收不到，面板就关不掉。
+        // webview-preload 每次左键 mousedown 都会转发这个通道（右键不发），借此收起面板；
+        // 面板与「更多功能」按钮都是宿主 DOM，点它们不会走到这里，不会被误关。
+        if (state.open) closePanel();
+      }
     } catch (_) { /* 新增能力出错不能影响既有功能 */ }
   };
 
@@ -896,8 +971,14 @@
         state.readerOn = false;
         updateToolbarState();
       }
+      updateTranslateAvailability();
       injectUserscripts(tab);
     } catch (_) { /* ignore */ }
+  };
+
+  // 切换标签时刷新「整页翻译」的可用态（renderer.js 的 setActiveTab 会调用）。
+  window.__mbOnTabActivated = function () {
+    try { updateTranslateAvailability(); } catch (_) { /* ignore */ }
   };
 
   // ------------------------------------------------------------ 动作表
@@ -1237,6 +1318,7 @@
   const SECTION_RENDERERS = {
     page: function (body) {
       const o = readerOpts();
+      const sup = translateSupport(hostActiveTab());
       body.innerHTML =
         '<h4>当前页面</h4>' +
         '<div class="mb-row">' +
@@ -1245,11 +1327,12 @@
         '<button class="mb-b" data-act="reader">' + (state.readerOn ? '退出阅读模式' : '阅读模式') + '</button>' +
         '</div>' +
         '<div class="mb-row">' +
-        '<button class="mb-b primary" data-act="translate"' + (state.translating ? ' disabled' : '') + '>整页翻译</button>' +
+        '<button class="mb-b primary" data-act="translate"' + (state.translating || !sup.ok ? ' disabled' : '') + '>整页翻译</button>' +
         '<button class="mb-b" data-act="restoreText">还原原文</button>' +
         '<button class="mb-b" data-act="summarize"' + (state.summarizing ? ' disabled' : '') + '>整页摘要</button>' +
         '</div>' +
         '<div class="mb-note">翻译与摘要复用侧边栏智能体的模型通道，需要先配置好模型；打印与导出 PDF 会先弹系统对话框。</div>' +
+        (sup.ok ? '' : '<div class="mb-warn">' + esc(sup.reason) + '</div>') +
         (state.translateNote ? '<div class="mb-note">' + esc(state.translateNote) + '</div>' : '') +
         (state.summaryNote ? '<div class="mb-note">' + esc(state.summaryNote) + '</div>' : '') +
         (state.summary ? '<div class="mb-out">' + esc(state.summary) + '</div>' : '') +
@@ -1271,6 +1354,17 @@
         }).join('') +
         '</select>' +
         '</div>';
+    },
+
+    sitetools: function (body) {
+      // 管理面板由 site-tools-panel.js 提供（依赖 site-tools-ui.js 暴露的 window.__mbSiteTools）。
+      if (typeof window.__mbSiteToolsRender === 'function') {
+        try { window.__mbSiteToolsRender(body); return; } catch (err) {
+          body.innerHTML = '<div class="mb-warn">站点功能面板出错：' + esc(errText(err)) + '</div>';
+          return;
+        }
+      }
+      body.innerHTML = '<div class="mb-empty">站点功能模块没有加载（site-tools-panel.js）</div>';
     },
 
     readlater: function (body) {

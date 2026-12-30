@@ -2723,6 +2723,36 @@ function onKeyDown(e) {
   }
 }
 
+// ---------- 阅读模式状态回传（主世界 → 宿主）----------
+// reader-mode.js 注入在页面主世界，退出可能由页面里的「退出阅读」按钮或 Esc 触发，
+// 宿主完全不知情，工具栏的「阅读模式」按钮会一直停在选中态。
+// 这里监听主世界派发的 mb-reader-state，再 sendToHost 转出去（与 mb-pdf-* 同一套形态）。
+try {
+  window.addEventListener('mb-reader-state', function (e) {
+    try {
+      const on = !!(e && e.detail && e.detail.on);
+      ipcRenderer.sendToHost('mb-reader-state', { on: on });
+    } catch (_) { /* ignore */ }
+  });
+} catch (_) { /* 监听注册失败不影响页面 */ }
+
+// ---------- 站点专属功能：勾选状态回传（主世界 → 宿主）----------
+// site-tools-ui.js 的页面内引擎在用户勾选/取消时派发 mb-site-tool，
+// 宿主悬浮工具栏的「已选 N 条」必须立刻跟着变，不能等宿主的轮询。
+// 同一页面可能有多个功能实例，所以要带上 featureId；这里只转发计数，不带任何页面内容。
+try {
+  window.addEventListener('mb-site-tool', function (e) {
+    try {
+      const d = (e && e.detail) || {};
+      ipcRenderer.sendToHost('mb-site-tool', {
+        featureId: String(d.featureId || ''),
+        selected: Number(d.selected) || 0,
+        total: Number(d.total) || 0
+      });
+    } catch (_) { /* ignore */ }
+  });
+} catch (_) { /* 监听注册失败不影响页面 */ }
+
 // ---------- 视频探测 + 下载（页面内可播放视频 → 下载为 MP4）----------
 // 右键点击 <video> 或在工具栏点「下载视频」时，把检测到的视频源（直链 / HLS 的 .m3u8）
 // 上报给外壳，由主进程决定下载方式。

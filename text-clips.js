@@ -274,6 +274,8 @@ function setupTextClips() {
   require('./dictionary').setupDictionary();
   // 个人知识库（汇聚文字收藏 + 标注）同理，聚在这里注册。
   require('./knowledge-base').setupKnowledgeBase();
+  // 站点专属功能（注册表存取 + 通用保存）同理，聚在这里注册，避免碰 main.js。
+  require('./site-tools').setupSiteTools();
 }
 
 module.exports = {

@@ -509,7 +509,9 @@
     sendToolbarCmd('zoom', { percent: actualAppPct });
   }
 
-  window.addEventListener('resize', () => onViewportMaybeChanged());
+  // 页面缩放会改布局视口 → resize 必到；顺带按新像素倍率重画（onViewportMaybeChanged 在非
+  // 「适应宽度」模式下会直接 return，所以 DPR 兜底必须独立挂）。
+  window.addEventListener('resize', () => { onViewportMaybeChanged(); noteDprChange(); });
   if (typeof ResizeObserver === 'function') {
     try {
       const ro = new ResizeObserver(() => onViewportMaybeChanged());
@@ -594,6 +596,8 @@
       if (!matchedFit) setFitMode(false);
     }
     setToolbarZoom(pct);
+    // 宿主缩放落地后像素倍率可能已变：立刻让可见页按新倍率重画。
+    noteDprChange();
     if (fitMode && matchedFit) {
       // 宿主缩放落地后，以此刻真实的 clientWidth 一步校正布局 scale（不靠
       // 预测取整）；在同一个事件里完成，避免 160ms 后再补一次可见微调。
@@ -663,6 +667,64 @@
     return true;
   }
 
+  // ---------------- 画布像素倍率（DPR）----------------
+  // 宿主用 webview.setZoomLevel() 放大页面时，Chromium 会同步改 guest 的 devicePixelRatio；
+  // canvas 位图必须按新倍率重画，否则旧位图被浏览器硬拉伸 → 文字发虚。
+  // 上限从 2.5 提到 4：宿主缩放可到 500%，2.5 会让 300% 以上的页面边缘发虚。
+  const MAX_CANVAS_DPR = 4;
+  const MAX_CANVAS_SIDE = 16000;   // Chromium 单边上限约 16384，留余量
+  const MAX_CANVAS_PIXELS = 24e6;  // 单页位图上限（约 96 MB RGBA），超出按比例降倍率
+
+  /** 当前目标像素倍率（不含单页尺寸保护；保护在 canvasDprFor 里按 viewport 算）。 */
+  function deviceDpr() {
+    const raw = Number(window.devicePixelRatio) || 1;
+    return Math.min(MAX_CANVAS_DPR, Math.max(1, raw));
+  }
+
+  /** 按页面实际尺寸夹一次：单边与总像素都不得超限，否则超大页的 canvas 会整页空白。 */
+  function canvasDprFor(viewport) {
+    let dpr = deviceDpr();
+    const w = viewport ? Number(viewport.width) || 0 : 0;
+    const h = viewport ? Number(viewport.height) || 0 : 0;
+    if (w > 0 && h > 0) {
+      const bySide = Math.min(MAX_CANVAS_SIDE / w, MAX_CANVAS_SIDE / h);
+      const byArea = Math.sqrt(MAX_CANVAS_PIXELS / (w * h));
+      dpr = Math.min(dpr, bySide, byArea);
+      if (!(dpr >= 0.5)) dpr = 0.5; // 极端大页宁可降倍率，也不要整页空白
+    }
+    return dpr;
+  }
+
+  /** 该页位图是否已过期：布局 scale 或像素倍率变了都要重画。 */
+  function isStale(entry) {
+    if (!entry || !entry.rendered) return true;
+    return entry.renderedScale !== scale || entry.renderedDpr !== deviceDpr();
+  }
+
+  /** 像素倍率变化 → 立刻让可见页重画（真正判据在 isStale，未变化的页不会重绘）。 */
+  function noteDprChange() {
+    scheduleCanvasRerender(0);
+  }
+
+  /** matchMedia 监听 DPR 变化：每次变化后按新倍率重新挂监听（老浏览器退到 addListener）。 */
+  let dprMql = null;
+  let dprMqlHandler = null;
+  function watchDpr() {
+    try {
+      if (dprMql && dprMqlHandler) {
+        if (typeof dprMql.removeEventListener === 'function') dprMql.removeEventListener('change', dprMqlHandler);
+        else if (typeof dprMql.removeListener === 'function') dprMql.removeListener(dprMqlHandler);
+      }
+      dprMql = window.matchMedia('(resolution: ' + (Number(window.devicePixelRatio) || 1) + 'dppx)');
+      dprMqlHandler = function () { noteDprChange(); watchDpr(); };
+      if (typeof dprMql.addEventListener === 'function') dprMql.addEventListener('change', dprMqlHandler);
+      else if (typeof dprMql.addListener === 'function') dprMql.addListener(dprMqlHandler);
+    } catch (_) { /* 不支持 matchMedia 时靠 resize / 缩放事件兜底 */ }
+  }
+  // 必须放在 dprMql / dprMqlHandler 这两个 let 声明之后调用：提前调用会踩暂时性死区，
+  // 在 IIFE 顶层抛错会让整个阅读器脚本中断。
+  watchDpr();
+
   /**
    * 可见页重绘统一入口：尾随 debounce + 单次 rAF。
    * 连续缩放/适应宽度切换只在最后一次事件后调度一次；rAF 回调里按当时最新
@@ -678,7 +740,7 @@
         canvasRerenderRaf = 0;
         if (!pdfDoc) return;
         for (const p of pages) {
-          if (p.visible && (!p.rendered || p.renderedScale !== scale)) renderCanvas(p);
+          if (p.visible && isStale(p)) renderCanvas(p);
         }
       });
     }, delay == null ? 180 : delay);
@@ -707,6 +769,7 @@
     }
     entry.rendered = false;
     entry.renderedScale = 0;
+    entry.renderedDpr = 0;
   }
 
   /**
@@ -736,13 +799,13 @@
   async function renderCanvas(entry) {
     if (!entry || !pdfDoc) return;
     if (entry.renderBusy) {
-      if (entry.rendered && entry.renderedScale === scale) return;
+      if (!isStale(entry)) return;
       entry.renderDirty = true;
-      // 正在跑的是旧 scale 的任务：立刻取消让位给新 scale（getPage 等待也一并作废）
-      if (entry.renderingScale !== scale) abortCanvasRender(entry);
+      // 正在跑的是旧 scale / 旧倍率的任务：立刻取消让位（getPage 等待也一并作废）
+      if (entry.renderingScale !== scale || entry.renderingDpr !== deviceDpr()) abortCanvasRender(entry);
       return;
     }
-    if (entry.rendered && entry.renderedScale === scale) return;
+    if (!isStale(entry)) return;
     if (!entry.visible) return;
     entry.renderBusy = true;
     entry.renderDirty = false;
@@ -750,16 +813,19 @@
       while (pdfDoc && entry.visible) {
         entry.renderDirty = false;
         const renderScale = scale;
-        if (entry.rendered && entry.renderedScale === renderScale) break;
+        const renderDpr = deviceDpr();
+        if (!isStale(entry)) break;
         const gen = (entry.renderGen || 0) + 1;
         entry.renderGen = gen;
         entry.renderingScale = renderScale;
+        entry.renderingDpr = renderDpr;
         let ok = false;
         try {
           const page = await pdfDoc.getPage(entry.number);
           if (gen !== entry.renderGen) continue; // 等待期间被取消：按最新状态重来
           const viewport = page.getViewport({ scale: renderScale });
-          const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+          // 倍率按当前 viewport 再夹一次上限（单边 / 总像素），避免超大页把 canvas 撑成空白
+          const dpr = canvasDprFor(viewport);
           const canvas = entry.canvas;
           canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
           canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
@@ -777,6 +843,7 @@
           if (gen !== entry.renderGen) continue; // 期间被取消/抢占，结果作废
           entry.rendered = true;
           entry.renderedScale = renderScale;
+          entry.renderedDpr = renderDpr;
           ok = true;
         } catch (_) {
           /* 单页渲染失败（含被 cancel 拒绝）不影响其它页 */
@@ -784,6 +851,7 @@
             entry.renderTask = null;
             entry.rendered = false;
             entry.renderedScale = 0;
+            entry.renderedDpr = 0;
           }
         }
         if (!ok) break;
@@ -792,14 +860,16 @@
     } finally {
       entry.renderBusy = false;
       entry.renderingScale = 0;
+      entry.renderingDpr = 0;
       entry.renderTask = null;
       if (!entry.visible) {
         // 渲染期间已滚出视口：本次结果没人看得到，直接释放像素缓冲
         entry.rendered = false;
         entry.renderedScale = 0;
+        entry.renderedDpr = 0;
         entry.renderDirty = false;
         clearCanvasPixels(entry);
-      } else if (entry.renderDirty && (!entry.rendered || entry.renderedScale !== scale)) {
+      } else if (entry.renderDirty && isStale(entry)) {
         // 循环结束后又来了新请求：经同一 debounce 入口补一次（不递归调用自身）
         entry.renderDirty = false;
         scheduleCanvasRerender(0);
@@ -1109,7 +1179,7 @@
           number: i + 1, el, canvas, textLayer,
           baseWidth: baseViewport.width, baseHeight: baseViewport.height,
           styleW: w0, styleH: h0,
-          rendered: false, renderedScale: 0, renderingScale: 0,
+          rendered: false, renderedScale: 0, renderedDpr: 0, renderingScale: 0, renderingDpr: 0,
           renderBusy: false, renderTask: null, renderGen: 0, renderDirty: false,
           visible: false, farAway: false, textBuilt: false
         });

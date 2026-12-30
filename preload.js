@@ -218,6 +218,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-read', filePath),
   revealTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-reveal', filePath),
   deleteTextClip: (filePath) => ipcRenderer.invoke('mb-text-clip-delete', filePath),
+  // 站点专属功能：注册表（站点 → 功能列表）由主进程 site-tools.js 存取与校验；
+  // 运行时按当前页面地址向主进程要「这个页面该生效哪些功能」，保存的 JSON 落在程序同级 <dirName>/。
+  siteToolsGet: () => ipcRenderer.invoke('mb-site-tools-get'),
+  siteToolsSave: (doc) => ipcRenderer.invoke('mb-site-tools-save', doc),
+  siteToolsReset: (siteId) => ipcRenderer.invoke('mb-site-tools-reset', siteId),
+  siteToolsForUrl: (url) => ipcRenderer.invoke('mb-site-tools-for-url', url),
+  siteToolsSaveItems: (payload) => ipcRenderer.invoke('mb-site-tools-save-items', payload),
+  siteToolsDir: (dirName) => ipcRenderer.invoke('mb-site-tools-dir', dirName),
   // 个人知识库：统一检索 TextClips + Annotations，支持标签/个人笔记
   kbList: (params) => ipcRenderer.invoke('mb-kb-list', params),
   kbGet: (id) => ipcRenderer.invoke('mb-kb-get', id),
@@ -526,3 +534,9 @@ injectUiScript('mb-gesture-core-script', 'gesture-core.js');
 // 鼠标手势、无痕窗口、广告拦截、标签休眠、用户脚本、密码、字幕与批量下载。
 // 必须最后注入 —— 它依赖 renderer.js 的全局（tabs / createTab / closeTab 等）。
 injectUiScript('mb-features-ui-script', 'features-ui.js');
+// 站点专属功能：运行时 + 管理面板，都必须在 features-ui 之后注入 ——
+// 运行时要在 features-ui 注册的 window.__mbOnGuestMessage / __mbOnGuestReady /
+// __mbOnTabActivated 外面再包一层（保留原有能力，只追加自己的通道处理）；
+// 管理面板依赖运行时暴露的 window.__mbSiteTools，所以排在运行时之后。
+injectUiScript('mb-site-tools-ui-script', 'site-tools-ui.js');
+injectUiScript('mb-site-tools-panel-script', 'site-tools-panel.js');
