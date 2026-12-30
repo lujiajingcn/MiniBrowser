@@ -5,21 +5,34 @@
 <title>站点工具面板诊断</title>
 </head>
 <body>
+<div id="cards">
+  <div class="card" data-id="A1"><p>第一条</p></div>
+  <div class="card" data-id="A2"><p>第二条</p></div>
+  <div class="card" data-id="A3"><p>第三条</p></div>
+</div>
+<div id="wcards">
+  <div class="wcard" data-id="W1"><p>微博一</p></div>
+  <div class="wcard" data-id="W2"><p>微博二</p></div>
+</div>
 <script>
 (function () {
   window.FAKE_NO_INSTANCE = false;
+  window.SAVED = {};
 
-  function feature(id, title, accent) {
+  function feature(id, title, accent, selector) {
     return {
       featureId: id,
       type: 'pick-save',
       name: title,
       config: {
-        cardSelector: '.card',
+        cardSelector: selector,
+        idField: 'id',
+        label: '选中这一条',
         toolbarTitle: title,
         accent: accent,
         saveLabel: '保存为 JSON',
-        dirName: 'Clips'
+        dirName: 'Clips',
+        fields: [{ key: 'id', label: 'id', selector: '', take: 'attr:data-id' }]
       }
     };
   }
@@ -28,25 +41,76 @@
     siteToolsGet: function () { return Promise.resolve({ ok: true, doc: { sites: [] } }); },
     siteToolsForUrl: function (url) {
       var feats = [];
-      if (url.indexOf('zhihu.com/question/') >= 0) feats.push(feature('zhihu-answers', '知乎 · 选中回答', '#0969da'));
-      else if (url.indexOf('weibo.com') >= 0) feats.push(feature('weibo-posts', '微博 · 选中微博', '#f5222d'));
+      if (url.indexOf('zhihu.com/question/') >= 0) feats.push(feature('zhihu-answers', '知乎 · 选中回答', '#0969da', '.card'));
+      else if (url.indexOf('weibo.com') >= 0) feats.push(feature('weibo-posts', '微博 · 选中微博', '#f5222d', '.wcard'));
       return Promise.resolve({ ok: true, features: feats });
     },
-    siteToolsSaveItems: function () { return Promise.resolve({ ok: true, count: 0 }); },
+    siteToolsSavedIds: function (featureId) {
+      var ids = Object.keys(window.SAVED).filter(function (k) {
+        return featureId === 'zhihu-answers' ? k.indexOf('A') === 0 : k.indexOf('W') === 0;
+      });
+      return Promise.resolve({ ok: true, ids: ids });
+    },
+    siteToolsSaveItems: function (payload) {
+      var items = payload.items || [];
+      var ids = payload.ids || [];
+      var out = [];
+      var written = [];
+      var skipped = 0;
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        var key = it.id || ids[i] || '';
+        if (window.SAVED[key]) { skipped++; continue; }
+        window.SAVED[key] = true;
+        out.push(it);
+        written.push(ids[i] || key);
+      }
+      if (!out.length) {
+        return Promise.resolve({ ok: false, skipped: skipped, error: '这 ' + skipped + ' 条已经保存过了' });
+      }
+      return Promise.resolve({ ok: true, count: out.length, skipped: skipped, savedIds: written, name: 'diag-test.json' });
+    },
     siteToolsDir: function () { return Promise.resolve({ ok: true }); }
   };
+
+  function fidOf(code) {
+    var q = code.indexOf('"');
+    if (q < 0) return '';
+    var q2 = code.indexOf('"', q + 1);
+    if (q2 < 0) return '';
+    return code.slice(q + 1, q2);
+  }
 
   function fakeWebview(url, total) {
     return {
       getURL: function () { return url; },
       executeJavaScript: function (code) {
-        var isPoll = code.indexOf('.poll()') >= 0;
-        var isSetAll = code.indexOf('setAll(') >= 0;
-        if (isPoll || isSetAll) {
-          if (window.FAKE_NO_INSTANCE) return Promise.resolve(null);
-          return Promise.resolve({ ok: true, selected: 0, total: total });
+        if (window.FAKE_NO_INSTANCE) return Promise.resolve(null);
+        var fid = fidOf(code);
+        var has = !!(window.__mbSiteTools && fid && window.__mbSiteTools[fid]);
+        if (code.indexOf('guestInstall') >= 0) {
+          // 注入：真实执行，页面里的卡片会被真的装饰
+          try { return Promise.resolve((0, eval)(code)); } catch (e) { return Promise.resolve(null); }
         }
-        return Promise.resolve(true);
+        if (code.indexOf('.poll():null') >= 0) {
+          // 页面里还没有实例时返回 null：宿主据此决定注入真实引擎
+          if (!has) return Promise.resolve(null);
+          var anchor = null;
+          var sel = 0;
+          try {
+            var real = (0, eval)(code);
+            if (real && real.anchor) anchor = real.anchor;
+            if (real && typeof real.selected === 'number') sel = real.selected;
+          } catch (e) { /* ignore */ }
+          return Promise.resolve({ ok: true, selected: sel, total: total, anchor: anchor });
+        }
+        if (code.indexOf('.setAll(') >= 0) {
+          if (!has) return Promise.resolve(null);
+          try { (0, eval)(code); } catch (e) { /* ignore */ }
+          return Promise.resolve({ ok: true, selected: total, total: total });
+        }
+        // 安装 / collect / markSaved：真实执行，页面里的卡片会被真的装饰与标记
+        try { return Promise.resolve((0, eval)(code)); } catch (e) { return Promise.resolve(null); }
       }
     };
   }

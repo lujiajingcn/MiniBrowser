@@ -511,6 +511,62 @@ function getSaveDir(dirName) {
 }
 
 /**
+ * 读保存目录里已有 JSON 的条目 id：判断「这条是不是已经存过」。
+ * 只统计同一功能（recordType + idField）范围内的条目。
+ */
+function readSavedIds(dirName, recordType, idField) {
+  const out = new Set();
+  let dir;
+  try { dir = getSaveDir(dirName); } catch (_) { return out; }
+  let files = [];
+  try { files = fs.readdirSync(dir); } catch (_) { return out; }
+  for (const f of files) {
+    if (!String(f).toLowerCase().endsWith('.json')) continue;
+    let doc = null;
+    try { doc = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch (_) { continue; }
+    if (!doc || typeof doc !== 'object') continue;
+    if (doc.type && recordType && doc.type !== recordType) continue;
+    const items = Array.isArray(doc.items) ? doc.items : [];
+    for (const it of items) {
+      if (!it || typeof it !== 'object') continue;
+      const v = it[idField];
+      if (v === undefined || v === null || v === '') continue;
+      out.add(String(v));
+    }
+  }
+  return out;
+}
+
+/** 在注册表里按功能 id 找到功能条目。 */
+function findFeature(featureId) {
+  const fid = str(featureId, 60);
+  if (!fid) return null;
+  const doc = load();
+  const sites = doc && Array.isArray(doc.sites) ? doc.sites : [];
+  for (const site of sites) {
+    if (!site || !Array.isArray(site.features)) continue;
+    for (const f of site.features) {
+      if (f && f.id === fid) return f;
+    }
+  }
+  return null;
+}
+
+/**
+ * 某个功能已经保存过的条目 id：宿主用它给页面上的卡片打「已保存」标记。
+ */
+function savedIdsFor(featureId) {
+  const feat = findFeature(featureId);
+  if (!feat) return { ok: false, error: '没有这个功能', ids: [] };
+  const cfg = feat.config || {};
+  const dirName = str(cfg.dirName, 40) || 'SiteClips';
+  const recordType = str(cfg.recordType, 40) || 'site-items';
+  const idField = str(cfg.idField, 60) || 'id';
+  const ids = Array.from(readSavedIds(dirName, recordType, idField));
+  return { ok: true, ids: ids };
+}
+
+/**
  * 保存一次「勾选保存」收集到的条目。
  * @param {{dirName?:string, recordType?:string, tool?:string, pageUrl?:string, page?:object, items?:Array}} payload
  */
@@ -521,19 +577,35 @@ function saveItems(payload) {
   const recordType = TYPE_RE.test(str(src.recordType, 40)) ? str(src.recordType, 40) : 'site-items';
 
   const rawItems = Array.isArray(src.items) ? src.items : [];
+  const idField = KEY_RE.test(str(src.idField, 60)) ? str(src.idField, 60) : 'id';
   const items = [];
   const seen = new Set();
+  const writtenIds = [];
+  let skipped = 0;
+  // 磁盘上已经存过的条目：同一条不再重复入库（跨文件去重）。
+  const existing = readSavedIds(dirName, recordType, idField);
   for (let i = 0; i < rawItems.length && items.length < MAX_ITEMS; i++) {
     const it = sanitizeItem(rawItems[i]);
     if (!it) continue;
-    const idKey = typeof it.id === 'string' && it.id ? it.id : null;
+    const raw = it[idField];
+    const idKey = (raw !== undefined && raw !== null && raw !== '')
+      ? String(raw)
+      : (typeof it.id === 'string' && it.id ? it.id : null);
     if (idKey) {
-      if (seen.has(idKey)) continue; // 同一条不重复入库
+      if (existing.has(idKey)) { skipped++; continue; } // 已经保存过
+      if (seen.has(idKey)) continue; // 同一次保存里不重复
       seen.add(idKey);
+      writtenIds.push(idKey);
     }
     items.push(it);
   }
-  if (!items.length) return { ok: false, error: '没有可保存的内容' };
+  if (!items.length) {
+    return {
+      ok: false,
+      skipped: skipped,
+      error: skipped ? ('这 ' + skipped + ' 条已经保存过了') : '没有可保存的内容'
+    };
+  }
 
   const pg = src.page && typeof src.page === 'object' ? src.page : {};
   const page = { title: str(pg.title, MAX_SHORT), url: urlStr(pg.url) };
@@ -577,7 +649,7 @@ function saveItems(payload) {
 
   try {
     fs.writeFileSync(file, JSON.stringify(record, null, 2), 'utf8');
-    return { ok: true, file: file, name: path.basename(file), dir: dir, count: items.length };
+    return { ok: true, file: file, name: path.basename(file), dir: dir, count: items.length, skipped: skipped, savedIds: writtenIds };
   } catch (e) {
     return { ok: false, error: '写入失败：' + ((e && e.message) || String(e)) };
   }
@@ -672,6 +744,8 @@ function setupSiteTools() {
     features: featuresForUrl(url)
   }));
 
+  ipcMain.handle('mb-site-tools-saved-ids', (_e, featureId) => savedIdsFor(featureId));
+
   ipcMain.handle('mb-site-tools-save-items', (_e, payload) => saveItems(payload));
   ipcMain.handle('mb-site-tools-dir', (_e, dirName) => openSaveDir(dirName));
 }
@@ -685,6 +759,8 @@ module.exports = {
   normalizeDoc,
   validateDoc,
   featuresForUrl,
+  savedIdsFor,
+  readSavedIds,
   BUILTIN_SITES,
   FEATURE_TYPES,
   MAX_SITES,

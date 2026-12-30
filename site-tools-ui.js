@@ -90,7 +90,7 @@
   //   template   不取节点，用 {字段名} 拼字符串
   //   rewrite    {pattern, replace} 改写地址（缩略图换原图）
   //   keepRenderedAs 配合 rewrite：把改写前的值另存一个数组，两边长度顺序一致
-  function guestInstall(fid, cfg) {
+  function guestInstall(fid, cfg, savedIds) {
     var NS = window.__mbSiteTools = window.__mbSiteTools || {};
     if (NS[fid]) {
       try { NS[fid].scan(); } catch (e) { /* 下一轮轮询再试 */ }
@@ -101,9 +101,16 @@
     var PICK = 'data-mb-st-pick-' + fid;
     var BOX = 'data-mb-st-box-' + fid;
     var SEL = 'mb-st-sel-' + fid;
+    var ID = 'data-mb-st-id-' + fid;
+    var DONE = 'mb-st-done-' + fid;
     var CARD = cfg.cardSelector;
     var accent = cfg.accent || '#0969da';
     var selected = {};
+    // 已保存的条目 id：保存成功后由宿主回传，页面上标成「已保存」并取消勾选。
+    var saved = {};
+    if (savedIds && savedIds.length) {
+      for (var s0 = 0; s0 < savedIds.length; s0++) saved[String(savedIds[s0])] = true;
+    }
     var last = { selected: -1, total: -1 };
     var timer = null;
     var mo = null;
@@ -121,7 +128,10 @@
         '.mb-st-pick-' + fid + ':hover{border-color:' + accent + ' !important;color:' + accent + ' !important}',
         '.mb-st-pick-' + fid + '.mb-on{background:' + accent + '1a !important;border-color:' + accent + ' !important;color:' + accent + ' !important}',
         '.mb-st-pick-' + fid + ' input{margin:0 !important;width:14px !important;height:14px !important;cursor:pointer !important;accent-color:' + accent + '}',
-        '.' + SEL + '{outline:2px solid ' + accent + ' !important;outline-offset:4px !important}'
+        '.' + SEL + '{outline:2px solid ' + accent + ' !important;outline-offset:4px !important}',
+        '.' + DONE + '{border-color:#1a7f37 !important;background:#f0fff4 !important;color:#1a7f37 !important;cursor:default !important}',
+        '.' + DONE + ':hover{border-color:#1a7f37 !important;color:#1a7f37 !important}',
+        '.' + DONE + ' input{display:none !important}'
       ].join('\n');
       parent.appendChild(s);
     }
@@ -395,7 +405,13 @@
     }
 
     function decorate(el) {
-      if (!el || el.querySelector('[' + PICK + ']')) return;
+      if (!el) return;
+      if (el.querySelector('[' + PICK + ']')) {
+        // 已经装饰过：若它已被保存过，把状态同步成「已保存」。
+        var rid0 = el.getAttribute(ID);
+        if (rid0 && saved[rid0]) markSavedCard(el, rid0);
+        return;
+      }
       var label = document.createElement('label');
       label.className = 'mb-st-pick-' + fid;
       label.setAttribute(PICK, '1');
@@ -413,8 +429,43 @@
       });
       label.addEventListener('click', function (ev) { ev.stopPropagation(); });
       el.insertBefore(label, el.firstChild);
-      box.checked = !!selected[extractCard(el).__id];
+      var rid = extractCard(el).__id;
+      el.setAttribute(ID, rid);
+      box.checked = saved[rid] ? false : !!selected[rid];
       apply(el, box.checked);
+      if (saved[rid]) markSavedCard(el, rid);
+    }
+
+    // 已保存的卡片：标签改成「已保存」，勾选框隐藏并取消勾选。
+    function markSavedCard(el, rid) {
+      var label = el.querySelector('[' + PICK + ']');
+      if (!label) return;
+      var box = boxOf(el);
+      if (box) { box.checked = false; box.disabled = true; }
+      selected[rid] = false;
+      var span = label.querySelector('span');
+      if (span) span.textContent = '已保存';
+      label.classList.add(DONE);
+      apply(el, false);
+    }
+
+    // 宿主保存成功后回传：把这些条目在页面上标成「已保存」并取消勾选。
+    function markSaved(ids) {
+      var list = Array.isArray(ids) ? ids : [];
+      var n = 0;
+      for (var i = 0; i < list.length; i++) saved[String(list[i])] = true;
+      var items;
+      try { items = document.querySelectorAll(CARD); } catch (e) { items = []; }
+      for (var j = 0; j < items.length; j++) {
+        var el = items[j];
+        var rid = el.getAttribute(ID) || extractCard(el).__id;
+        if (!rid || !saved[rid]) continue;
+        el.setAttribute(ID, rid);
+        markSavedCard(el, rid);
+        n++;
+      }
+      notify();
+      return n;
     }
 
     function scan() {
@@ -452,7 +503,7 @@
       try { items = document.querySelectorAll(CARD); } catch (e) { return counts(); }
       for (var i = 0; i < items.length; i++) {
         var b = boxOf(items[i]);
-        if (!b) continue;
+        if (!b || b.disabled) continue; // 已保存的条目不再参与勾选
         b.checked = !!on;
         selected[extractCard(items[i]).__id] = !!on;
         apply(items[i], !!on);
@@ -465,24 +516,60 @@
       var items;
       try { items = document.querySelectorAll(CARD); } catch (e) { items = []; }
       var out = [];
+      var ids = [];
       for (var i = 0; i < items.length; i++) {
         var b = boxOf(items[i]);
         if (!b || !b.checked) continue;
         var rec = extractCard(items[i]);
+        var rid = rec.__id;
         delete rec.__id;
         out.push(rec);
+        ids.push(rid);
       }
       return {
         page: { title: String(document.title || '').trim(), url: location.href },
         items: out,
+        ids: ids,
         pageUrl: location.href
+      };
+    }
+
+    // 已勾选复选框在页面里的位置（guest CSS px）：宿主据此把工具面板挪到帖子旁边。
+    function anchorRect() {
+      var items;
+      try { items = document.querySelectorAll(CARD); } catch (e) { return null; }
+      var vh = window.innerHeight || 0;
+      var mid = vh / 2;
+      var best = null, bestD = Infinity, fallback = null;
+      for (var i = 0; i < items.length; i++) {
+        var b = boxOf(items[i]);
+        if (!b || !b.checked) continue;
+        var r;
+        try { r = b.getBoundingClientRect(); } catch (e) { continue; }
+        if (!r || (!r.width && !r.height)) continue;
+        var key = items[i].getAttribute(ID) || '';
+        if (!fallback) fallback = { key: key, r: r };
+        if (vh && (r.bottom <= 0 || r.top >= vh)) continue; // 不在视口内
+        var d = Math.abs((r.top + r.height / 2) - mid);
+        if (d < bestD) { best = { key: key, r: r }; bestD = d; }
+      }
+      var pick = best || fallback;
+      if (!pick) return null;
+      var rect = pick.r;
+      return {
+        key: pick.key,
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+        dpr: window.devicePixelRatio || 1
       };
     }
 
     function poll() {
       scan();
       var c = counts();
-      return { ok: true, selected: c.selected, total: c.total };
+      return { ok: true, selected: c.selected, total: c.total, anchor: anchorRect() };
     }
 
     function teardown() {
@@ -512,6 +599,7 @@
       counts: counts,
       setAll: setAll,
       collect: collect,
+      markSaved: markSaved,
       poll: poll,
       teardown: teardown,
       disable: disable
@@ -539,8 +627,8 @@
     return GUEST_CALL.replace('%s', q).replace('%s', q).replace('%s', method);
   }
 
-  function installCode(fid, config) {
-    return GUEST_INSTALL + JSON.stringify(fid) + ',' + JSON.stringify(config) + ')';
+  function installCode(fid, config, savedIds) {
+    return GUEST_INSTALL + JSON.stringify(fid) + ',' + JSON.stringify(config) + ',' + JSON.stringify(savedIds || []) + ')';
   }
 
   // ------------------------------------------------------------ 悬浮工具栏
@@ -552,6 +640,13 @@
       '.mb-st-bar{width:272px;background:#fff;border:1px solid #d0d7de;border-radius:12px;box-shadow:0 8px 28px rgba(0,0,0,.22);font:12px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2328}',
       '.mb-st-bar.hidden{display:none}',
       '.mb-st-bar *{box-sizing:border-box}',
+      '.mb-st-bar.compact{width:auto;display:flex;align-items:center;gap:10px;padding:6px 10px;box-shadow:0 4px 14px rgba(0,0,0,.18)}',
+      '.mb-st-bar.compact .mb-st-head{border-bottom:none;padding:0;flex:0 0 auto}',
+      '.mb-st-bar.compact .mb-st-title{display:none}',
+      '.mb-st-bar.compact .mb-st-body{padding:0;display:flex;align-items:center;gap:8px}',
+      '.mb-st-bar.compact .mb-st-count{margin:0;white-space:nowrap}',
+      '.mb-st-bar.compact .mb-st-row{margin:0;flex:0 0 auto;flex-wrap:nowrap}',
+      '.mb-st-bar.compact .mb-st-note,.mb-st-bar.compact .mb-st-saved{display:none}',
       '.mb-st-bar .mb-st-head{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid #eaeef2;font-weight:600}',
       '.mb-st-bar .mb-st-title{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
       '.mb-st-bar .mb-st-x{border:0;background:transparent;cursor:pointer;color:#57606a;font-size:13px;padding:2px 6px;border-radius:5px}',
@@ -652,8 +747,12 @@
   function hideAllBars() {
     const host = document.getElementById(BARS_ID);
     if (!host) return;
-    host.querySelectorAll('.mb-st-bar').forEach(function (b) { b.classList.add('hidden'); });
+    host.querySelectorAll('.mb-st-bar').forEach(function (b) {
+      b.classList.add('hidden');
+      b.classList.remove('compact');
+    });
     host.classList.add('hidden');
+    resetBarPos();
   }
 
   function showSaved(feat, r) {
@@ -720,17 +819,34 @@
         return;
       }
       const c = feat.config || {};
+      const ids = (data && Array.isArray(data.ids)) ? data.ids : [];
       const r = await API.siteToolsSaveItems({
         dirName: c.dirName || 'SiteClips',
         recordType: c.recordType || 'site-items',
+        idField: c.idField || 'id',
         tool: feat.featureId,
         pageUrl: data.pageUrl,
         page: data.page,
-        items: items
+        items: items,
+        ids: ids
       });
       if (r && r.ok) {
+        // 保存成功的条目在页面上标成「已保存」，并取消勾选。
+        const marked = (r && Array.isArray(r.savedIds) && r.savedIds.length) ? r.savedIds : ids;
+        if (marked.length) {
+          try {
+            await guestExec(tab, guestCall(feat.featureId, 'markSaved(' + JSON.stringify(marked) + ')'));
+          } catch (_) { /* 标记失败不影响已保存的结果 */ }
+          const cache = savedIdsCache[feat.featureId] || (savedIdsCache[feat.featureId] = []);
+          for (let i = 0; i < marked.length; i++) {
+            const id = String(marked[i]);
+            if (cache.indexOf(id) < 0) cache.push(id);
+          }
+        }
         showSaved(feat, r);
-        hostToast('已保存 ' + r.count + ' 条');
+        hostToast('已保存 ' + r.count + ' 条' + (r.skipped ? '（跳过 ' + r.skipped + ' 条已存过的）' : ''));
+      } else if (r && r.skipped) {
+        hostToast('这 ' + r.skipped + ' 条已经保存过了');
       } else {
         hostToast('保存失败：' + ((r && r.error) || '未知错误'));
       }
@@ -762,6 +878,22 @@
     } else if (act === 'dir') {
       try { API.siteToolsDir((feat.config || {}).dirName || 'SiteClips'); } catch (_) { /* ignore */ }
     }
+  }
+
+  // 每个功能已经保存过的条目 id（从磁盘上的 JSON 读）：给页面上的卡片打「已保存」标记。
+  const savedIdsCache = {};
+  async function savedIdsOf(feat) {
+    const k = feat.featureId;
+    if (savedIdsCache[k]) return savedIdsCache[k];
+    let ids = [];
+    try {
+      if (typeof API.siteToolsSavedIds === 'function') {
+        const r = await API.siteToolsSavedIds(k);
+        if (r && r.ok && Array.isArray(r.ids)) ids = r.ids.map(String);
+      }
+    } catch (_) { ids = []; }
+    savedIdsCache[k] = ids;
+    return ids;
   }
 
   // ------------------------------------------------------------ 应用到标签页
@@ -818,6 +950,67 @@
     }
   }
 
+  // guest 坐标 → 宿主坐标。优先用宿主已有的换算层（页面被缩放时也不会偏）。
+  function toHostPoint(tab, x, y, dpr) {
+    const wv = tab && tab.webview;
+    try {
+      if (typeof guestPointToHost === 'function') return guestPointToHost(wv, x, y, dpr);
+    } catch (_) { /* 诊断环境没有这个全局 */ }
+    try {
+      const gc = window.MbGuestCoords;
+      if (gc && typeof gc.toHost === 'function') return gc.toHost(wv, x, y, dpr);
+    } catch (_) { /* ignore */ }
+    let rect = { left: 0, top: 0 };
+    try {
+      if (wv && typeof wv.getBoundingClientRect === 'function') rect = wv.getBoundingClientRect() || rect;
+    } catch (_) { /* ignore */ }
+    return { x: (rect.left || 0) + (Number(x) || 0), y: (rect.top || 0) + (Number(y) || 0) };
+  }
+
+  function resetBarPos() {
+    const host = document.getElementById(BARS_ID);
+    if (!host) return;
+    host.style.left = '';
+    host.style.top = '';
+    host.style.right = '';
+    host.style.bottom = '';
+  }
+
+  // 面板跟着已勾选的帖子走：只有勾选目标变了才重新定位，滚动时面板不会乱跳。
+  function applyAnchor(feat, tab, anchor) {
+    const s = rtState(hostActiveTab(), feat.featureId);
+    const key = anchor ? String(anchor.key || '') : '';
+    if (s.anchorKey === key) return;
+    s.anchorKey = key;
+    placeBars(tab, anchor);
+  }
+
+  function placeBars(tab, anchor) {
+    const host = document.getElementById(BARS_ID);
+    if (!host) return;
+    host.querySelectorAll('.mb-st-bar').forEach(function (b) {
+      b.classList.toggle('compact', !!anchor);
+    });
+    if (!anchor || !tab) { resetBarPos(); return; }
+    const dpr = Number(anchor.dpr) || 1;
+    const tl = toHostPoint(tab, anchor.left, anchor.top, dpr);
+    const br = toHostPoint(tab, anchor.right, anchor.bottom, dpr);
+    const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+    const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+    const w = host.offsetWidth || 360;
+    const h = host.offsetHeight || 34;
+    let x = br.x + 10;                               // 默认贴在复选框右边
+    if (vw && x + w > vw - 8) x = tl.x - w - 10;      // 右边放不下就放左边
+    if (vw && x < 8) x = vw - w - 8;                  // 还是放不下就贴窗口右边
+    let y = tl.y - 6;
+    if (vh && y + h > vh - 8) y = vh - h - 8;
+    if (y < 8) y = 8;
+    host.style.left = Math.round(x) + 'px';
+    host.style.top = Math.round(y) + 'px';
+    host.style.right = 'auto';
+    host.style.bottom = 'auto';
+  }
+
   let polling = false;
 
   async function pollActive(tab) {
@@ -842,7 +1035,9 @@
         if (r === null || r === undefined) {
           // 页面里还没有这个功能的实例：整段注入一次，再读一次计数。
           try {
-            await guestExec(tab, installCode(f.featureId, f.config));
+            const ids = await savedIdsOf(f);
+            await guestExec(tab, installCode(f.featureId, f.config, ids));
+            await guestExec(tab, guestCall(f.featureId, 'markSaved(' + JSON.stringify(ids) + ')'));
             r = await guestExec(tab, guestCall(f.featureId, 'poll()'));
           } catch (_) { r = null; }
         }
@@ -856,6 +1051,8 @@
         // 页面里一条都没有时不显示工具栏，避免在登录页/设置页到处打扰。
         if (s.total > 0) { showBar(f); anyVisible = true; }
         else hideBar(f.featureId);
+        // 面板挪到已勾选的复选框旁边（只在勾选目标变化时重新定位）。
+        applyAnchor(f, tab, (r && r.ok) ? r.anchor : null);
       }
       const host = document.getElementById(BARS_ID);
       if (host) {
@@ -908,6 +1105,7 @@
       try { delete t.__mbSt; } catch (_) { t.__mbSt = null; }
     });
     Object.keys(rt).forEach(function (k) { delete rt[k]; });
+    Object.keys(savedIdsCache).forEach(function (k) { delete savedIdsCache[k]; });
     hideAllBars();
     const tab = hostActiveTab();
     if (tab) applyToTab(tab, true);

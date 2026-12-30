@@ -224,6 +224,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   siteToolsSave: (doc) => ipcRenderer.invoke('mb-site-tools-save', doc),
   siteToolsReset: (siteId) => ipcRenderer.invoke('mb-site-tools-reset', siteId),
   siteToolsForUrl: (url) => ipcRenderer.invoke('mb-site-tools-for-url', url),
+  siteToolsSavedIds: (featureId) => ipcRenderer.invoke('mb-site-tools-saved-ids', featureId),
   siteToolsSaveItems: (payload) => ipcRenderer.invoke('mb-site-tools-save-items', payload),
   siteToolsDir: (dirName) => ipcRenderer.invoke('mb-site-tools-dir', dirName),
   // 个人知识库：统一检索 TextClips + Annotations，支持标签/个人笔记
