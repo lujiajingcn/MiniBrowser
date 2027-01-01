@@ -62,6 +62,7 @@ const setBackupIntervalSel = document.getElementById('set-backup-interval');
 const setBackupDirLabel = document.getElementById('set-backup-dir');
 const setBackupDirChooseBtn = document.getElementById('set-backup-dir-choose');
 const setBackupNowBtn = document.getElementById('set-backup-now');
+const setBackupRestoreBtn = document.getElementById('set-backup-restore');
 const setBackupLastLabel = document.getElementById('set-backup-last');
 const setSyncUrlInput = document.getElementById('set-sync-url');
 const setSyncUserInput = document.getElementById('set-sync-user');
@@ -6344,6 +6345,28 @@ if (setBackupNowBtn) {
       toast('备份失败：' + ((e && e.message) || e));
     } finally {
       setBackupNowBtn.disabled = false;
+    }
+  });
+}
+if (setBackupRestoreBtn) {
+  setBackupRestoreBtn.addEventListener('click', async () => {
+    if (!window.electronAPI || !window.electronAPI.backupRestore) {
+      toast('当前环境不支持从备份恢复');
+      return;
+    }
+    setBackupRestoreBtn.disabled = true;
+    try {
+      const r = await window.electronAPI.backupRestore();
+      if (!r || (r.ok && r.canceled)) return;
+      if (r.ok) {
+        toast('已从备份恢复 ' + (r.files || 0) + ' 个文件，应用即将重启…');
+        return;
+      }
+      toast('恢复失败：' + ((r && r.error) || '未知错误'));
+    } catch (e) {
+      toast('恢复失败：' + ((e && e.message) || e));
+    } finally {
+      setBackupRestoreBtn.disabled = false;
     }
   });
 }

@@ -534,7 +534,7 @@
         <input id="set-backup-enabled" type="checkbox" />
         <span>开启自动备份（ZIP：书签、历史、界面设置、文字收藏、笔记、文档标注、阅读进度、单词本、知识库标签、设置）</span>
       </label>
-      <div class="settings-note">按周期把以上数据打包成带时间戳的 ZIP 存到指定目录，保留最近 10 份；只做本机快照，不与其他设备合并，恢复时手动解压。</div>
+      <div class="settings-note">按周期把以上数据打包成带时间戳的 ZIP 存到指定目录，保留最近 10 份；只做本机快照，不与其他设备合并，可通过下方「从备份恢复」选择 ZIP 还原。</div>
       <div class="settings-row">
         <span>备份周期</span>
         <select id="set-backup-interval">
@@ -555,6 +555,13 @@
         <span>上次备份</span>
         <span id="set-backup-last" class="dl-dir" title="">尚未备份</span>
       </div>
+      <div class="settings-row">
+        <span>从备份恢复</span>
+        <div class="settings-actions">
+          <button id="set-backup-restore" type="button">选择备份 ZIP…</button>
+        </div>
+      </div>
+      <div class="settings-note">从 ZIP 备份恢复：同名文件会被覆盖，备份中不存在的数据集保持不变；恢复前会先把当前数据另存为安全备份（MiniBrowser-prerestore-*.zip），恢复完成后应用会自动重启。</div>
       <div class="settings-group-title">云端同步（WebDAV · 多设备双向合并）</div>
       <label class="settings-row">
         <span>WebDAV 地址</span>

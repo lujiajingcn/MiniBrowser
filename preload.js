@@ -144,6 +144,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   backupSet: (patch) => ipcRenderer.invoke('mb-backup-set', patch),
   backupChooseDir: () => ipcRenderer.invoke('mb-backup-choose-dir'),
   backupRun: () => ipcRenderer.invoke('mb-backup-run'),
+  // 从备份 ZIP 恢复（主进程弹选择框 + 确认框；成功后写回数据并自动重启应用）
+  backupRestore: () => ipcRenderer.invoke('mb-backup-restore'),
   // WebDAV 多设备同步：状态 / 配置 / 立即同步；本地数据被云端更新时通知渲染层刷新缓存
   syncStatus: () => ipcRenderer.invoke('mb-sync-status'),
   syncSet: (patch) => ipcRenderer.invoke('mb-sync-set', patch),

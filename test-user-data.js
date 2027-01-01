@@ -154,6 +154,22 @@ test('旧备份轮转：只保留最近 10 份', () => {
   assert.ok(latest && latest.file.endsWith('.zip'));
 });
 
+test('恢复前安全备份使用独立命名前缀，保留最近 3 份且不影响普通备份', () => {
+  const SAFETY = path.join(ROOT, 'safety-out');
+  fs.mkdirSync(SAFETY, { recursive: true });
+  for (let i = 0; i < 4; i++) {
+    const w = AB.writeSafetyBackup(SAFETY, new Map([['a.json', Buffer.from('{}')]]));
+    assert.equal(w.ok, true, w.error);
+    assert.match(path.basename(w.path), AB.PRERESTORE_RE);
+  }
+  const safety = fs.readdirSync(SAFETY).filter((n) => AB.PRERESTORE_RE.test(n));
+  assert.equal(safety.length, AB.KEEP_PRERESTORE);
+  // 安全备份不匹配普通备份的命名规则，也不会被普通备份轮转清理
+  assert.equal(safety.some((n) => AB.BACKUP_RE.test(n)), false);
+  assert.equal(AB.writeSafetyBackup('', new Map([['a.json', Buffer.from('{}')]])).ok, false);
+  assert.equal(AB.writeSafetyBackup(SAFETY, new Map()).ok, false);
+});
+
 test('备份参数与周期归一化', () => {
   assert.equal(AB.normalizeIntervalDays(1), 1);
   assert.equal(AB.normalizeIntervalDays('30'), 30);
