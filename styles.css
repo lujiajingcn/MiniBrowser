@@ -102,6 +102,7 @@ body.sidebar-doc-dark #sidebar,
 body.sidebar-doc-dark .ag-session-menu,
 body.sidebar-doc-dark .ag-sel-menu,
 body.sidebar-doc-dark .ag-sel-toast,
+body.sidebar-doc-dark .ag-dlg-mask,
 body.sidebar-doc-dark .sidebar-resizer-grip {
   color-scheme: dark;
 
@@ -1302,16 +1303,6 @@ body.sidebar-resizing .sidebar-resizer-grip {
   cursor: pointer;
 }
 
-.ag-config {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  padding: 8px;
-  border: 1px solid var(--surface-border);
-  border-radius: 8px;
-  background: var(--btn-ghost-bg);
-}
 /* 登录方式下拉（1. API Key / 2. 网页端登录）：与下面两个模式区分隔 */
 .ag-mode-row {
   padding-bottom: 5px;
@@ -1349,40 +1340,163 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
 /* 按钮行：侧栏较窄时放不下就换行，避免「退出登录」等按钮溢出面板边界 */
 .ag-config-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.ag-adv-toggle {
-  align-self: flex-start;
+/* ---------- 智能体设置弹窗 ----------
+   设置项从侧栏搬到独立弹窗：左侧分类导航，右侧只显示当前分类的字段。
+   弹窗挂在 body 下（不在 .ag-root 里），.hidden 的作用域规则要单独给一条。 */
+.ag-dlg-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 10010;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: rgba(15, 23, 42, 0.42);
+}
+.ag-dlg-mask.hidden { display: none !important; }
+/* 弹窗挂在 body 下（不在 .ag-root 里），.hidden 的作用域规则要单独给一条，
+   否则 API Key / 网页端两个面板会同时露出来。 */
+.ag-dlg-mask .hidden { display: none !important; }
+
+.ag-dlg {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 100%);
+  height: min(620px, 100%);
+  background: var(--surface-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px var(--surface-shadow);
+  overflow: hidden;
+  color: var(--fg-app);
+  font-size: 12px;
+}
+.ag-dlg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--surface-border);
+}
+.ag-dlg-titlebox { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.ag-dlg-title { font-size: 14px; font-weight: 600; }
+.ag-dlg-sub { font-size: 11px; color: var(--fg-secondary); }
+.ag-dlg-close {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  flex: none;
   border: 0;
+  border-radius: 6px;
   background: transparent;
-  color: var(--accent);
-  font-size: 11px;
-  padding: 2px 0;
+  color: var(--fg-secondary);
   cursor: pointer;
-  -webkit-app-region: no-drag;
 }
-/* 与「历史对话」收起/展开图标保持同一视觉规格 */
-.ag-adv-toggle .icon {
+.ag-dlg-close:hover { background: var(--hover-bg); color: var(--fg-app); }
+.ag-dlg-close .icon {
   width: 14px;
   height: 14px;
   display: block;
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.7;
+  stroke-width: 1.8;
   stroke-linecap: round;
   stroke-linejoin: round;
   pointer-events: none;
 }
-.ag-advanced {
+
+.ag-dlg-main { display: flex; flex: 1 1 auto; min-height: 0; }
+
+/* 左侧分类导航 */
+.ag-dlg-nav {
+  flex: 0 0 176px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 6px;
+  gap: 2px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--surface-border);
+  background: var(--btn-ghost-bg);
+  overflow-y: auto;
+}
+.ag-dlg-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-app);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.ag-dlg-nav-item:hover { background: var(--hover-bg); }
+.ag-dlg-nav-item.active {
+  background: var(--surface-bg);
+  border-color: var(--surface-border);
+  font-weight: 600;
+}
+.ag-dlg-nav-title { line-height: 1.3; }
+/* 导航项里的状态摘要：不展开也能看出当前配置成什么样 */
+.ag-dlg-nav-sum {
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* 右侧详情区 */
+.ag-dlg-panes { flex: 1 1 auto; min-width: 0; overflow-y: auto; }
+.ag-dlg-pane { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; }
+.ag-dlg-pane.hidden { display: none !important; }
+.ag-dlg-pane-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--divider);
+}
+.ag-dlg-pane-title { margin: 0; font-size: 13px; font-weight: 600; }
+.ag-dlg-pane-sub { font-size: 11px; color: var(--fg-secondary); }
+.ag-dlg-pane-body { display: flex; flex-direction: column; gap: 10px; }
+
+/* 弹窗比侧栏宽：标签与控件同一行，字段能一眼扫完 */
+.ag-dlg-pane-body .ag-row { flex-direction: row; align-items: center; gap: 10px; }
+.ag-dlg-pane-body .ag-row > .ag-label { flex: 0 0 88px; }
+.ag-dlg-pane-body .ag-row > .ag-input { flex: 1 1 auto; min-width: 0; }
+.ag-dlg-pane-body textarea.ag-input { width: 100%; }
+.ag-dlg-pane-body .ag-subhead { margin-top: 2px; }
+.ag-dlg-pane-body .ag-prompt-settings { gap: 8px; }
+.ag-dlg-pane-body .ag-check { font-size: 12px; }
+
+/* 长说明默认折叠：点「说明」才展开正文 */
+.ag-note-fold {
   border: 1px dashed var(--surface-border);
   border-radius: 6px;
-  margin-top: 2px;
+  padding: 0 9px;
 }
+.ag-note-fold-sum {
+  list-style: none;
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  padding: 5px 0;
+}
+.ag-note-fold-sum::-webkit-details-marker { display: none; }
+.ag-note-fold-sum::before { content: '\25B8 '; }
+.ag-note-fold[open] > .ag-note-fold-sum::before { content: '\25BE '; }
+.ag-note-fold > .ag-note { margin: 0 0 7px; }
 /* 角色 / 技能 / 委派只在 API Key 模式生效：网页端下整体置灰禁用 */
 .ag-prompt-settings {
   display: flex;
@@ -1752,7 +1866,8 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
 .ag-input-wrap > textarea.ag-input {
   flex: 1 1 auto;
   min-width: 0;
-  padding-right: 38px;
+  /* 右侧要给「麦克风 + 发送」两个圆形按钮让位 */
+  padding-right: 72px;
   pointer-events: auto;
 }
 .ag-composer-actions {
@@ -1802,6 +1917,78 @@ textarea.ag-input { resize: vertical; min-height: 54px; line-height: 1.5; }
   stroke-linejoin: round;
   pointer-events: none;
 }
+
+/* 语音输入：麦克风按钮（与发送键并排） */
+.ag-mic-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--input-border);
+  border-radius: 50%;
+  background: var(--btn-ghost-bg);
+  color: var(--btn-ghost-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ag-mic-btn:hover { background: var(--btn-ghost-hover-bg); color: var(--btn-ghost-hover-fg); }
+.ag-mic-btn .icon {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+/* 录音中：变红并轻微呼吸，提示正在采音 */
+.ag-mic-btn.recording {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  animation: ag-mic-pulse 1.2s ease-in-out infinite;
+}
+@keyframes ag-mic-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+/* 录音浮层：浮在输入框上方，显示音量与计时，不写进输入框内容 */
+.ag-asr-live {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--input-border);
+  border-radius: 10px;
+  background: var(--surface-bg);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  pointer-events: none;
+}
+.ag-asr-level {
+  flex: 0 0 64px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--btn-ghost-bg);
+  overflow: hidden;
+}
+.ag-asr-level i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 3px;
+  background: var(--danger);
+  transition: width 90ms linear;
+}
+.ag-asr-live-text { white-space: nowrap; }
 
 /* 工具栏里的侧边栏切换按钮与相邻导航按钮之间的分隔线 */
 .toolbar-sep {

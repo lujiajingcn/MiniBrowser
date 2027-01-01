@@ -54,3 +54,9 @@ diag-site-tools-report.txt
 Notes/
 ZhihuClips/
 WeiboClips/
+
+# 开发期的临时探针 / 二分脚本 / 片段导出（中间产物，不应入库）
+tmp-*.js
+tmp-*.txt
+min-probe.txt
+vendor/pdfjs/viewer/*.bak

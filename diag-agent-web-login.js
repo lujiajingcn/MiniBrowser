@@ -21,6 +21,9 @@ const path = require('node:path');
 const os = require('node:os');
 
 const UD = path.join(os.tmpdir(), 'mb-diag-agentweb-' + process.pid);
+// 必须在 app ready 之前改 userData：本机 MiniBrowser 可能正在运行并锁着默认
+// 用户目录，Electron 建不出磁盘缓存时，file:// 加载会直接 ERR_FAILED。
+app.setPath('userData', UD);
 const OUT = path.join(os.tmpdir(), 'mb-diag-agent-web.json');
 const LOG = path.join(os.tmpdir(), 'mb-diag-agent-web.log');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -39,7 +42,6 @@ log('script loaded ' + new Date().toISOString());
 setTimeout(() => finish({ timeout: true, fails: ['watchdog'] }), 120000);
 
 async function main() {
-  app.setPath('userData', UD);
   const win = new BrowserWindow({
     width: 1280, height: 860, show: true,
     webPreferences: {
@@ -63,11 +65,11 @@ async function main() {
   // 打开智能体设置弹窗（点工具栏的「设置」按钮；按钮已改为纯图标，按 title 定位）
   await js("(function(){const b=document.querySelector('#sidebar-body .ag-btn');return true;})()");
   await js("(function(){const btns=[...document.querySelectorAll('#sidebar-body .ag-toolbar .ag-btn')];" +
-    "const s=btns.find(b=>b.title==='接口与模型设置'); if(s) s.click(); return !!s;})()");
+    "const s=btns.find(b=>b.title==='智能体设置'); if(s) s.click(); return !!s;})()");
   await wait(400);
 
   // A. 下拉存在、在设置面板最上方、两个选项
-  const top = await js("(function(){const c=document.querySelector('#sidebar-body .ag-config');" +
+  const top = await js("(function(){const c=document.querySelector('.ag-dlg-pane[data-cat=model] .ag-dlg-pane-body');" +
     "if(!c) return null;" +
     "const sel=c.querySelector('.ag-mode-select');" +
     "return {" +
@@ -100,38 +102,38 @@ async function main() {
     JSON.stringify(badge0));
 
   // B. API Key 模式显示原有设置内容（高级区已在两个模式之外，单独判断）
-  const apiPane = await js("(function(){const p=document.querySelector('#sidebar-body .ag-pane:not(.hidden)');" +
+  const apiPane = await js("(function(){const p=document.querySelector('.ag-dlg-pane[data-cat=model] .ag-pane:not(.hidden)');" +
     "if(!p) return null;" +
     "const labels=[...p.querySelectorAll('.ag-label')].map(x=>x.textContent.trim());" +
-    "return { labels, hasAdvanced: !!document.querySelector('#sidebar-body .ag-adv-toggle')," +
+    "return { labels, hasCats: document.querySelectorAll('.ag-dlg-nav-item').length === 6," +
     "  hasKey: !!p.querySelector('input[type=password]') };})()");
   check('API Key 模式显示原有设置内容',
-    apiPane && apiPane.hasKey && apiPane.hasAdvanced
+    apiPane && apiPane.hasKey && apiPane.hasCats
       && apiPane.labels.indexOf('接口地址') >= 0 && apiPane.labels.indexOf('模型') >= 0,
     JSON.stringify(apiPane));
 
   // C. 切到网页端登录
-  await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +
+  await js("(function(){const s=document.querySelector('.ag-dlg-mask .ag-mode-select');" +
     "s.value='web'; s.dispatchEvent(new Event('change')); return true;})()");
   await wait(700);
   const webPane = await js("(function(){" +
-    "const panes=[...document.querySelectorAll('#sidebar-body .ag-pane')];" +
+    "const panes=[...document.querySelectorAll('.ag-dlg-pane[data-cat=model] .ag-pane')];" +
     "const shown=panes.filter(p=>!p.classList.contains('hidden'));" +
-    "const s=document.querySelector('#sidebar-body .ag-mode-select');" +
-    "const prov=document.querySelector('#sidebar-body .ag-pane:not(.hidden) .ag-input');" +
-    "const btns=[...document.querySelectorAll('#sidebar-body .ag-pane:not(.hidden) .ag-btn')].map(b=>b.textContent.trim());" +
+    "const s=document.querySelector('.ag-dlg-mask .ag-mode-select');" +
+    "const prov=document.querySelector('.ag-dlg-pane[data-cat=model] .ag-pane:not(.hidden) .ag-input');" +
+    "const btns=[...document.querySelectorAll('.ag-dlg-pane[data-cat=model] .ag-pane:not(.hidden) .ag-btn')].map(b=>b.textContent.trim());" +
     "return { mode: s ? s.value : '', paneCount: shown.length," +
     "  providerOptions: prov ? [...prov.options].map(o=>o.value+'|'+o.textContent.trim()) : []," +
     "  buttons: btns," +
-    "  advancedVisible: (()=>{const t=document.querySelector('#sidebar-body .ag-adv-toggle');" +
-    "    return !!(t && t.offsetParent && !t.closest('.hidden'));})()," +
-    "  promptDisabled: (()=>{const f=document.querySelector('#sidebar-body .ag-prompt-settings');" +
+    "  navVisible: (()=>{const t=document.querySelector('.ag-dlg-nav');" +
+    "    return !!(t && t.offsetParent);})()," +
+    "  promptDisabled: (()=>{const f=document.querySelector('.ag-dlg-mask .ag-prompt-settings');" +
     "    return !!(f && f.disabled);})()," +
     "  apiHidden: panes[0] ? panes[0].classList.contains('hidden') : null };})()");
   check('切到网页端登录后只显示网页端面板',
     webPane && webPane.mode === 'web' && webPane.paneCount === 1 && webPane.apiHidden === true,
     JSON.stringify(webPane));
-  check('网页端模式下高级设置仍可见', webPane && webPane.advancedVisible, JSON.stringify(webPane));
+  check('网页端模式下分类导航仍可见', webPane && webPane.navVisible, JSON.stringify(webPane));
   check('网页端模式下角色 / 技能 / 委派置灰禁用',
     webPane && webPane.promptDisabled === true, JSON.stringify(webPane));
   check('网页端面板列出三个服务商',
@@ -160,13 +162,13 @@ async function main() {
   }
 
   // D. 切回 API Key
-  await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +
+  await js("(function(){const s=document.querySelector('.ag-dlg-mask .ag-mode-select');" +
     "s.value='apikey'; s.dispatchEvent(new Event('change')); return true;})()");
   await wait(500);
-  const back = await js("(function(){const panes=[...document.querySelectorAll('#sidebar-body .ag-pane')];" +
+  const back = await js("(function(){const panes=[...document.querySelectorAll('.ag-dlg-mask .ag-pane')];" +
     "const shown=panes.filter(p=>!p.classList.contains('hidden'));" +
-    "const s=document.querySelector('#sidebar-body .ag-mode-select');" +
-    "const f=document.querySelector('#sidebar-body .ag-prompt-settings');" +
+    "const s=document.querySelector('.ag-dlg-mask .ag-mode-select');" +
+    "const f=document.querySelector('.ag-dlg-mask .ag-prompt-settings');" +
     "return { mode: s ? s.value : '', paneCount: shown.length," +
     "  promptDisabled: !!(f && f.disabled)," +
     "  hasKey: !!(shown[0] && shown[0].querySelector('input[type=password]')) };})()");
@@ -181,7 +183,7 @@ async function main() {
     JSON.stringify(badgeBack));
 
   // E. 配置落盘
-  await js("(function(){const s=document.querySelector('#sidebar-body .ag-mode-select');" +
+  await js("(function(){const s=document.querySelector('.ag-dlg-mask .ag-mode-select');" +
     "s.value='web'; s.dispatchEvent(new Event('change')); return true;})()");
   await wait(800);
   let cfg = null;

@@ -136,6 +136,8 @@ const { setupWindowMaximize, toggle: toggleWindowMaximize } = require('./window-
 const { setupSidebarCover } = require('./sidebar-cover');
 const { setupWebDark } = require('./web-dark');
 const { setupAgent } = require('./agent-core');
+// 语音识别（麦克风输入）：配置 / 转写都在主进程，渲染层只做采集。
+const { setupAsr, setupAsrPermission } = require('./asr-core');
 const { setupPagePrint } = require('./page-print');
 const { setupAdblock, attachSession: attachAdblockSession } = require('./adblock');
 const { setupReadingList } = require('./reading-list');
@@ -646,6 +648,10 @@ app.whenReady().then(() => {
   setupAgent();
   // 任务产物抽屉：从会话的工具结果里索引生成文件，供侧边栏内层面板查看
   require('./agent-artifacts').setupAgentArtifacts();
+  // 语音识别：独立配置与转写通道（纯逻辑在 asr-protocol.js）
+  setupAsr();
+  // 麦克风权限：只给主窗口开「媒体采集」，访客页面一律拒绝（实现在 asr-core.js）。
+  try { setupAsrPermission(); } catch (_) { /* 权限处理失败不影响其它功能 */ }
   // Alt+左键拖动移动窗口（无边框窗口没有系统标题栏时的替代拖动方式）
   setupWindowDrag();
   // 无边框窗口的「最大化」：显式铺到显示器工作区，避免原生 maximize 的隐形边框压住任务栏

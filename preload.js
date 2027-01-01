@@ -394,6 +394,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 图片进剪贴板并在页面里粘贴一次（绕过不认程序化赋值的上传组件）
   agentPasteImage: (payload) => ipcRenderer.invoke('mb-agent-paste-image', payload),
   agentStop: (requestId) => ipcRenderer.invoke('mb-agent-stop', requestId),
+  // 语音识别（麦克风输入）：渲染层只负责采集音频，转写与密钥都在主进程。
+  asrConfigGet: (fresh) => ipcRenderer.invoke('mb-asr-config-get', !!fresh),
+  // 复用信息：智能体当前的接口 / 密钥，以及该接口能否顺带做语音识别
+  asrInheritInfo: () => ipcRenderer.invoke('mb-asr-inherit-info'),
+  asrConfigSet: (patch) => ipcRenderer.invoke('mb-asr-config-set', patch),
+  asrTranscribe: (payload) => ipcRenderer.invoke('mb-asr-transcribe', payload),
+  asrTest: (patch) => ipcRenderer.invoke('mb-asr-test', patch),
   agentSessionsList: () => ipcRenderer.invoke('mb-agent-sessions-list'),
   // 文档内问答标记：扫该文档会话里有原文锚点的提问（点标记回到对应问答）
   agentQaMarkers: (docKey) => ipcRenderer.invoke('mb-agent-qa-markers', docKey),

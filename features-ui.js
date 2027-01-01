@@ -493,25 +493,29 @@
   //  - 其他非内容协议（about: / data: 等）：没有可翻译的正文。
   const FILE_TEXT_EXT_RE = /\.(txt|text|md|markdown|json|jsonl|ndjson|xml|log|yaml|yml|toml|ini|conf|cfg|env|properties|sql|rst|tex|srt|vtt|css|js|mjs|cjs|jsx|tsx|ts|py|sh|c|cpp|h|hpp|java|go|rs|kt|php|rb|lua|tsv|csv|rtf)$/i;
 
+  // 支持整页翻译的场景：正文确实在页面真实文本节点里，译文才显示得出来。
+  // 提示里直接写清楚，用户不用猜哪些页面能整页翻译。
+  const TRANSLATE_SUPPORTED_HINT = '支持：网页、本地 HTML 文档、内置文档查看器（docx/epub/rtf 等）。';
+
   function translateSupport(tab) {
     if (!tab || !tab.webview) return { ok: false, reason: '没有可翻译的页面' };
     let url = '';
     try { url = String(tabUrl(tab) || ''); } catch (_) { url = ''; }
     if (/^mb-view:\/\/pdf\//i.test(url)) {
-      return { ok: false, reason: 'PDF 阅读器不支持整页翻译：正文画在画布上，译文不会显示，还会打乱标注位置；请改用划词翻译或智能体侧边栏。' };
+      return { ok: false, reason: 'PDF 阅读器的正文画在画布上，译文不会显示，还会打乱标注位置；请改用划词翻译或智能体侧边栏。' };
     }
     if (/^file:\/\//i.test(url)) {
       let path = url.split(/[?#]/)[0];
       try { path = decodeURIComponent(path); } catch (_) { /* 非法编码时按原串判断 */ }
       if (/\.pdf$/i.test(path)) {
-        return { ok: false, reason: 'PDF 不支持整页翻译：正文不在页面文本节点里，译文不会显示；请改用划词翻译或智能体侧边栏。' };
+        return { ok: false, reason: 'PDF 正文不在页面文本节点里，译文不会显示；请改用划词翻译或智能体侧边栏。' };
       }
       if (FILE_TEXT_EXT_RE.test(path)) {
-        return { ok: false, reason: '纯文本 / 代码页不支持整页翻译：整篇通常只有一个文本节点，只会翻到开头一段；请改用划词翻译。' };
+        return { ok: false, reason: '整篇通常只有一个文本节点，只会翻到开头一段；请改用划词翻译。' };
       }
     }
     if (!/^(https?:|file:|mb-view:)/i.test(url)) {
-      return { ok: false, reason: '当前页面不支持整页翻译。' };
+      return { ok: false, reason: '该页面没有可翻译的正文。' };
     }
     return { ok: true, reason: '' };
   }
@@ -523,7 +527,7 @@
     const sup = translateSupport(hostActiveTab());
     b.classList.toggle('mb-off', !sup.ok);
     b.setAttribute('aria-disabled', sup.ok ? 'false' : 'true');
-    b.title = sup.ok ? '整页翻译' : '整页翻译（当前页面不支持）';
+    b.title = sup.ok ? '整页翻译' : ('整页翻译（当前页面不支持）：' + sup.reason + ' ' + TRANSLATE_SUPPORTED_HINT);
     b.setAttribute('aria-label', b.title);
   }
 
@@ -1384,7 +1388,7 @@
         '<button class="mb-b" data-act="summarize"' + (state.summarizing ? ' disabled' : '') + '>整页摘要</button>' +
         '</div>' +
         '<div class="mb-note">翻译与摘要复用侧边栏智能体的模型通道，需要先配置好模型；打印与导出 PDF 会先弹系统对话框。</div>' +
-        (sup.ok ? '' : '<div class="mb-warn">' + esc(sup.reason) + '</div>') +
+        (sup.ok ? '' : '<div class="mb-warn">' + esc(sup.reason + ' ' + TRANSLATE_SUPPORTED_HINT) + '</div>') +
         (state.translateNote ? '<div class="mb-note">' + esc(state.translateNote) + '</div>' : '') +
         (state.summaryNote ? '<div class="mb-note">' + esc(state.summaryNote) + '</div>' : '') +
         (state.summary ? '<div class="mb-out">' + esc(state.summary) + '</div>' : '') +

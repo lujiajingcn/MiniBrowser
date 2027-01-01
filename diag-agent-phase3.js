@@ -20,6 +20,9 @@ const { app, BrowserWindow } = require('electron');
 const { setupAgent } = require('./agent-core');
 
 const UD = path.join(os.tmpdir(), 'mb-agent-phase3-' + process.pid);
+// 必须在 app ready 之前改 userData：本机 MiniBrowser 可能正在运行并锁着默认
+// 用户目录，Electron 建不出磁盘缓存时，file:// 加载会直接 ERR_FAILED。
+app.setPath('userData', UD);
 const OUT = path.join(UD, 'result.json');
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -93,7 +96,6 @@ async function main() {
   fs.mkdirSync(UD, { recursive: true });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
-  app.setPath('userData', UD);
   setupAgent();
   await app.whenReady();
 
@@ -173,12 +175,10 @@ async function main() {
   let shot = '';
   try {
     await js(`(() => {
-      // 按钮已改为纯图标，按 title 定位
+      // 按钮已改为纯图标，按 title 定位；设置现在是独立弹窗
       const set = Array.from(document.querySelectorAll('#sidebar-body .ag-toolbar button'))
-        .find(b => b.title === '接口与模型设置');
+        .find(b => b.title === '智能体设置');
       if (set) set.click();
-      const adv = document.querySelector('#sidebar-body .ag-adv-toggle');
-      if (adv) adv.click();
       return true;
     })()`);
     await wait(300);
@@ -187,9 +187,8 @@ async function main() {
   } catch (_) { shot = ''; }
   // 关掉设置继续对话
   await js(`(() => {
-    const set = Array.from(document.querySelectorAll('#sidebar-body .ag-toolbar button'))
-      .find(b => b.title === '接口与模型设置');
-    if (set && !document.querySelector('#sidebar-body .ag-config').classList.contains('hidden')) set.click();
+    const close = document.querySelector('.ag-dlg-close');
+    if (close) close.click();
     return true;
   })()`);
 

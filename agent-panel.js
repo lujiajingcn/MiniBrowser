@@ -30,6 +30,11 @@
   let reasoningWrap = null; // 当前回合的「思考过程」折叠块（流式 reasoning_content）
   let reasoningBody = null;
   const pendingApprovalCards = new Map(); // token -> 卡片状态，用于主进程回传/取消时同步 UI
+  // 输入框默认提示：录音时临时换成「正在聆听…」，结束后还原。
+  const INPUT_PLACEHOLDER = '提问…（Enter 发送，Shift+Enter 换行）\n鼠标双击弹出常用提问';
+  // 语音输入状态（方案 A：发送键旁的麦克风）。
+  // recording = 正在采集；busy = 正在转写；cfg = 语音识别配置的脱敏视图。
+  const asr = { recording: false, busy: false, cfg: null, startedAt: 0, tickTimer: null, inherit: null };
 
   // 历史对话交互状态：多选模式、选中集合、重命名中的项、弹出的操作菜单
   let multiSelect = false;
@@ -188,6 +193,17 @@
     showPromptMenu();
   }
 
+  /**
+   * 长说明默认折叠：正文收进 <details>，点「说明」才展开。
+   * 设置面板里原本平铺着几段上百字的说明，折起来才看得清字段。
+   */
+  function noteBlock(text) {
+    const wrap = h('details', 'ag-note-fold');
+    wrap.append(h('summary', 'ag-note-fold-sum', '说明'));
+    wrap.appendChild(h('p', 'ag-note muted', text));
+    return wrap;
+  }
+
   function buildDom() {
     body.innerHTML = '';
     const root = h('div', 'ag-root');
@@ -199,12 +215,12 @@
     newBtn.setAttribute('aria-label', '新建对话');
     newBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg>';
     const setBtn = h('button', 'ag-btn');
-    setBtn.title = '接口与模型设置';
-    setBtn.setAttribute('aria-label', '设置');
+    setBtn.title = '智能体设置';
+    setBtn.setAttribute('aria-label', '智能体设置');
     setBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>';
     // 常驻状态标识：当前登录方式（API Key / 网页端），不用打开设置就能看到。
     const authBadge = h('span', 'ag-auth-badge apikey', 'API Key');
-    authBadge.title = '当前登录方式：API Key（点「设置」切换）';
+    authBadge.title = '当前登录方式：API Key（点齿轮打开设置）';
     toolbar.append(newBtn, setBtn, authBadge);
     root.appendChild(toolbar);
 
@@ -237,7 +253,69 @@
     el.batchBar = batchBar;
     root.appendChild(batchBar);
 
-    const config = h('div', 'ag-config hidden');
+    // ---------- 智能体设置：独立弹窗 ----------
+    // 原先把 30 多项设置平铺在侧栏里，一条长滚动看不到全貌。
+    // 现在搬到独立弹窗：左侧分类导航，右侧只显示当前分类的字段；
+    // 每个分类自己保存，导航项上直接写出当前状态摘要。
+    const dlgMask = h('div', 'ag-dlg-mask hidden');
+    const dlg = h('div', 'ag-dlg');
+    const dlgHead = h('div', 'ag-dlg-head');
+    const dlgTitleBox = h('div', 'ag-dlg-titlebox');
+    dlgTitleBox.append(h('strong', 'ag-dlg-title', '智能体设置'),
+      h('span', 'ag-dlg-sub', '各分类独立保存'));
+    const dlgClose = h('button', 'ag-dlg-close');
+    dlgClose.type = 'button';
+    dlgClose.title = '关闭设置';
+    dlgClose.setAttribute('aria-label', '关闭设置');
+    dlgClose.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-close"></use></svg>';
+    dlgHead.append(dlgTitleBox, dlgClose);
+    const dlgMain = h('div', 'ag-dlg-main');
+    const dlgNav = h('nav', 'ag-dlg-nav');
+    dlgNav.setAttribute('aria-label', '设置分类');
+    const dlgPanes = h('div', 'ag-dlg-panes');
+    dlgMain.append(dlgNav, dlgPanes);
+    dlg.append(dlgHead, dlgMain);
+    dlgMask.appendChild(dlg);
+    // 弹窗挂在 body 上（不在 .ag-root 里），.hidden 的作用域规则要单独给一条。
+    const oldMask = document.querySelector('.ag-dlg-mask');
+    if (oldMask) oldMask.remove();
+    document.body.appendChild(dlgMask);
+
+    // 分类导航：左侧一项对应右侧一个详情区。
+    const DLG_CATS = [
+      ['model', '模型接口', '登录方式、接口地址、模型与密钥'],
+      ['prompt', '角色与技能', '角色、技能与委派（仅 API Key 模式生效）'],
+      ['perm', '权限与隐私', '权限模式、免确认工具、视觉输入与知识库'],
+      ['web', '网页交互', '智能体在网页里能做什么'],
+      ['asr', '语音识别', '麦克风语音输入用的识别服务'],
+      ['ext', '扩展', 'MCP server 与工作区']
+    ];
+    const dlgNavItems = {};
+    const dlgPaneBodies = {};
+    for (const [catId, catLabel, catDesc] of DLG_CATS) {
+      const item = h('button', 'ag-dlg-nav-item');
+      item.type = 'button';
+      item.dataset.cat = catId;
+      item.append(h('span', 'ag-dlg-nav-title', catLabel), h('span', 'ag-dlg-nav-sum', ''));
+      dlgNav.appendChild(item);
+      dlgNavItems[catId] = { btn: item, sum: item.querySelector('.ag-dlg-nav-sum') };
+      const pane = h('section', 'ag-dlg-pane');
+      pane.dataset.cat = catId;
+      const paneHead = h('div', 'ag-dlg-pane-head');
+      paneHead.append(h('h3', 'ag-dlg-pane-title', catLabel),
+        h('span', 'ag-dlg-pane-sub', catDesc));
+      const paneBody = h('div', 'ag-dlg-pane-body');
+      pane.append(paneHead, paneBody);
+      dlgPanes.appendChild(pane);
+      dlgPaneBodies[catId] = paneBody;
+    }
+    const paneModel = dlgPaneBodies.model;
+    const panePrompt = dlgPaneBodies.prompt;
+    const panePerm = dlgPaneBodies.perm;
+    const paneWeb = dlgPaneBodies.web;
+    const paneAsr = dlgPaneBodies.asr;
+    const paneExt = dlgPaneBodies.ext;
+
     // 登录方式：1) API Key（默认）  2) 网页端登录
     const modeRow = h('label', 'ag-row ag-mode-row');
     modeRow.append(h('span', 'ag-label', '登录方式'));
@@ -247,7 +325,7 @@
     modeSel.appendChild(new Option('API Key', 'apikey'));
     modeSel.appendChild(new Option('网页端登录', 'web'));
     modeRow.appendChild(modeSel);
-    config.appendChild(modeRow);
+    paneModel.appendChild(modeRow);
     const presetRow = h('label', 'ag-row');
     presetRow.append(h('span', 'ag-label', '预设'));
     const presetSel = h('select', 'ag-input');
@@ -292,19 +370,8 @@
     keyClearBtn.type = 'button';
     keyClearBtn.title = '删除本机保存的 API key（不可恢复，之后需要重新填写）';
     actions.append(saveBtn, testBtn, keyClearBtn);
-    // 三期高级设置：角色 / 技能 / MCP / 工作区（默认折叠，避免挤占基础设置）。
-    // 这组设置挂在两个登录模式之外：MCP / 工作区两种模式都生效，角色 / 技能 /
-    // 委派只在 API Key 模式生效，具体差异由 advancedScopeNote 说明。
-    // 左侧箭头与「历史对话」共用同一套图标：收起朝下、展开朝上。
-    const advancedToggle = h('button', 'ag-adv-toggle');
-    advancedToggle.type = 'button';
-    advancedToggle.innerHTML =
-      '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg>' +
-      '<span>高级：角色 / 技能 / MCP / 工作区</span>';
-    advancedToggle.title = '展开高级设置';
-    advancedToggle.setAttribute('aria-label', '展开高级设置');
-    advancedToggle.setAttribute('aria-expanded', 'false');
-    const advanced = h('div', 'ag-advanced hidden');
+    // 原来的「高级」折叠区拆进 4 个分类（角色技能 / 权限隐私 / 网页交互 / 扩展），
+    // 每个分类自己保存，不再共用一个「保存高级设置」。
     const advancedScopeNote = h('div', 'ag-note muted', '');
     const advancedStatus = h('div', 'ag-config-status', '');
 
@@ -326,7 +393,8 @@
     const roleDelBtn = h('button', 'ag-btn-mini danger', '删除所选');
     roleBtns.append(roleAddBtn, roleDelBtn);
 
-    const skillHead = h('div', 'ag-subhead', '技能（勾选后启用；系统提示只列索引，模型需要时调用 load_skill 加载正文）');
+    const skillHead = h('div', 'ag-subhead', '技能');
+    const skillNote = noteBlock('勾选后启用；系统提示只列索引，模型需要时调用 load_skill 加载正文。');
     const skillList = h('div', 'ag-skill-list');
 
     const delegateRow = h('label', 'ag-check');
@@ -380,11 +448,12 @@
     webDomainsInput.placeholder = 'allowlist 模式生效：weibo.com, *.weibo.com';
     webDomainsRow.appendChild(webDomainsInput);
 
-    const webInteractNote = h('div', 'ag-subhead',
-      '网页交互：默认 open 模式——智能体生成的代码会在当前网页直接执行（含 fetch / 点击 / 存储），无确认；' +
+    const webInteractNote = noteBlock(
+      '默认 open 模式——智能体生成的代码会在当前网页直接执行（含 fetch / 点击 / 存储），无确认；' +
       '切成 allowlist 后需命中下方「交互域名」白名单才允许执行。');
 
-    const mcpHead = h('div', 'ag-subhead', 'MCP server（stdio，JSON 数组；修改后点「保存高级设置」自动重连，已配置的 env/cwd 会保留）');
+    const mcpHead = h('div', 'ag-subhead', 'MCP server');
+    const mcpNote = noteBlock('stdio，JSON 数组；修改后保存会自动重连，已配置的 env/cwd 会保留。');
     const mcpInput = h('textarea', 'ag-input ag-code');
     mcpInput.rows = 3;
     mcpInput.spellcheck = false;
@@ -392,30 +461,116 @@
     const mcpStatus = h('div', 'ag-config-status', '');
     const mcpSyncBtn = h('button', 'ag-btn-mini', '重连 MCP');
 
-    const workspaceHead = h('div', 'ag-subhead', '工作区（文件工具只能访问这里）');
+    const workspaceHead = h('div', 'ag-subhead', '工作区');
+    const workspaceNote = noteBlock('文件工具只能访问这个目录。');
     const workspacePath = h('div', 'ag-workspace-path', '');
 
-    // 高级区自己的保存入口：网页端面板没有「保存」按钮，不补这个入口，
-    // 技能勾选与 MCP 文本的修改在网页端模式下就没法落盘。
+    // 每个分类一个保存入口：改哪类就点哪类的保存，互不牵连。
     const advancedActions = h('div', 'ag-config-actions');
-    const advancedSaveBtn = h('button', 'ag-btn-mini', '保存高级设置');
+    const advancedSaveBtn = h('button', 'ag-btn-mini', '保存扩展设置');
     advancedActions.append(advancedSaveBtn);
+
+    const promptActions = h('div', 'ag-config-actions');
+    const promptSaveBtn = h('button', 'ag-btn primary', '保存角色与技能');
+    promptActions.append(promptSaveBtn);
+    const promptStatus = h('div', 'ag-config-status', '');
+    const promptScopeNote = h('div', 'ag-note muted', '');
+
+    const permActions = h('div', 'ag-config-actions');
+    const permSaveBtn = h('button', 'ag-btn primary', '保存权限与隐私');
+    permActions.append(permSaveBtn);
+    const permStatus = h('div', 'ag-config-status', '');
+
+    const webInteractActions = h('div', 'ag-config-actions');
+    const webInteractSaveBtn = h('button', 'ag-btn primary', '保存网页交互');
+    webInteractActions.append(webInteractSaveBtn);
+    const webInteractStatus = h('div', 'ag-config-status', '');
 
     // 角色 / 技能 / 委派只在 API Key 模式生效：用 fieldset 包起来，
     // 网页端模式下整体 disabled（原生禁用内部控件），CSS 里同步置灰。
     const promptSettings = h('fieldset', 'ag-prompt-settings');
     promptSettings.append(roleRow, roleNameRow, rolePromptInput, roleBtns,
-      skillHead, skillList, delegateRow);
+      skillHead, skillNote, skillList, delegateRow);
 
-    advanced.append(advancedScopeNote, promptSettings, kbRow,
-      permRow, allowedRow, visionRow, webModeRow, webDomainsRow, webInteractNote,
-      mcpHead, mcpInput, mcpStatus, mcpSyncBtn,
-      workspaceHead, workspacePath, advancedActions, advancedStatus);
+    // 语音识别：独立的识别服务（接口 / 模型 / 协议 / 密钥），与智能体的模型接口无关。
+    const asrHead = h('div', 'ag-subhead', '识别服务');
+    const asrEnableRow = h('label', 'ag-check');
+    const asrEnableChk = h('input');
+    asrEnableChk.type = 'checkbox';
+    asrEnableRow.append(asrEnableChk,
+      h('span', '', '启用语音输入（录音会在停止后整段发到所配置的识别服务）'));
+    const asrInheritRow = h('label', 'ag-check');
+    const asrInheritChk = h('input');
+    asrInheritChk.type = 'checkbox';
+    asrInheritRow.append(asrInheritChk,
+      h('span', '', '复用智能体的接口与 API key（同一把密钥同时用于对话和语音识别）'));
+    const asrInheritHint = h('div', 'ag-note muted', '');
+    const asrPresetRow = h('div', 'ag-row');
+    asrPresetRow.append(h('span', 'ag-label', '服务商'));
+    const asrPresetSel = h('select', 'ag-input');
+    asrPresetRow.appendChild(asrPresetSel);
+    const asrBaseRow = h('label', 'ag-row');
+    asrBaseRow.append(h('span', 'ag-label', '接口地址'));
+    const asrBaseInput = h('input', 'ag-input');
+    asrBaseInput.type = 'text';
+    asrBaseInput.spellcheck = false;
+    asrBaseInput.placeholder = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+    asrBaseRow.appendChild(asrBaseInput);
+    const asrModelRow = h('label', 'ag-row');
+    asrModelRow.append(h('span', 'ag-label', '模型'));
+    const asrModelInput = h('input', 'ag-input');
+    asrModelInput.type = 'text';
+    asrModelInput.spellcheck = false;
+    asrModelInput.placeholder = 'qwen3-asr-flash';
+    asrModelRow.appendChild(asrModelInput);
+    const asrModeRow = h('div', 'ag-row');
+    asrModeRow.append(h('span', 'ag-label', '协议'));
+    const asrModeSel = h('select', 'ag-input');
+    asrModeSel.title = '识别服务的接口形态：OpenAI 兼容的 /audio/transcriptions，或 Qwen 兼容的 /chat/completions';
+    [['openai', 'OpenAI 兼容'], ['qwen', 'Qwen 兼容'], ['deepseek', 'DeepSeek 官方']].forEach((pair) => {
+      asrModeSel.appendChild(new Option(pair[1], pair[0]));
+    });
+    asrModeRow.appendChild(asrModeSel);
+    const asrKeyRow = h('label', 'ag-row');
+    asrKeyRow.append(h('span', 'ag-label', 'API key'));
+    const asrKeyInput = h('input', 'ag-input');
+    asrKeyInput.type = 'password';
+    asrKeyInput.autocomplete = 'off';
+    asrKeyInput.placeholder = '留空表示不修改';
+    asrKeyRow.appendChild(asrKeyInput);
+    const asrKeyStatus = h('div', 'ag-key-status', '');
+    const asrLangRow = h('div', 'ag-row');
+    asrLangRow.append(h('span', 'ag-label', '语言'));
+    const asrLangSel = h('select', 'ag-input');
+    [['zh', '中文'], ['en', '英文'], ['ja', '日文'], ['ko', '韩文'], ['auto', '自动']].forEach((pair) => {
+      asrLangSel.appendChild(new Option(pair[1], pair[0]));
+    });
+    asrLangRow.appendChild(asrLangSel);
+    const asrActions = h('div', 'ag-config-actions');
+    const asrSaveBtn = h('button', 'ag-btn primary', '保存语音设置');
+    const asrTestBtn = h('button', 'ag-btn', '测试识别');
+    const asrClearKeyBtn = h('button', 'ag-btn danger', '清除密钥');
+    asrActions.append(asrSaveBtn, asrTestBtn, asrClearKeyBtn);
+    const asrStatus = h('div', 'ag-config-status', '');
+    const asrNote = noteBlock(
+      '默认复用智能体那把 API key：DeepSeek / OpenAI / 硅基流动 / 百炼都自带语音识别，' +
+      '不需要再填一遍密钥；服务商不支持时再单独填。麦克风只在按下时采集，' +
+      '停止后整段音频才发往识别服务；识别结果只填进输入框，发送与否仍由你决定。');
+    // 分类内的字段分布：右侧详情区一次只显示当前分类的字段。
+    panePrompt.append(promptScopeNote, promptSettings, promptActions, promptStatus);
+    panePerm.append(permRow, allowedRow, visionRow, kbRow, permActions, permStatus);
+    paneWeb.append(webModeRow, webDomainsRow, webInteractNote,
+      webInteractActions, webInteractStatus);
+    paneAsr.append(asrHead, asrEnableRow, asrInheritRow, asrInheritHint,
+      asrPresetRow, asrBaseRow, asrModelRow, asrModeRow,
+      asrKeyRow, asrKeyStatus, asrLangRow, asrActions, asrStatus, asrNote);
+    paneExt.append(advancedScopeNote, mcpHead, mcpNote, mcpInput, mcpStatus, mcpSyncBtn,
+      workspaceHead, workspaceNote, workspacePath, advancedActions, advancedStatus);
 
     // API Key 模式：内容与原来完全一致。
     const apiPane = h('div', 'ag-pane');
     apiPane.append(presetRow, baseRow, modelRow, keyRow, keyStatus, pageRow, titleRow, status, actions);
-    config.appendChild(apiPane);
+    paneModel.appendChild(apiPane);
 
     // 网页端登录模式：选择服务商 → 打开网页登录 → 检测登录状态。
     const webPane = h('div', 'ag-pane hidden');
@@ -438,15 +593,11 @@
     const webProbeBtn = h('button', 'ag-btn', '检测登录状态');
     const webLogoutBtn = h('button', 'ag-btn', '退出登录');
     webActions.append(webLoginBtn, webProbeBtn, webLogoutBtn);
-    const webHint = h('div', 'ag-note muted',
+    const webHint = noteBlock(
       '网页端登录：先用浏览器登录该服务商的网页版，智能体直接复用这个登录态对话，不用 API key。' +
-      '网页端模式由网页自身回答：角色 / 技能 / 委派不生效；MCP 与工作区仍然可用（见下方「高级」）。');
+      '网页端模式由网页自身回答：角色 / 技能 / 委派不生效；MCP 与工作区仍然可用（见「扩展」分类）。');
     webPane.append(providerRow, webPageRow, webActions, webStatus, webHint);
-    config.appendChild(webPane);
-    // 高级设置对两种登录方式通用：放在两个面板之外，切换登录方式时保持可见。
-    config.appendChild(advancedToggle);
-    config.appendChild(advanced);
-    root.appendChild(config);
+    paneModel.appendChild(webPane);
 
     const context = h('div', 'ag-context hidden');
     const contextText = h('span', 'ag-context-text', '');
@@ -481,7 +632,7 @@
     const composer = h('div', 'ag-composer');
     const input = h('textarea', 'ag-input');
     input.rows = 3;
-    input.placeholder = '提问…（Enter 发送，Shift+Enter 换行）\n鼠标双击弹出常用提问';
+    input.placeholder = INPUT_PLACEHOLDER;
     input.spellcheck = false;
     // 发送/停止按钮浮在输入框右下角，和常见聊天框一致；图标按钮不占额外一行。
     const inputWrap = h('div', 'ag-input-wrap');
@@ -500,6 +651,13 @@
     addPromptBtn.setAttribute('aria-label', '存为常用提问');
     addPromptBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false">' +
       '<use href="#i-star"></use></svg>';
+    // 语音输入：麦克风与发送键并排。点一下开始录，再点一下停止并转写，
+    // 识别结果填进输入框——发送与否仍由用户决定（不改智能体的权限模型）。
+    const micBtn = h('button', 'ag-mic-btn');
+    micBtn.type = 'button';
+    micBtn.title = '语音输入';
+    micBtn.setAttribute('aria-label', '语音输入');
+    micBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-mic"></use></svg>';
     const sendBtn = h('button', 'ag-send-btn primary');
     sendBtn.type = 'button';
     sendBtn.title = '发送';
@@ -510,18 +668,29 @@
     stopBtn.title = '停止生成';
     stopBtn.setAttribute('aria-label', '停止生成');
     stopBtn.innerHTML = '<svg class="icon" aria-hidden="true" focusable="false"><use href="#i-stop"></use></svg>';
-    cActions.append(addPromptBtn, sendBtn, stopBtn);
-    inputWrap.append(input, cActions, promptMenu);
+    cActions.append(addPromptBtn, micBtn, sendBtn, stopBtn);
+    // 录音态浮层：音量条 + 计时，浮在输入框上方，不占布局、不写进输入框内容。
+    const asrLive = h('div', 'ag-asr-live hidden');
+    const asrLevelBar = h('div', 'ag-asr-level');
+    const asrLevelFill = h('i');
+    asrLevelBar.appendChild(asrLevelFill);
+    const asrLiveText = h('span', 'ag-asr-live-text', '');
+    asrLive.append(asrLevelBar, asrLiveText);
+    inputWrap.append(input, cActions, promptMenu, asrLive);
     composer.append(inputWrap);
     root.appendChild(composer);
 
     Object.assign(el, {
       toolbar, newBtn, setBtn, authBadge, history, historyHead, historyCount, historyList,
       historyToggle, historyHeadRight,
-      config, modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
+      dlgMask, dlg, dlgHead, dlgClose, dlgNav, dlgPanes, dlgNavItems, dlgPaneBodies,
+      modeSel, apiPane, webPane, providerSel, webPageChk, webStatus,
       webLoginBtn, webProbeBtn, webLogoutBtn,
       presetSel, baseInput, modelInput, keyInput, keyStatus, keyClearBtn, pageChk, titleChk, status, saveBtn, testBtn,
-      advancedToggle, advanced, advancedScopeNote, advancedSaveBtn, advancedStatus,
+      advancedScopeNote, advancedSaveBtn, advancedStatus,
+      promptActions, promptSaveBtn, promptStatus, promptScopeNote,
+      permActions, permSaveBtn, permStatus,
+      webInteractActions, webInteractSaveBtn, webInteractStatus,
       promptSettings,
       roleSel, roleNameInput, rolePromptInput, roleAddBtn, roleDelBtn,
       skillList, delegateChk, kbChk, webInteractNote, mcpInput, mcpStatus, mcpSyncBtn, workspacePath,
@@ -529,6 +698,9 @@
       todoPanel, usageLine,
       context, contextText, contextClear,
       messages, promptMenu, input, addPromptBtn, sendBtn, stopBtn,
+      micBtn, asrLive, asrLevelFill, asrLiveText,
+      asrEnableChk, asrInheritChk, asrInheritHint, asrPresetSel, asrBaseInput, asrModelInput, asrKeyInput,
+      asrKeyStatus, asrLangSel, asrModeSel, asrSaveBtn, asrTestBtn, asrClearKeyBtn, asrStatus,
       selMenu, selCopy, selAdd, selFav, selToast
     });
   }
@@ -833,16 +1005,84 @@
     syncHistoryUi();
   }
 
-  /** 与历史对话一致：收起时箭头朝下，展开时朝上，并同步提示与无障碍状态。 */
-  function syncAdvancedUi() {
-    if (!el.advancedToggle || !el.advanced) return;
-    const collapsed = el.advanced.classList.contains('hidden');
-    const use = el.advancedToggle.querySelector('use');
-    if (use) use.setAttribute('href', collapsed ? '#i-chevron-down' : '#i-chevron-up');
-    const label = collapsed ? '展开高级设置' : '收起高级设置';
-    el.advancedToggle.title = label;
-    el.advancedToggle.setAttribute('aria-label', label);
-    el.advancedToggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  // ---------- 设置弹窗：分类切换与状态摘要 ----------
+
+  /** 当前选中的设置分类。 */
+  let settingsCat = 'model';
+
+  /** 切到某个分类：左侧导航高亮，右侧只显示该分类的详情区。 */
+  function selectSettingsCategory(id) {
+    if (!el.dlgPaneBodies || !el.dlgPaneBodies[id]) return;
+    settingsCat = id;
+    for (const [catId, item] of Object.entries(el.dlgNavItems)) {
+      const on = catId === id;
+      item.btn.classList.toggle('active', on);
+      item.btn.setAttribute('aria-current', on ? 'true' : 'false');
+    }
+    for (const pane of el.dlgPanes.querySelectorAll('.ag-dlg-pane')) {
+      pane.classList.toggle('hidden', pane.dataset.cat !== id);
+    }
+    // 技能 / MCP 是异步拉的，切到那两个分类时重新拉一次，免得显示旧状态。
+    if (id === 'prompt') refreshSkills((cfg && cfg.enabledSkills) || []);
+    if (id === 'ext') refreshMcpStatus();
+  }
+
+  /** 导航项上的状态摘要：不展开也能看出当前配置成什么样。 */
+  function syncSettingsSummaries() {
+    if (!el.dlgNavItems) return;
+    const setSum = (id, text) => {
+      const item = el.dlgNavItems[id];
+      if (item && item.sum) item.sum.textContent = text;
+    };
+    const isWeb = currentAuthMode() === 'web';
+    if (isWeb) {
+      setSum('model', currentWebVendor() || '未选服务商');
+    } else {
+      setSum('model', (currentApiVendor() || '未配置接口') +
+        (keyState.hasKey ? ' · 已配密钥' : ' · 未配密钥'));
+    }
+    const roles = (cfg && cfg.roles) || [];
+    const activeRole = roles.find((r) => r && r.id === (cfg && cfg.activeRole));
+    const skillCount = ((cfg && cfg.enabledSkills) || []).length;
+    setSum('prompt', (activeRole ? activeRole.name : '默认助手') + ' · 技能 ' + skillCount);
+    const permLabel = { ask: '逐个确认', auto: '自动执行', readonly: '只读' };
+    setSum('perm', (permLabel[el.permSel.value] || el.permSel.value) +
+      ' · 知识库' + (el.kbChk.checked ? '开' : '关'));
+    setSum('web', el.webModeSel.value === 'allowlist'
+      ? ('白名单 · ' + ((cfg && cfg.webInteractDomains) || []).length + ' 个域名')
+      : '开放');
+    const asrLabel = el.asrPresetSel.options.length
+      ? el.asrPresetSel.options[el.asrPresetSel.selectedIndex].text : '';
+    setSum('asr', el.asrEnableChk.checked ? (asrLabel || '已启用') : '未启用');
+    setSum('ext', 'MCP ' + ((cfg && cfg.mcpServers) || []).length +
+      ' · 工作区' + ((cfg && cfg.workspaceRoot) ? '已设置' : '未设置'));
+  }
+
+  /** 打开设置弹窗；cat 指定落到哪个分类。 */
+  async function openSettingsDialog(cat) {
+    if (!el.dlgMask) return;
+    if (cat) settingsCat = cat;
+    el.dlgMask.classList.remove('hidden');
+    selectSettingsCategory(settingsCat);
+    // 打开时强制重读一次配置（fresh=true 让主进程丢掉内存缓存），
+    // 只刷新密钥状态，不覆盖用户正在编辑的其它字段。
+    if (api.agentConfigGet) {
+      try { applyKeyState(await api.agentConfigGet(true)); } catch (_) { /* 读不到就保持当前显示 */ }
+    }
+    // 智能体的接口 / 密钥可能刚改过，打开设置时把语音识别那块一起刷新。
+    await loadAsrInheritInfo();
+    await loadAsrConfig(true);
+    fillAsrForm(asr.cfg);
+    refreshSkills((cfg && cfg.enabledSkills) || []);
+    refreshMcpStatus();
+    syncSettingsSummaries();
+  }
+
+  /** 关闭设置弹窗：顺手清掉没保存的明文密钥。 */
+  function closeSettingsDialog() {
+    if (!el.dlgMask) return;
+    el.dlgMask.classList.add('hidden');
+    el.keyInput.value = '';
   }
 
   /** 输入框为空（含纯空白）时禁用发送图标，避免发出空消息。 */
@@ -854,6 +1094,206 @@
     if (el.addPromptBtn) {
       el.addPromptBtn.classList.toggle('hidden', !hasText || !!streamingId || preparing);
     }
+  }
+
+  // ---------- 语音输入（麦克风 → 识别 → 填入输入框） ----------
+
+  /** 刷新语音识别配置（脱敏视图）。 */
+  async function loadAsrConfig(fresh) {
+    if (!api.asrConfigGet) return null;
+    try {
+      asr.cfg = await api.asrConfigGet(!!fresh);
+    } catch (_) {
+      asr.cfg = null;
+    }
+    return asr.cfg;
+  }
+
+  /** 把配置画到「语音识别」表单上。 */
+  function fillAsrForm(c) {
+    if (!c || !el.asrBaseInput) return;
+    el.asrPresetSel.innerHTML = '';
+    for (const p of c.presets || []) el.asrPresetSel.appendChild(new Option(p.label, p.id));
+    const known = Array.from(el.asrPresetSel.options).map((o) => o.value);
+    el.asrPresetSel.value = known.indexOf(c.provider) >= 0 ? c.provider : '';
+    el.asrBaseInput.value = c.baseUrl || '';
+    el.asrModelInput.value = c.model || '';
+    el.asrModeSel.value = ['openai', 'qwen', 'deepseek'].indexOf(c.mode) >= 0 ? c.mode : 'openai';
+    el.asrEnableChk.checked = !!c.enabled;
+    el.asrInheritChk.checked = c.inheritAgent !== false;
+    el.asrKeyInput.value = '';
+    const langs = Array.from(el.asrLangSel.options).map((o) => o.value);
+    el.asrLangSel.value = langs.indexOf(c.language) >= 0 ? c.language : 'zh';
+    syncAsrKeyUi(c);
+    syncAsrModelState();
+    syncAsrInheritUi(asr.inherit);
+  }
+
+  /** 语音识别密钥的状态行（措辞与智能体那套一致）。 */
+  function syncAsrKeyUi(c) {
+    if (!el.asrKeyStatus) return;
+    if (c && c.keyUnreadable) {
+      el.asrKeyStatus.textContent = '⚠ 本机保存过语音识别密钥，但已无法解密，请重新填写并保存。';
+      el.asrKeyStatus.className = 'ag-key-status warn';
+    } else if (c && c.hasKey) {
+      el.asrKeyStatus.textContent = '● 已配置语音识别密钥 ' + ((c && c.keyPreview) || '****') +
+        (c.keyPlain ? '（警告：本机不支持加密，密钥以明文保存）' : '（已加密保存在本机）');
+      el.asrKeyStatus.className = c.keyPlain ? 'ag-key-status warn' : 'ag-key-status ok';
+    } else if (el.asrInheritChk && el.asrInheritChk.checked && asr.inherit && asr.inherit.hasAgentKey) {
+      el.asrKeyStatus.textContent = '● 已复用智能体的密钥 ' + ((asr.inherit.agentKeyPreview) || '****') +
+        '（同一把密钥，不在本机重复保存）';
+      el.asrKeyStatus.className = 'ag-key-status ok';
+    } else {
+      el.asrKeyStatus.textContent = '尚未配置语音识别密钥：填写后点「保存语音设置」。';
+      el.asrKeyStatus.className = 'ag-key-status unset';
+    }
+  }
+
+  /** 录音浮层内容：音量条 + 计时。 */
+  function setAsrLive(text, level) {
+    if (el.asrLiveText) el.asrLiveText.textContent = text || '';
+    if (el.asrLevelFill && typeof level === 'number') {
+      const pct = Math.max(0, Math.min(100, Math.round(level * 320)));
+      el.asrLevelFill.style.width = pct + '%';
+    }
+  }
+
+  function showAsrLive(on) {
+    if (el.asrLive) el.asrLive.classList.toggle('hidden', !on);
+  }
+
+  /** 识别结果并入输入框：保留用户已写的内容，识别文本追加在后面。 */
+  function insertRecognizedText(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    const cur = el.input.value.replace(/\s+$/, '');
+    el.input.value = cur ? (cur + ' ' + t) : t;
+    el.input.focus();
+    syncSendState();
+  }
+
+  /** 打开设置（麦克风还没配置时用）：直接落到「语音识别」分类。 */
+  function openSettingsPanel() {
+    openSettingsDialog('asr');
+  }
+
+  /** 点麦克风：开始 / 停止录音。 */
+  async function toggleMic() {
+    if (asr.busy) return;
+    if (asr.recording) {
+      stopMic();
+      return;
+    }
+    if (!api.asrTranscribe) {
+      note('当前环境不支持语音输入。', 'error');
+      return;
+    }
+    const cap = window.MBAsrCapture;
+    if (!cap || !cap.supported()) {
+      note('当前环境不支持麦克风采集。', 'error');
+      return;
+    }
+    const c = asr.cfg || await loadAsrConfig();
+    if (!c || !c.enabled) {
+      note('语音输入未启用：请在智能体设置里打开「语音识别」并填好接口与密钥。', 'muted');
+      openSettingsPanel();
+      return;
+    }
+    // 复用模式下用的是智能体那把 key，判断可用性要把那边一起算上。
+    const inheritInfo = asr.inherit || await loadAsrInheritInfo();
+    const hasUsableKey = !!c.hasKey ||
+      !!(c.inheritAgent && inheritInfo && inheritInfo.hasAgentKey);
+    if (!hasUsableKey) {
+      note('语音识别还没有可用的 API key：填一把，或勾选「复用智能体的接口与 API key」。', 'muted');
+      openSettingsPanel();
+      return;
+    }
+    try {
+      await cap.start({
+        onLevel: (level) => setAsrLive('', level)
+      });
+    } catch (e) {
+      note('无法开始录音：' + ((e && e.message) || e), 'error');
+      return;
+    }
+    asr.recording = true;
+    asr.startedAt = Date.now();
+    el.micBtn.classList.add('recording');
+    el.micBtn.title = '停止录音';
+    el.micBtn.setAttribute('aria-label', '停止录音');
+    el.input.placeholder = '正在聆听…（再点一次麦克风结束，Esc 取消）';
+    hidePromptMenu();
+    showAsrLive(true);
+    setAsrLive('正在聆听…', 0);
+    if (asr.tickTimer) clearInterval(asr.tickTimer);
+    asr.tickTimer = setInterval(() => {
+      const sec = Math.round((Date.now() - asr.startedAt) / 1000);
+      setAsrLive('正在聆听 · ' + sec + ' 秒', null);
+      const limit = (asr.cfg && asr.cfg.maxSeconds) || 60;
+      if (sec >= limit) stopMic();
+    }, 500);
+  }
+
+  /** 停止录音 → 转写 → 文本填入输入框。 */
+  async function stopMic() {
+    if (!asr.recording) return;
+    asr.recording = false;
+    if (asr.tickTimer) {
+      clearInterval(asr.tickTimer);
+      asr.tickTimer = null;
+    }
+    el.micBtn.classList.remove('recording');
+    el.micBtn.title = '语音输入';
+    el.micBtn.setAttribute('aria-label', '语音输入');
+    el.input.placeholder = INPUT_PLACEHOLDER;
+    const cap = window.MBAsrCapture;
+    let data = null;
+    try {
+      data = cap ? cap.stop() : null;
+    } catch (_) {
+      data = null;
+    }
+    showAsrLive(false);
+    if (!data || !data.pcmBase64) return;
+    asr.busy = true;
+    showAsrLive(true);
+    setAsrLive('识别中…', 0);
+    try {
+      const r = await api.asrTranscribe({
+        pcmBase64: data.pcmBase64,
+        sampleRate: data.sampleRate,
+        channels: data.channels
+      });
+      if (r && r.ok) {
+        const text = String(r.text || '').trim();
+        if (text) insertRecognizedText(text);
+        else note('没有识别到内容，靠近麦克风再说一遍试试。', 'muted');
+      } else {
+        note('语音识别失败：' + ((r && r.error) || '未知错误'), 'error');
+      }
+    } catch (e) {
+      note('语音识别失败：' + ((e && e.message) || e), 'error');
+    } finally {
+      asr.busy = false;
+      showAsrLive(false);
+    }
+  }
+
+  /** 放弃这次录音：不识别、不上传。 */
+  function cancelMic() {
+    if (!asr.recording) return;
+    asr.recording = false;
+    if (asr.tickTimer) {
+      clearInterval(asr.tickTimer);
+      asr.tickTimer = null;
+    }
+    const cap = window.MBAsrCapture;
+    try { if (cap) cap.cancel(); } catch (_) { /* ignore */ }
+    el.micBtn.classList.remove('recording');
+    el.micBtn.title = '语音输入';
+    el.micBtn.setAttribute('aria-label', '语音输入');
+    el.input.placeholder = INPUT_PLACEHOLDER;
+    showAsrLive(false);
   }
 
   function renderSessions() {
@@ -1734,28 +2174,44 @@
     }).catch(() => {});
   }
 
-  /** 读取高级设置表单的值；返回 null 表示 JSON 解析失败。 */
-  function advancedPatch(patch) {
-    const roleId = el.roleSel.value || 'default';
-    const roles = (cfg && cfg.roles) || [];
-    patch.activeRole = roleId;
+  // 各分类的补丁：每个分类只写自己那几个字段，
+  // 改一类不会顺手把另一类的未保存改动一起写进去。
+
+  /** 角色 / 技能 / 委派。 */
+  function patchPromptSettings(patch) {
+    patch.activeRole = el.roleSel.value || 'default';
     patch.allowDelegation = el.delegateChk.checked;
-    if (el.permSel) patch.permissionMode = el.permSel.value || 'ask';
-    if (el.kbChk) patch.knowledgeBaseEnabled = el.kbChk.checked;
-    if (el.allowedInput) {
-      patch.allowedTools = el.allowedInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-    }
-    if (el.visionSel) patch.vision = el.visionSel.value || 'auto';
-    if (el.webModeSel) patch.webInteractMode = el.webModeSel.value || 'open';
-    if (el.webDomainsInput) {
-      patch.webInteractDomains = el.webDomainsInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-    }
     // 只有技能列表确实渲染出来了才回写勾选结果；否则保留配置文件里的原值。
     if (skillsListed) {
       patch.enabledSkills = Array.from(el.skillList.querySelectorAll('input[data-skill-id]'))
         .filter((chk) => chk.checked)
         .map((chk) => chk.dataset.skillId);
     }
+    return patch;
+  }
+
+  /** 权限模式 / 免确认工具 / 视觉输入 / 知识库。 */
+  function patchPermissions(patch) {
+    if (el.permSel) patch.permissionMode = el.permSel.value || 'ask';
+    if (el.kbChk) patch.knowledgeBaseEnabled = el.kbChk.checked;
+    if (el.allowedInput) {
+      patch.allowedTools = el.allowedInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    }
+    if (el.visionSel) patch.vision = el.visionSel.value || 'auto';
+    return patch;
+  }
+
+  /** 网页交互的域名策略。 */
+  function patchWebInteract(patch) {
+    if (el.webModeSel) patch.webInteractMode = el.webModeSel.value || 'open';
+    if (el.webDomainsInput) {
+      patch.webInteractDomains = el.webDomainsInput.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    }
+    return patch;
+  }
+
+  /** MCP server 列表；JSON 非法时返回 null 并在状态行报错。 */
+  function patchMcpServers(patch) {
     try {
       const servers = JSON.parse(el.mcpInput.value.trim() || '[]');
       if (!Array.isArray(servers)) throw new Error('不是数组');
@@ -1809,6 +2265,61 @@
     // 没有任何可清除的东西时，「清除密钥」置灰，避免误以为点它能改状态。
     el.keyClearBtn.disabled = !keyState.hasKey && !keyState.keyUnreadable;
     syncAuthBadge();
+  }
+
+  /** 模型名输入框的状态：DeepSeek 官方语音识别不需要模型名。 */
+  function syncAsrModelState() {
+    const isDeepseek = el.asrModeSel.value === 'deepseek';
+    el.asrModelInput.disabled = isDeepseek;
+    el.asrModelInput.placeholder = isDeepseek ? 'DeepSeek 语音识别不需要模型名' : 'qwen3-asr-flash / whisper-1';
+    if (isDeepseek) el.asrModelInput.value = '';
+  }
+
+  /** 「复用智能体配置」的界面状态：能不能复用、复用的是什么。 */
+  function syncAsrInheritUi(info) {
+    if (!el.asrInheritChk) return;
+    const inherited = !!el.asrInheritChk.checked;
+    el.asrBaseInput.disabled = inherited;
+    el.asrKeyInput.disabled = inherited;
+    // 复用模式下没有单独保存的密钥，「清除密钥」没有意义。
+    if (el.asrClearKeyBtn) el.asrClearKeyBtn.disabled = inherited;
+    if (inherited) {
+      el.asrBaseInput.placeholder = (info && info.agentBaseUrl) || '（智能体还没有配置接口）';
+      el.asrKeyInput.placeholder = (info && info.hasAgentKey)
+        ? ('已复用：' + ((info && info.agentKeyPreview) || '****'))
+        : '（智能体还没有配置密钥）';
+    } else {
+      el.asrBaseInput.placeholder = 'https://api.deepseek.com/v1';
+      el.asrKeyInput.placeholder = '留空表示不修改';
+    }
+    if (!el.asrInheritHint) return;
+    if (!info || !info.agentBaseUrl) {
+      el.asrInheritHint.textContent = '智能体还没有配置模型接口：先在上面填好接口与 API key，这里就能一键复用。';
+      return;
+    }
+    const cap = info.capability || {};
+    if (cap.supported) {
+      el.asrInheritHint.textContent = '当前模型服务商「' + (cap.label || info.agentBaseUrl) + '」自带语音识别：' +
+        (cap.reason || '') + '。勾选后语音识别直接用智能体那把 key，不用再填一遍。';
+    } else if (cap.unsupported) {
+      el.asrInheritHint.textContent = '当前模型服务商不提供语音识别接口（' + (cap.reason || '') +
+        '），语音识别需要单独配置一家识别服务。';
+    } else {
+      el.asrInheritHint.textContent = (cap.reason || '') + ' 可以勾选复用先试，不通再单独配置。';
+    }
+  }
+
+  /** 拉取智能体当前的接口 / 密钥状态，以及「这个接口能不能顺带做语音识别」。 */
+  async function loadAsrInheritInfo() {
+    if (!api.asrInheritInfo) return null;
+    try {
+      const info = await api.asrInheritInfo();
+      asr.inherit = info;
+      syncAsrInheritUi(info);
+      return info;
+    } catch (_) {
+      return null;
+    }
   }
 
   function fillConfig(c) {
@@ -1899,7 +2410,7 @@
     el.authBadge.classList.toggle('unset', keyClass === 'unset');
     el.authBadge.classList.toggle('warn', keyClass === 'warn');
     el.authBadge.title = '当前登录方式：' + base + (vendor ? '（' + vendor + '）' : '') +
-      keyNote + '（点「设置」切换）';
+      keyNote + '（点齿轮打开设置）';
     el.authBadge.setAttribute('aria-label', el.authBadge.title);
   }
 
@@ -1912,13 +2423,19 @@
     el.promptSettings.setAttribute('aria-disabled', disabled ? 'true' : 'false');
   }
 
-  /** 高级区适用范围说明：网页端模式下明确标注哪些项不生效。 */
+  /** 适用范围说明：网页端模式下明确标注哪些项不生效。 */
   function syncAdvancedScope() {
-    if (!el.advancedScopeNote) return;
     const isWeb = currentAuthMode() === 'web';
-    el.advancedScopeNote.textContent = isWeb
-      ? '网页端登录：MCP / 工作区生效；角色 / 技能 / 委派仅 API Key 模式生效。'
-      : 'MCP / 工作区 / 角色 / 技能均对当前登录方式生效。';
+    if (el.advancedScopeNote) {
+      el.advancedScopeNote.textContent = isWeb
+        ? '网页端登录：MCP / 工作区同样生效。'
+        : 'MCP / 工作区均对当前登录方式生效。';
+    }
+    if (el.promptScopeNote) {
+      el.promptScopeNote.textContent = isWeb
+        ? '网页端登录：角色 / 技能 / 委派不生效（仅 API Key 模式可用）。'
+        : '';
+    }
   }
 
   /** 切换登录方式面板；persist=true 时把选择写进配置文件。 */
@@ -2401,25 +2918,17 @@
         }
       }
     });
+    // 齿轮：打开 / 关闭独立设置弹窗。
     el.setBtn.addEventListener('click', async () => {
-      const willOpen = el.config.classList.contains('hidden');
-      el.config.classList.toggle('hidden');
-      if (!willOpen) {
-        // 收起时清掉没保存的明文：面板只是隐藏，DOM 里不该继续留着它。
-        el.keyInput.value = '';
-        return;
-      }
-      // 打开时强制重读一次配置（fresh=true 让主进程丢掉内存缓存），
-      // 只刷新密钥状态，不覆盖用户正在编辑的其它字段。
-      if (!api.agentConfigGet) return;
-      try {
-        applyKeyState(await api.agentConfigGet(true));
-      } catch (_) { /* 读不到就保持当前显示 */ }
+      if (!el.dlgMask) return;
+      if (el.dlgMask.classList.contains('hidden')) await openSettingsDialog();
+      else closeSettingsDialog();
     });
     // 登录方式切换：API Key（默认）/ 网页端登录
     el.modeSel.addEventListener('change', () => {
       applyAuthMode(el.modeSel.value, true);
       if (currentAuthMode() === 'web') refreshWebStatus();
+      syncSettingsSummaries();
     });
     el.providerSel.addEventListener('change', () => {
       el.webStatus.textContent = '';
@@ -2463,15 +2972,7 @@
     el.pageChk.addEventListener('change', () => {
       el.webPageChk.checked = el.pageChk.checked;
     });
-    // 三期：高级区折叠 / 角色增删改 / MCP 手动重连
-    el.advancedToggle.addEventListener('click', () => {
-      el.advanced.classList.toggle('hidden');
-      syncAdvancedUi();
-      if (!el.advanced.classList.contains('hidden')) {
-        refreshSkills((cfg && cfg.enabledSkills) || []);
-        refreshMcpStatus();
-      }
-    });
+    // 三期：角色增删改 / MCP 手动重连
     el.roleAddBtn.addEventListener('click', async () => {
       if (!api.agentConfigSet) return;
       // 网页端模式下这块已置灰禁用，这里再兜一层，避免脚本/回车等方式绕过。
@@ -2486,17 +2987,17 @@
       const id = 'role-' + Date.now().toString(36);
       const roles = ((cfg && cfg.roles) || []).concat([{ id, name, systemPrompt: prompt, skills: [] }]);
       const patch = { roles, activeRole: id };
-      if (advancedPatch(patch) === null) return;
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);
         el.roleNameInput.value = '';
         el.rolePromptInput.value = '';
-        el.advancedStatus.textContent = '已添加角色：' + name;
-        el.advancedStatus.className = 'ag-config-status';
+        el.promptStatus.textContent = '已添加角色：' + name;
+        el.promptStatus.className = 'ag-config-status';
+        syncSettingsSummaries();
       } else {
-        el.advancedStatus.textContent = '添加失败：' + ((r && r.error) || '未知错误');
-        el.advancedStatus.className = 'ag-config-status warn';
+        el.promptStatus.textContent = '添加失败：' + ((r && r.error) || '未知错误');
+        el.promptStatus.className = 'ag-config-status warn';
       }
     });
     el.roleDelBtn.addEventListener('click', async () => {
@@ -2506,15 +3007,15 @@
       if (id === 'default') return;
       const roles = ((cfg && cfg.roles) || []).filter((r) => r.id !== id);
       const patch = { roles, activeRole: 'default' };
-      if (advancedPatch(patch) === null) return;
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);
-        el.advancedStatus.textContent = '已删除角色';
-        el.advancedStatus.className = 'ag-config-status';
+        el.promptStatus.textContent = '已删除角色';
+        el.promptStatus.className = 'ag-config-status';
+        syncSettingsSummaries();
       } else {
-        el.advancedStatus.textContent = '删除失败：' + ((r && r.error) || '未知错误');
-        el.advancedStatus.className = 'ag-config-status warn';
+        el.promptStatus.textContent = '删除失败：' + ((r && r.error) || '未知错误');
+        el.promptStatus.className = 'ag-config-status warn';
       }
     });
     el.mcpSyncBtn.addEventListener('click', async () => {
@@ -2524,22 +3025,86 @@
       el.mcpStatus.textContent = (list || []).map((s) =>
         s.id + '：' + (s.ok ? '已连接（' + s.tools.length + ' 工具）' : '失败 — ' + s.error)).join('；') || '无 MCP server';
     });
-    // 高级区独立保存：两种登录方式下都能落盘技能勾选 / MCP / 角色等配置。
+    // 扩展分类独立保存：这里只落盘 MCP server 列表。
     el.advancedSaveBtn.addEventListener('click', async () => {
       if (!api.agentConfigSet) return;
       const patch = {};
-      if (advancedPatch(patch) === null) return;
+      if (patchMcpServers(patch) === null) return;
       el.advancedStatus.textContent = '正在保存…';
       el.advancedStatus.className = 'ag-config-status';
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);
-        el.advancedStatus.textContent = '已保存高级设置。';
+        el.advancedStatus.textContent = '已保存扩展设置。';
         el.advancedStatus.className = 'ag-config-status ok';
+        syncSettingsSummaries();
       } else {
         el.advancedStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
         el.advancedStatus.className = 'ag-config-status warn';
       }
+    });
+    // 角色与技能 / 权限与隐私 / 网页交互：三个分类各自保存，互不影响。
+    el.promptSaveBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const patch = patchPromptSettings({});
+      el.promptStatus.textContent = '正在保存…';
+      el.promptStatus.className = 'ag-config-status';
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.promptStatus.textContent = '已保存角色与技能设置。';
+        el.promptStatus.className = 'ag-config-status ok';
+        syncSettingsSummaries();
+      } else {
+        el.promptStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+        el.promptStatus.className = 'ag-config-status warn';
+      }
+    });
+    el.permSaveBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const patch = patchPermissions({});
+      el.permStatus.textContent = '正在保存…';
+      el.permStatus.className = 'ag-config-status';
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.permStatus.textContent = '已保存权限与隐私设置。';
+        el.permStatus.className = 'ag-config-status ok';
+        syncSettingsSummaries();
+      } else {
+        el.permStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+        el.permStatus.className = 'ag-config-status warn';
+      }
+    });
+    el.webInteractSaveBtn.addEventListener('click', async () => {
+      if (!api.agentConfigSet) return;
+      const patch = patchWebInteract({});
+      el.webInteractStatus.textContent = '正在保存…';
+      el.webInteractStatus.className = 'ag-config-status';
+      const r = await api.agentConfigSet(patch);
+      if (r && r.ok) {
+        fillConfig(r.config);
+        el.webInteractStatus.textContent = '已保存网页交互设置。';
+        el.webInteractStatus.className = 'ag-config-status ok';
+        syncSettingsSummaries();
+      } else {
+        el.webInteractStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+        el.webInteractStatus.className = 'ag-config-status warn';
+      }
+    });
+    // 弹窗：分类切换 / 关闭按钮 / 点遮罩关闭 / Esc 关闭。
+    for (const [catId, item] of Object.entries(el.dlgNavItems)) {
+      item.btn.addEventListener('click', () => selectSettingsCategory(catId));
+    }
+    el.dlgClose.addEventListener('click', closeSettingsDialog);
+    el.dlgMask.addEventListener('mousedown', (e) => {
+      if (e.target === el.dlgMask) closeSettingsDialog();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (!el.dlgMask || el.dlgMask.classList.contains('hidden')) return;
+      e.preventDefault();
+      closeSettingsDialog();
     });
     el.presetSel.addEventListener('change', () => {
       const p = (cfg && cfg.presets || []).find((x) => x.id === el.presetSel.value);
@@ -2547,6 +3112,7 @@
       el.baseInput.value = p.baseUrl;
       el.modelInput.value = p.model;
       syncAuthBadge();
+      syncSettingsSummaries();
     });
     // 自定义接口地址时，徽标跟着主机名实时更新
     el.baseInput.addEventListener('input', syncAuthBadge);
@@ -2559,12 +3125,12 @@
         autoTitle: el.titleChk.checked
       };
       if (el.keyInput.value) patch.apiKey = el.keyInput.value;
-      if (advancedPatch(patch) === null) return;
       const r = await api.agentConfigSet(patch);
       if (r && r.ok) {
         fillConfig(r.config);
         el.keyInput.value = '';
         el.status.textContent = '已保存。';
+        syncSettingsSummaries();
       } else {
         el.status.textContent = '保存失败：' + ((r && r.error) || '未知错误');
         el.status.className = 'ag-config-status warn';
@@ -2621,6 +3187,93 @@
     }, true);
     el.input.addEventListener('input', syncSendState);
     el.sendBtn.addEventListener('click', send);
+    el.micBtn.addEventListener('click', () => { toggleMic(); });
+    // 语音识别设置：复用智能体密钥 / 预设联动 / 保存 / 测试 / 清除密钥
+    el.asrInheritChk.addEventListener('change', () => {
+      const info = asr.inherit;
+      if (el.asrInheritChk.checked && info) {
+        const cap = info.capability || {};
+        if (info.agentBaseUrl) el.asrBaseInput.value = info.agentBaseUrl;
+        if (cap.mode) el.asrModeSel.value = cap.mode;
+        if (cap.mode === 'deepseek') el.asrModelInput.value = '';
+        else if (cap.model) el.asrModelInput.value = cap.model;
+      }
+      syncAsrModelState();
+      syncAsrInheritUi(info);
+      syncAsrKeyUi(asr.cfg);
+    });
+    el.asrPresetSel.addEventListener('change', () => {
+      const id = el.asrPresetSel.value;
+      const list = (asr.cfg && asr.cfg.presets) || [];
+      const p = list.find((x) => x.id === id);
+      if (!p) return;
+      el.asrBaseInput.value = p.baseUrl || '';
+      el.asrModelInput.value = p.model || '';
+      el.asrModeSel.value = ['openai', 'qwen', 'deepseek'].indexOf(p.mode) >= 0 ? p.mode : 'openai';
+      syncAsrModelState();
+      el.asrStatus.textContent = '';
+    });
+    el.asrSaveBtn.addEventListener('click', async () => {
+      if (!api.asrConfigSet) return;
+      const inherited = !!el.asrInheritChk.checked;
+      const patch = {
+        enabled: el.asrEnableChk.checked,
+        inheritAgent: inherited,
+        provider: el.asrPresetSel.value || 'custom',
+        baseUrl: el.asrBaseInput.value,
+        model: el.asrModelInput.value,
+        mode: el.asrModeSel.value || 'openai',
+        language: el.asrLangSel.value || 'zh'
+      };
+      // 复用模式下不提交密钥：请求时直接用智能体那把，这里再存一份反而会过期。
+      if (!inherited && el.asrKeyInput.value) patch.apiKey = el.asrKeyInput.value;
+      el.asrStatus.textContent = '正在保存…';
+      el.asrStatus.className = 'ag-config-status';
+      const r = await api.asrConfigSet(patch);
+      if (r && r.ok) {
+        asr.cfg = r.config;
+        fillAsrForm(r.config);
+        el.asrStatus.textContent = '语音设置已保存。';
+        el.asrStatus.className = 'ag-config-status ok';
+      } else {
+        el.asrStatus.textContent = '保存失败：' + ((r && r.error) || '未知错误');
+        el.asrStatus.className = 'ag-config-status warn';
+      }
+    });
+    el.asrTestBtn.addEventListener('click', async () => {
+      if (!api.asrTest) return;
+      const patch = {
+        baseUrl: el.asrBaseInput.value,
+        model: el.asrModelInput.value,
+        mode: el.asrModeSel.value || 'openai',
+        language: el.asrLangSel.value || 'zh'
+      };
+      if (el.asrKeyInput.value) patch.apiKey = el.asrKeyInput.value;
+      el.asrStatus.textContent = '正在测试…';
+      el.asrStatus.className = 'ag-config-status';
+      const r = await api.asrTest(patch);
+      if (r && r.ok) {
+        el.asrStatus.textContent = '连接正常' + (r.note ? '：' + r.note : '');
+        el.asrStatus.className = 'ag-config-status ok';
+      } else {
+        el.asrStatus.textContent = '连接失败：' + ((r && r.error) || '未知错误');
+        el.asrStatus.className = 'ag-config-status warn';
+      }
+    });
+    el.asrClearKeyBtn.addEventListener('click', async () => {
+      if (!api.asrConfigSet) return;
+      if (!window.confirm('清除本机保存的语音识别密钥？清除后需要重新填写才能继续用语音输入。')) return;
+      const r = await api.asrConfigSet({ apiKey: '' });
+      if (r && r.ok) {
+        asr.cfg = r.config;
+        fillAsrForm(r.config);
+        el.asrStatus.textContent = '已清除语音识别密钥。';
+        el.asrStatus.className = 'ag-config-status ok';
+      } else {
+        el.asrStatus.textContent = '清除失败：' + ((r && r.error) || '未知错误');
+        el.asrStatus.className = 'ag-config-status warn';
+      }
+    });
     el.stopBtn.addEventListener('click', () => {
       if (!streamingId) return;
       // 网页端模式没有主进程请求，改为中断网页端轮询。
@@ -2644,6 +3297,12 @@
       // isComposing / keyCode 229 覆盖大多数输入法；composing 与宽限窗口覆盖
       // 「候选词确认时 compositionend 已经结束，但 Enter 才到达」的实现。
       if (composing || e.isComposing || e.keyCode === 229) return;
+      // 录音中按 Esc：放弃这次录音（不识别、不上传）。
+      if (e.key === 'Escape' && asr.recording) {
+        e.preventDefault();
+        cancelMic();
+        return;
+      }
       if (e.key === 'Escape' && promptMenuEl && !promptMenuEl.classList.contains('hidden')) {
         e.preventDefault();
         hidePromptMenu();
@@ -2732,7 +3391,7 @@
 
   buildDom();
   wire();
-  syncAdvancedUi();
+  selectSettingsCategory(settingsCat);
   syncAuthBadge();
   syncSendState();
   // 恢复上次的历史列表收起状态（默认展开）。
@@ -2746,6 +3405,9 @@
   if (api.agentConfigGet) {
     api.agentConfigGet().then((c) => {
       fillConfig(c);
+      // 语音识别配置独立一份，启动时一起拉回来
+      // （先拿智能体的接口 / 密钥状态，再填表单，继承开关才知道能不能用）。
+      loadAsrInheritInfo().then(loadAsrConfig).then(fillAsrForm);
       // 网页端登录模式：启动时顺手检测一次登录状态。
       if (currentAuthMode() === 'web') refreshWebStatus();
     }).catch(() => {});
