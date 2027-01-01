@@ -38,9 +38,11 @@ const pinBtn = document.getElementById('pin');
 const deboldBtn = document.getElementById('debold');
 const grayscaleBtn = document.getElementById('grayscale');
 const nightModeBtn = document.getElementById('night-mode');
-const plainTextBtn = document.getElementById('plain-text');
 const zoomMenu = document.getElementById('zoom-menu');
 const zoomMenuList = document.getElementById('zoom-menu-list');
+const toolMoreBtn = document.getElementById('tool-more');
+const toolMoreMenu = document.getElementById('tool-more-menu');
+const toolMoreMenuList = document.getElementById('tool-more-menu-list');
 const settingsPanel = document.getElementById('settings-panel');
 const setHomeInput = document.getElementById('set-home');
 const setEngineSel = document.getElementById('set-engine');
@@ -426,7 +428,6 @@ function createTab(url, setActive = true, options = {}) {
     loading: false,
     zoomLevel: 0,
     fitWidth: false, // 是否处于「适应宽度」保持态（缩放随窗口宽度自动适配）
-    plainText: false, // 是否已开启「纯文本视图」
     webview: null
   };
   // 恢复「适应宽度」记忆：优先本次会话传入，其次按文档 URL 查设置。
@@ -529,9 +530,9 @@ function setActiveTab(id) {
   updateDeboldButton();
   updateGrayscaleButton();
   updateNightModeButton();
-  updatePlainTextButton();
   // 切标签后缩放菜单里的档位就不再对应当前标签了，直接收起。
   hideZoomMenu();
+  hideToolMoreMenu();
   // did-start/stop-loading 只更新活动标签的加载条，后台标签的状态变化不会反映到工具栏。
   // 切标签时必须按新标签的 loading 状态补齐，否则会显示上一个标签的转圈/✕。
   loadingBar.classList.toggle('active', !!t.loading);
@@ -1161,6 +1162,7 @@ async function enterTileMode() {
   endTileDrag();
   if (typeof hideContextMenu === 'function') hideContextMenu();
   if (typeof hideZoomMenu === 'function') hideZoomMenu();
+  if (typeof hideToolMoreMenu === 'function') hideToolMoreMenu();
   if (typeof closeBookmarksPopover === 'function') closeBookmarksPopover();
   if (typeof closePanelsOnOutsideClick === 'function') closePanelsOnOutsideClick();
   if (findBar && !findBar.classList.contains('hidden') && typeof closeFindBar === 'function') closeFindBar();
@@ -1853,88 +1855,6 @@ function applyPageGrayscale(webview, on) {
   }
 }
 
-// ---------- 纯文本视图 ----------
-// 把当前页面渲染成「只有文字」的视图：提取 innerText 后放进一个铺满视口的
-// <pre> 覆盖层，原页面 DOM 保持不动（关闭时移除覆盖层即可完整恢复）。
-//
-// 为什么不直接注入重置 CSS：网站的 !important、内联 style、shadow DOM
-// 都会让「去掉样式」不彻底；覆盖层是行内样式 + 最高 z-index，与网站样式隔离。
-// 覆盖层的文字仍可选中复制；页面动态更新时文本是开启那一刻的快照。
-const PLAIN_TEXT_OVERLAY_ID = '__mb_plain_text_view';
-
-const PLAIN_TEXT_SCRIPT = `(function(on) {
-  var ID = '${PLAIN_TEXT_OVERLAY_ID}';
-  // 夜间阅读开启时覆盖层同样黑底白字，与文档反色保持一致。
-  // 注意：深色占位标记在本脚本里只允许出现这一次——宿主用 String.replace
-  // 替换首个匹配，注释里再写这个标记会把真正的占位符顶掉（踩过）。
-  var palette = DARK_FLAG ? { bg: '#0d1117', fg: '#e6edf3' } : { bg: '#ffffff', fg: '#111111' };
-  var prev = document.getElementById(ID);
-  if (!on) {
-    if (prev) prev.remove();
-    if (document.documentElement) document.documentElement.style.overflow = '';
-    return { on: false, removed: !!prev };
-  }
-  if (prev) return { on: true, reused: true, chars: (prev.textContent || '').length };
-
-  var host = document.body || document.documentElement;
-  if (!host) return { on: false, error: 'no-body' };
-
-  var text = '';
-  try { text = host.innerText || ''; } catch (_) {}
-  if (!text.trim()) {
-    // 正文全在 iframe 里时（嵌入式阅读器常见），补取同源 iframe 的文字。
-    var parts = [];
-    var frames = document.getElementsByTagName('iframe');
-    for (var i = 0; i < frames.length; i++) {
-      try {
-        var d = frames[i].contentDocument;
-        if (d && d.body) {
-          var s = d.body.innerText || d.body.textContent || '';
-          if (s.trim()) parts.push(s.trim());
-        }
-      } catch (_) { /* 跨域 iframe 跳过 */ }
-    }
-    text = parts.join('\\n\\n');
-  }
-  if (!text.trim()) {
-    try { text = host.textContent || ''; } catch (_) {}
-  }
-  text = String(text).replace(/\\r\\n?/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
-
-  var pre = document.createElement('pre');
-  pre.id = ID;
-  // 关键属性全部 !important：否则会被引擎注入的「完全透明」CSS
-  // （background:transparent !important）等规则反向覆盖。
-  pre.setAttribute('style',
-    'position:fixed !important;top:0 !important;left:0 !important;' +
-    'right:0 !important;bottom:0 !important;z-index:2147483647 !important;' +
-    'box-sizing:border-box !important;margin:0 !important;padding:24px 32px !important;' +
-    'background:' + palette.bg + ' !important;color:' + palette.fg + ' !important;' +
-    'font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif !important;' +
-    'white-space:pre-wrap !important;word-break:break-word !important;overflow-wrap:break-word !important;' +
-    'overflow:auto !important;text-align:left !important;' +
-    'user-select:text !important;-webkit-user-select:text !important;');
-  pre.textContent = text;
-  host.appendChild(pre);
-  try { document.documentElement.style.overflow = 'hidden'; } catch (_) {}
-  return { on: true, chars: text.length };
-})(ON_FLAG)`;
-
-/** 对单个 webview 开启/关闭纯文本覆盖层。dark=当前夜间阅读态（覆盖层配色跟随）。 */
-function applyPagePlainText(webview, on, dark) {
-  if (!webview || typeof webview.executeJavaScript !== 'function') return;
-  try {
-    const p = webview.executeJavaScript(
-      PLAIN_TEXT_SCRIPT.replace('ON_FLAG', on ? 'true' : 'false')
-        .replace('DARK_FLAG', dark ? 'true' : 'false')
-    );
-    // 页面正在导航时 executeJavaScript 会 reject，忽略即可（dom-ready 时会补做）
-    if (p && typeof p.catch === 'function') p.catch(() => {});
-  } catch (_) {
-    /* ignore */
-  }
-}
-
 // ---------- 夜间阅读（文档黑底白字） ----------
 //
 // 三类本地文档渲染路径不同，反色手段按路径分派：
@@ -2365,12 +2285,9 @@ function showPageContextMenu(x, y) {
   item('不透明', () => setTransparentLevel(0), lvT === 0, true);
   item('透明背景', () => setTransparentLevel(1), lvT === 1, true);
   item('只留文字', () => setTransparentLevel(2), lvT === 2, true);
-  // 纯文本视图也放进右键菜单：无框模式下工具栏被隐藏，按钮点不到。
-  const ptTab = activeTab();
-  const plainTextOn = !!(ptTab && ptTab.plainText);
-  item(plainTextOn ? '退出纯文本视图' : '进入纯文本视图', togglePlainText, plainTextOn);
   // 夜间模式（全局开关）：网页 / PDF / 转换文档 / 纯文本统一由 settings.docDark 决定。
-  const darkUrl = ptTab ? String(ptTab.url || '') : '';
+  const darkTab = activeTab();
+  const darkUrl = darkTab ? String(darkTab.url || '') : '';
   if (isDocDarkTargetUrl(darkUrl) || isWebNightTargetUrl(darkUrl)) {
     const darkOn = !!(settings && settings.docDark);
     item(darkOn ? '退出夜间阅读' : '进入夜间阅读', toggleDocDarkFromMenu, darkOn);
@@ -2569,6 +2486,13 @@ document.addEventListener('mousedown', (e) => {
   if (zoomMenu && !zoomMenu.classList.contains('hidden') &&
       !zoomMenu.contains(e.target) && e.target !== zoomBtn) {
     hideZoomMenu();
+  }
+  // 更多工具菜单：点它自己或菜单按钮以外的地方都收起。
+  // 菜单按钮的 click 里做开合切换，这里豁免它，避免「mousedown 关、click 又开」。
+  if (toolMoreMenu && !toolMoreMenu.classList.contains('hidden') &&
+      !toolMoreMenu.contains(e.target) &&
+      !(toolMoreBtn && (e.target === toolMoreBtn || toolMoreBtn.contains(e.target)))) {
+    hideToolMoreMenu();
   }
 });
 
@@ -2903,9 +2827,6 @@ function wireWebview(tab) {
     // 用 force=true 让主文档的 insertCSS 也重新注入一遍 —— 导航会清掉旧样式。
     if (deboldEnabled) applyPageDebold(wv, true, true);
     if (grayscaleEnabled) applyPageGrayscale(wv, true);
-    // 纯文本覆盖层是 DOM 节点，导航后随旧文档一起消失，必须在 dom-ready 重建。
-    // 不能放在 did-navigate：那时新页面尚未加载，会提取到空白文档的文本。
-    if (tab.plainText) applyPagePlainText(wv, true, effectiveDocDark(tab.url));
     // 夜间阅读：PDF 阅读器 API / 转换文档深色属性 / 文本页注入，导航后一并补放。
     applyDocDarkToTab(tab, true);
     // 完全透明模式同理：页面导航后需重新注入「清掉所有元素背景」的 CSS，
@@ -6884,6 +6805,156 @@ zoomBtn.addEventListener('click', (e) => {
   showZoomMenu();
 });
 
+// ---------- 更多工具菜单（收拢低频工具栏按钮） ----------
+// 工具栏按钮一度多到 25 个，1200px 窗口要占三行。把低频 / 模式类按钮收进
+// 「更多工具」菜单：按钮仍留在 DOM 中（功能与既有脚本依赖不变），只是从工具栏
+// 隐藏；菜单项点击时转发按钮的 click()，因此各按钮原有逻辑无需改动。
+// 菜单每次打开时重建，实时反映 aria-pressed 选中态；菜单内任一开关开启时
+// 「更多工具」按钮高亮，避免收起后看不出还有模式在生效。
+const TOOL_MORE_ITEMS = [
+  { group: '知识管理' },
+  { id: 'mb-kb-btn', label: '个人知识库' },
+  { id: 'mb-notes-btn', label: '笔记' },
+  { id: 'mb-wordbook-btn', label: '单词本' },
+  { group: '保存与收藏' },
+  { id: 'video-dl', label: '下载页面视频' },
+  { id: 'save-page', label: '保存页面（离线查看）' },
+  { id: 'saved-pages', label: '已保存页面' },
+  { id: 'doc-library', label: '文档库' },
+  { id: 'text-clips', label: '文字收藏' },
+  { id: 'mb-feat-readlater', label: '加入稍后读' },
+  { group: '页面处理' },
+  { id: 'eraser', label: '橡皮擦（删除页面元素）' },
+  { id: 'debold', label: '去除粗体' },
+  { id: 'grayscale', label: '黑白模式' },
+  { id: 'night-mode', label: '夜间模式' },
+  { group: '窗口' },
+  { id: 'pin', label: '钉在桌面' },
+  { id: 'tile-tabs', label: '并排显示标签页' }
+];
+
+function hideToolMoreMenu() {
+  if (!toolMoreMenu) return;
+  toolMoreMenu.classList.add('hidden');
+  if (toolMoreBtn) toolMoreBtn.setAttribute('aria-expanded', 'false');
+}
+
+function buildToolMoreMenu() {
+  if (!toolMoreMenuList) return;
+  toolMoreMenuList.innerHTML = '';
+  // 注入类按钮（知识库 / 笔记 / 单词本 / 稍后读）可能尚未挂载：整组都没有项时
+  // 不显示分组标题，避免出现空标题。
+  let pendingGroup = null;
+  TOOL_MORE_ITEMS.forEach((it) => {
+    if (it.group) {
+      pendingGroup = it.group;
+      return;
+    }
+    const target = document.getElementById(it.id);
+    if (!target) return;
+    if (pendingGroup !== null) {
+      const label = document.createElement('li');
+      label.className = 'menu-label';
+      label.textContent = pendingGroup;
+      toolMoreMenuList.appendChild(label);
+      pendingGroup = null;
+    }
+    const li = document.createElement('li');
+    li.setAttribute('role', target.hasAttribute('aria-pressed') ? 'menuitemcheckbox' : 'menuitem');
+    li.dataset.toolId = it.id;
+    li.textContent = it.label;
+    if (target.title) li.title = target.title;
+    if (target.disabled) li.classList.add('disabled');
+    if (target.getAttribute('aria-pressed') === 'true') {
+      li.classList.add('selected');
+      li.setAttribute('aria-checked', 'true');
+    } else if (target.hasAttribute('aria-pressed')) {
+      li.setAttribute('aria-checked', 'false');
+    }
+    li.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!target.disabled) {
+        try { target.click(); } catch (_) { /* ignore */ }
+      }
+      // 按钮 click 处理里大多同步更新 aria-pressed；立刻刷新激活态，
+      // 不等 MutationObserver 的异步回调（菜单收起后的视觉效果更即时）。
+      syncToolMoreIndicators();
+      hideToolMoreMenu();
+    });
+    toolMoreMenuList.appendChild(li);
+  });
+}
+
+function openToolMoreMenu() {
+  if (!toolMoreMenu || !toolMoreBtn) return;
+  if (typeof hideContextMenu === 'function') hideContextMenu();
+  if (typeof hideZoomMenu === 'function') hideZoomMenu();
+  syncToolMoreIndicators();
+  buildToolMoreMenu();
+  toolMoreMenu.classList.remove('hidden');
+  toolMoreBtn.setAttribute('aria-expanded', 'true');
+  const r = toolMoreBtn.getBoundingClientRect();
+  const mw = toolMoreMenu.offsetWidth;
+  const mh = toolMoreMenu.offsetHeight;
+  // 右对齐到按钮右侧（菜单通常比按钮宽），再夹在视口内；下方放不下时向上弹。
+  let left = r.right - mw;
+  if (left < 8) left = 8;
+  if (left + mw > window.innerWidth - 8) left = window.innerWidth - 8 - mw;
+  const below = r.bottom + 4 + mh <= window.innerHeight - 8;
+  toolMoreMenu.style.left = Math.round(left) + 'px';
+  toolMoreMenu.style.top = Math.round(below ? r.bottom + 4 : r.top - mh - 4) + 'px';
+}
+
+function toggleToolMoreMenu() {
+  if (toolMoreMenu && !toolMoreMenu.classList.contains('hidden')) hideToolMoreMenu();
+  else openToolMoreMenu();
+}
+
+if (toolMoreBtn) {
+  toolMoreBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleToolMoreMenu();
+  });
+}
+
+/** 同步「更多工具」按钮的两个指示：内部有开关开启时高亮；页面有可下视频时显示角标。 */
+function syncToolMoreIndicators() {
+  if (!toolMoreBtn) return;
+  let active = false;
+  for (const it of TOOL_MORE_ITEMS) {
+    if (!it.id) continue;
+    const b = document.getElementById(it.id);
+    if (b && b.getAttribute('aria-pressed') === 'true') { active = true; break; }
+  }
+  toolMoreBtn.classList.toggle('has-active', active);
+  // 视频嗅探角标原本挂在 #video-dl 上，按钮收进菜单后要在「更多工具」上保留提示。
+  const badge = document.getElementById('tool-more-badge');
+  if (badge) {
+    const vb = videoDlBtn ? videoDlBtn.querySelector('.video-badge') : null;
+    const txt = vb && vb.textContent ? vb.textContent : '';
+    if (txt) {
+      if (badge.textContent !== txt) badge.textContent = txt;
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
+}
+
+(function initToolMoreIndicators() {
+  syncToolMoreIndicators();
+  if (typeof MutationObserver !== 'function') return;
+  const host = document.querySelector('.extra-buttons');
+  if (!host) return;
+  try {
+    // aria-pressed 变化覆盖模式类按钮；childList 覆盖视频角标的增删；
+    // sync 内部对相同值不写回，避免观察者自触发循环。
+    new MutationObserver(syncToolMoreIndicators).observe(host, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ['aria-pressed']
+    });
+  } catch (_) { /* 观察失败时退回在打开菜单前刷新 */ }
+})();
+
 // ---------- 钉在桌面（窗口置顶） ----------
 // 当前是否已置顶。渲染层自己记一份，右键菜单文案要用；
 // 真实状态以主进程为准（setPinned 的返回值 / always-on-top-changed 通知）。
@@ -7044,31 +7115,6 @@ if (grayscaleBtn) {
   grayscaleBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleGrayscale();
-  });
-}
-
-// ---------- 纯文本视图 ----------
-/** 更新纯文本按钮的激活态（反映当前标签页的状态）。 */
-function updatePlainTextButton() {
-  if (!plainTextBtn) return;
-  const t = activeTab();
-  plainTextBtn.setAttribute('aria-pressed', !!(t && t.plainText) ? 'true' : 'false');
-}
-
-/** 切换当前标签页的「纯文本视图」（与去粗体一样按标签独立）。 */
-function togglePlainText() {
-  const t = activeTab();
-  if (!t || !t.webview) return;
-  t.plainText = !t.plainText;
-  applyPagePlainText(t.webview, t.plainText, effectiveDocDark(String(t.url || '')));
-  updatePlainTextButton();
-  toast(t.plainText ? '已切换为纯文本视图（再次点击恢复）' : '已恢复网页样式');
-}
-
-if (plainTextBtn) {
-  plainTextBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    togglePlainText();
   });
 }
 
@@ -7323,6 +7369,12 @@ document.addEventListener('keydown', (e) => {
   if (zoomMenu && !zoomMenu.classList.contains('hidden')) {
     e.preventDefault();
     hideZoomMenu();
+    return;
+  }
+  // 更多工具菜单开着时同样先关卡菜单，不落到下面的「退出无框模式」。
+  if (toolMoreMenu && !toolMoreMenu.classList.contains('hidden')) {
+    e.preventDefault();
+    hideToolMoreMenu();
     return;
   }
   // 其余浮层同理：查找条/收藏弹层/视频选择器/区域框选各自的 Esc 监听只

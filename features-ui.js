@@ -255,7 +255,10 @@
     host.appendChild(makeBtn('mb-feat-reader', '阅读模式', 'reader', function () { toggleReader(); }));
     host.appendChild(makeBtn('mb-feat-translate', '整页翻译', 'translate', function () { translatePage(); }));
     updateTranslateAvailability();
-    host.appendChild(makeBtn('mb-feat-readlater', '加入稍后读', 'readlater', function () { addCurrentToReadingList(); }));
+    // 加入稍后读是低频动作，入口收进工具栏「更多工具」菜单
+    var readlaterBtn = makeBtn('mb-feat-readlater', '加入稍后读', 'readlater', function () { addCurrentToReadingList(); });
+    readlaterBtn.className += ' tb-more-item';
+    host.appendChild(readlaterBtn);
     host.appendChild(makeBtn('mb-feat-hub', '更多功能', 'hub', function () { togglePanel(); }));
   }
 

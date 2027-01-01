@@ -11,7 +11,6 @@
  *     reload 后保持；全局开关带动第二份文档；再切回恢复。
  *   C file:// 纯文本：开启后强制黑底白字；关闭后按系统深浅色回落
  *     （系统深色时保留补底色注入，修「白字白底」缺陷；浅色时恢复原样）。
- *   D 纯文本视图覆盖层配色跟随夜间阅读。
  *   E 普通网页标签（file:// HTML）右键菜单出现「进入夜间阅读」项（全局开关覆盖网页）。
  *
  * 夹具：运行时在临时目录生成 sample.txt / sample.md / sample2.md / 两个
@@ -399,7 +398,7 @@ app.whenReady().then(async () => {
     log.push(['F6 md 关闭后侧栏', JSON.stringify(s)]);
     exp(s.follow === false && s.bg === sidebarLight, 'F6：全局关闭夜间阅读后侧栏应恢复浅色，实际 ' + JSON.stringify(s));
 
-    // ---------- C. file:// 纯文本 + D. 纯文本视图联动 ----------
+    // ---------- C. file:// 纯文本页夜间阅读 ----------
     await navTo(wc, TXT_URL);
     await waitGuest(wc, TXT_READY, 15000, 'txt 就绪');
     await wait(600);
@@ -436,22 +435,6 @@ app.whenReady().then(async () => {
     s = await sidebarSnap(wc);
     exp(s.follow === true && s.bg === sidebarDark, 'F8：txt 开启夜间阅读时侧栏应为深色，实际 ' + JSON.stringify(s));
 
-    // D：纯文本视图覆盖层跟随深色
-    await hostEval(wc, 'togglePlainText(); true');
-    await wait(800);
-    const d = JSON.parse(await guestEval(wc, `JSON.stringify((() => {
-      const el = document.getElementById("__mb_plain_text_view");
-      if (!el) return { exists: false };
-      const cs = getComputedStyle(el);
-      return { exists: true, bg: cs.backgroundColor, color: cs.color };
-    })())`));
-    log.push(['D 覆盖层', JSON.stringify(d)]);
-    exp(d.exists === true, 'D：纯文本覆盖层应存在');
-    exp(d.bg === 'rgb(13, 17, 23)', 'D：夜间阅读下覆盖层应为深底，实际 ' + d.bg);
-    exp(d.color === 'rgb(230, 237, 243)', 'D：夜间阅读下覆盖层文字应为浅色，实际 ' + d.color);
-    await hostEval(wc, 'togglePlainText(); true');
-    await wait(400);
-
     // C3：关闭后回落（按系统深浅色断言）
     exp(await clickMenuItem(wc, '退出夜间阅读') === true, 'C3：菜单应能退出');
     await wait(700);
@@ -477,7 +460,7 @@ app.whenReady().then(async () => {
     fails.forEach((f) => console.error('  X ' + f));
     process.exitCode = 1;
   } else {
-    console.log('全部通过：PDF 反色/跟随全局、转换文档属性深色、txt 强制深色与系统深色修复、覆盖层联动、网页菜单可用。');
+    console.log('全部通过：PDF 反色/跟随全局、转换文档属性深色、txt 强制深色与系统深色修复、网页菜单可用。');
   }
   try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   app.quit();

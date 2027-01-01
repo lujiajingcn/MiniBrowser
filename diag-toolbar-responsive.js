@@ -28,10 +28,10 @@ const MUST_VISIBLE = [
   ['.nav-buttons', '#open-file'],
   ['.extra-buttons', '#history'],
   ['.extra-buttons', '#downloads'],
-  ['.extra-buttons', '#video-dl'],
-  ['.extra-buttons', '#save-page'],
-  ['.extra-buttons', '#eraser'],
   ['.extra-buttons', '#settings'],
+  // 低频 / 模式类按钮已收进「更多工具」菜单（只在 DOM 中隐藏），
+  // 工具栏常驻核心按钮里「更多工具」本身必须始终可见。
+  ['.extra-buttons', '#tool-more'],
   ['.win-controls', '#win-min'],
   ['.win-controls', '#win-max'],
   ['.win-controls', '#win-close'],
@@ -156,8 +156,8 @@ app.whenReady().then(async () => {
     }
   }
   // 关键功能必须仍在 DOM 里可见（不能被折叠掉）
-  for (const id of ['#history', '#downloads', '#video-dl', '#save-page',
-                    '#eraser', '#settings', '#win-min', '#win-max', '#win-close']) {
+  for (const id of ['#history', '#downloads', '#settings', '#tool-more',
+                    '#win-min', '#win-max', '#win-close']) {
     const el = await wc.executeJavaScript(
       `(function(){var e=document.querySelector('${id}');` +
       `return e ? getComputedStyle(e).display !== 'none' : false;})()`

@@ -108,6 +108,8 @@
     const btn = document.createElement('button');
     btn.id = BTN_ID;
     btn.type = 'button';
+    // 入口收进工具栏「更多工具」菜单（按钮仍在 DOM 中，面板定位只依赖 .toolbar）
+    btn.className = 'tb-more-item';
     btn.title = '笔记（Markdown 笔记，支持笔记本与标签）';
     btn.setAttribute('aria-label', '笔记');
     btn.innerHTML =

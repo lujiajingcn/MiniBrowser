@@ -153,6 +153,8 @@
     const btn = document.createElement('button');
     btn.id = BTN_ID;
     btn.type = 'button';
+    // 入口收进工具栏「更多工具」菜单（按钮仍在 DOM 中，面板定位只依赖 .toolbar）
+    btn.className = 'tb-more-item';
     btn.title = '个人知识库（收藏与标注的统一检索）';
     btn.setAttribute('aria-label', '个人知识库');
     // 三节点知识网络：收藏 / 标注 / 笔记的汇聚关联，与文字收藏的双页书区分
