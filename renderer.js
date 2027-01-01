@@ -10,7 +10,6 @@ const homeBtn = document.getElementById('home');
 const openFileBtn = document.getElementById('open-file');
 const goBtn = document.getElementById('go');
 const bookmarkBtn = document.getElementById('bookmark');
-const devtoolsBtn = document.getElementById('devtools');
 const historyBtn = document.getElementById('history');
 const historyPanel = document.getElementById('history-panel');
 const historyListEl = document.getElementById('history-list');
@@ -2309,7 +2308,8 @@ function applyFullTransparent(on, opts) {
 }
 
 // 通用右键菜单：页面空白/选中文字、或外壳工具栏右键时弹出，
-// 提供无框模式开关与常用导航项（刷新/后退/前进/开发者工具）。
+// 提供外观档位与常用导航项（刷新/后退/前进）。开发者工具只留「当前网页」这一项，
+// 且不在工具栏放常驻按钮；应用自身（宿主）的开发者工具走 Ctrl+Shift+J，见 handleAppShortcut。
 function showPageContextMenu(x, y) {
   contextMenuList.innerHTML = '';
 
@@ -2403,18 +2403,7 @@ function showPageContextMenu(x, y) {
   const libUrl = libTab && libTab.url && String(libTab.url).indexOf('mb-view://') === 0 ? libTab.url : '';
   if (libUrl) item('保存当前文档到文档库（复制副本）', () => { saveCurrentDocToLibrary(); });
   divider();
-  item('开发者工具（应用，查看智能体日志）', () => {
-    if (window.electronAPI && window.electronAPI.openHostDevTools) {
-      window.electronAPI.openHostDevTools();
-      toast('已打开应用开发者工具（Console 可看 [mb] 智能体日志）');
-    } else {
-      toast('开发者工具桥接未就绪，请重启应用');
-    }
-  });
-  item('开发者工具（当前网页）', () => {
-    const wv = activeWebview();
-    if (wv) wv.openDevTools();
-  });
+  item('开发者工具（当前网页）', () => { openPageDevTools(); });
   divider();
   // 「钉在桌面」也放在右键菜单里 —— 无框模式下工具栏是隐藏的，
   // 那里没有图钉按钮可点。
@@ -2560,10 +2549,6 @@ function showSelectionContextMenu(x, y, payload) {
       if (t.loading) t.webview.stop();
       else t.webview.reload();
     }
-  });
-  item('开发者工具', () => {
-    const wv = activeWebview();
-    if (wv) wv.openDevTools();
   });
 
   positionContextMenu(contextMenu, x, y);
@@ -3324,18 +3309,6 @@ forwardBtn.addEventListener('click', () => {
 bookmarkBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   toggleBookmark();
-});
-devtoolsBtn.addEventListener('click', () => {
-  // 打开宿主窗口 DevTools：侧边栏 / 智能体的日志（来源链接提取、链接正文轮询等）
-  // 都输出在这里。原先打开 <webview> 网页 DevTools 的做法在无框/焦点位于网页时常无反应。
-  if (window.electronAPI && window.electronAPI.openHostDevTools) {
-    window.electronAPI.openHostDevTools();
-    toast('已打开应用开发者工具（Console 可看 [mb] 智能体日志）');
-  } else {
-    // 降级：环境未提供宿主通道时，仍尝试打开网页 DevTools。
-    const wv = activeWebview();
-    if (wv) wv.openDevTools();
-  }
 });
 videoDlBtn.addEventListener('click', () => {
   requestAndDownloadVideo();
@@ -7271,16 +7244,47 @@ window.addEventListener('beforeunload', () => {
   } catch (_) { /* 拉取失败不影响正常启动 */ }
 })();
 
+// 打开当前网页的开发者工具（F12 / Ctrl+Shift+I / 网页右键菜单）。
+function openPageDevTools() {
+  const wv = activeWebview();
+  if (wv) wv.openDevTools();
+}
+
+// 打开应用（宿主窗口）的开发者工具：侧边栏 / 智能体的日志（来源链接提取、
+// 链接正文轮询等，前缀 [mb]）都输出在宿主渲染进程，看这些日志要用它。
+// 只在快捷键 Ctrl+Shift+J 上保留，不再占工具栏按钮和右键菜单项（面向开发者，不打扰普通用户）。
+function openAppDevTools() {
+  if (window.electronAPI && window.electronAPI.openHostDevTools) {
+    window.electronAPI.openHostDevTools();
+    toast('已打开应用开发者工具（Console 可看 [mb] 智能体日志）');
+  } else {
+    toast('开发者工具桥接未就绪，请重启应用');
+  }
+}
+
 // 快捷键：Ctrl/Cmd+Shift+T 重新打开最近关闭的标签
 // Ctrl/Cmd+T 新建标签；Ctrl/Cmd+W 关闭当前标签；Ctrl/Cmd+F 页面内查找；Ctrl/Cmd+O 打开本地文件
 // Ctrl/Cmd + 「+」/「-」/「0」：放大 / 缩小 / 重置缩放
+// F12 / Ctrl/Cmd+Shift+I：当前网页的开发者工具；Ctrl/Cmd+Shift+J：应用（宿主）开发者工具
 //
 // <webview> 是独立 guest 进程，网页聚焦时宿主 document 收不到 keydown；
 // webview-preload 把上述组合键经 mb-shortcut 转发过来，统一调用本函数。
 // 宿主与 guest 共用一份逻辑，避免两边行为漂移。
 function handleAppShortcut(ctrl, shift, rawKey) {
-  if (!ctrl) return false;
   const key = String(rawKey || '').toLowerCase();
+  if (key === 'f12') {
+    openPageDevTools();
+    return true;
+  }
+  if (!ctrl) return false;
+  if (shift && key === 'i') {
+    openPageDevTools();
+    return true;
+  }
+  if (shift && key === 'j') {
+    openAppDevTools();
+    return true;
+  }
   if (shift && key === 't') {
     if (closedTabs.length) {
       const last = closedTabs.pop();

@@ -39,7 +39,7 @@ const MUST_VISIBLE = [
 ];
 
 // 允许在窄窗口被折叠隐藏的按钮（每个都有替代入口）
-const FOLDABLE = ['#home', '#find', '#zoom', '#devtools'];
+const FOLDABLE = ['#home', '#find', '#zoom'];
 
 app.whenReady().then(async () => {
   const fails = [];
@@ -148,8 +148,8 @@ app.whenReady().then(async () => {
   const narrow = await measure();
   log.push(['宽 560 折叠情况', narrow.folded.join(',') || '无']);
 
-  // 折叠名单只允许是那四个有替代入口的按钮
-  const ALLOWED_FOLD = ['#home', '#find', '#zoom', '#devtools'];
+  // 折叠名单只允许是那三个有替代入口的按钮
+  const ALLOWED_FOLD = ['#home', '#find', '#zoom'];
   for (const id of narrow.folded) {
     if (ALLOWED_FOLD.indexOf(id) < 0) {
       fails.push('窄窗口折叠了不该折叠的按钮 ' + id + '（它没有替代入口）');
@@ -176,11 +176,11 @@ app.whenReady().then(async () => {
   `);
   log.push(['右键菜单项', JSON.stringify(menuItems)]);
 
-  // devtools 必须能在右键菜单里找到（它是被折叠的按钮之一）
-  if (narrow.folded.indexOf('#devtools') >= 0) {
-    if (!menuItems.some((t) => t.indexOf('开发者工具') >= 0)) {
-      fails.push('#devtools 被折叠但右键菜单里没有「开发者工具」');
-    }
+  // 工具栏不再有开发者工具按钮，右键菜单是唯一入口，必须还在且只有一个
+  const devtoolItems = menuItems.filter((t) => t.indexOf('开发者工具') >= 0);
+  if (devtoolItems.length !== 1) {
+    fails.push('右键菜单应只有 1 个开发者工具入口，实际 ' + devtoolItems.length + ' 个: ' +
+      JSON.stringify(devtoolItems));
   }
 
   console.log('\n======== 工具栏窄宽度适配验证 ========');
