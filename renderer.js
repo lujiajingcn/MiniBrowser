@@ -53,6 +53,9 @@ const setClearAllBtn = document.getElementById('set-clear-all');
 const setDlDirLabel = document.getElementById('set-dl-dir');
 const setDlChooseBtn = document.getElementById('set-dl-choose');
 const setAskSaveChk = document.getElementById('set-ask-save');
+const setFfmpegInput = document.getElementById('set-ffmpeg');
+const setFfmpegStatusLabel = document.getElementById('set-ffmpeg-status');
+const setFfmpegChooseBtn = document.getElementById('set-ffmpeg-choose');
 const setBackupEnabledChk = document.getElementById('set-backup-enabled');
 const setBackupIntervalSel = document.getElementById('set-backup-interval');
 const setBackupDirLabel = document.getElementById('set-backup-dir');
@@ -114,14 +117,13 @@ const bmNewFolderBtn = document.getElementById('bm-new-folder');
 const bmAddCurrentBtn = document.getElementById('bm-add-current');
 const bmCloseBtn = document.getElementById('bm-popover-close');
 
-const HOME_URL = 'https://www.example.com';
 const WEBVIEW_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+// 默认收藏只放真实站点，不再带 example.com 这类占位条目。
 const DEFAULT_BOOKMARKS = [
-  { title: 'Example', url: 'https://www.example.com' },
-  { title: 'Electron', url: 'https://www.electronjs.org' },
+  { title: 'Bing', url: 'https://www.bing.com' },
   { title: 'GitHub', url: 'https://github.com' },
-  { title: 'Bing', url: 'https://www.bing.com' }
+  { title: 'Electron', url: 'https://www.electronjs.org' }
 ];
 
 // ---------- 用户数据文件存储（书签 / 历史 / 界面设置） ----------
@@ -419,7 +421,7 @@ function createTab(url, setActive = true, options = {}) {
   const referrer = options && options.referrer ? String(options.referrer) : '';
   const tab = {
     id,
-    url: url || HOME_URL,
+    url: url || homeUrl(),
     title: '新标签页',
     favicon: '',
     loading: false,
@@ -446,7 +448,7 @@ function createTab(url, setActive = true, options = {}) {
   }
   webview.useragent = WEBVIEW_UA;
   // 要带 Referer 时先挂 about:blank 占位：webview 必须先附到 DOM 才能 loadURL。
-  webview.src = referrer ? 'about:blank' : (url || HOME_URL);
+  webview.src = referrer ? 'about:blank' : (url || homeUrl());
   container.appendChild(webview);
   tab.webview = webview;
   tabs.push(tab);
@@ -6104,7 +6106,7 @@ renderDownloads();
 // 保存在 userData/ui-settings.json（旧版为 localStorage('mb_settings')，启动时自动迁移），读取时与默认值合并。
 // 外观主题已移除（外壳深浅只跟随系统 prefers-color-scheme，夜间模式临时覆盖深色）。
 const DEFAULT_SETTINGS = {
-  homeUrl: 'https://www.example.com',
+  homeUrl: 'https://www.bing.com',
   searchEngine: 'bing',
   restoreSession: true,
   openLinksInNewTab: true,
@@ -6124,6 +6126,10 @@ function getSettings() {
     const data = loadUserStoreMigrated('uiSettings', 'mb_settings');
     if (data) {
       const merged = Object.assign({}, DEFAULT_SETTINGS, data);
+      // 旧版本默认主页是占位域名 example.com；老配置里若仍是它，视为未自定义，跟随新默认主页。
+      if (/^https?:\/\/(www\.)?example\.com\/?$/i.test(String(merged.homeUrl || ''))) {
+        merged.homeUrl = DEFAULT_SETTINGS.homeUrl;
+      }
       // 旧版本遗留字段：PDF 按文档夜间记忆已移除（统一跟随全局开关），读取时丢弃，
       // 下次保存即从 ui-settings.json 清掉。
       delete merged.docDarkDocs;
@@ -6267,6 +6273,38 @@ function applyMainSettings(s) {
   setDlDirLabel.textContent = dir || '默认（下载）';
   setDlDirLabel.title = dir || '系统默认「下载」目录';
   setAskSaveChk.checked = !!s.askWhereToSave;
+  if (setFfmpegInput) setFfmpegInput.value = s.ffmpegPath || '';
+}
+
+// ffmpeg 定位来源 -> 界面文案
+const FFMPEG_SOURCE_LABEL = {
+  settings: '设置指定',
+  env: '环境变量 MB_FFMPEG',
+  bundled: '随应用附带',
+  auto: '常见安装目录',
+  path: '系统 PATH'
+};
+
+// 展示当前生效的 ffmpeg：用户指定路径 / 留空自动查找后，都能立刻看到是否识别到。
+let ffmpegStatusSeq = 0;
+async function refreshFfmpegStatus() {
+  if (!setFfmpegStatusLabel || !window.electronAPI || !window.electronAPI.ffmpegStatus) return;
+  const seq = ++ffmpegStatusSeq;
+  try {
+    const s = await window.electronAPI.ffmpegStatus();
+    if (seq !== ffmpegStatusSeq) return;
+    if (s && s.ok) {
+      setFfmpegStatusLabel.textContent = '已找到（' + (FFMPEG_SOURCE_LABEL[s.source] || '自动') + '）：' + s.path;
+      setFfmpegStatusLabel.title = s.path;
+    } else {
+      setFfmpegStatusLabel.textContent = '未找到，视频下载/录屏不可用';
+      setFfmpegStatusLabel.title = '请在上方指定 ffmpeg.exe，或将其加入系统 PATH';
+    }
+  } catch (_) {
+    if (seq !== ffmpegStatusSeq) return;
+    setFfmpegStatusLabel.textContent = '检测失败';
+    setFfmpegStatusLabel.title = '';
+  }
 }
 
 // 下载目录 / 是否询问保存位置由主进程持久化，需异步拉取。
@@ -6317,6 +6355,39 @@ setAskSaveChk.addEventListener('change', () => {
       });
   }
 });
+
+// ---------- ffmpeg 路径（主进程 settings.json / settings-store.js） ----------
+if (setFfmpegChooseBtn) {
+  setFfmpegChooseBtn.addEventListener('click', async () => {
+    if (!window.electronAPI || !window.electronAPI.chooseFfmpegPath) return;
+    try {
+      const picked = await window.electronAPI.chooseFfmpegPath();
+      if (!picked) return; // 用户取消
+      mainSettingsCache = { ...(mainSettingsCache || {}), ffmpegPath: picked };
+      if (setFfmpegInput) setFfmpegInput.value = picked;
+      refreshFfmpegStatus();
+    } catch (_) {
+      /* 对话框不可用时保持原值 */
+    }
+  });
+}
+if (setFfmpegInput) {
+  setFfmpegInput.addEventListener('change', () => {
+    const value = setFfmpegInput.value.trim();
+    setFfmpegInput.value = value;
+    if (!window.electronAPI || !window.electronAPI.setMainSetting) return;
+    const previous = mainSettingsCache ? mainSettingsCache.ffmpegPath : '';
+    mainSettingsCache = { ...(mainSettingsCache || {}), ffmpegPath: value };
+    Promise.resolve(window.electronAPI.setMainSetting('ffmpegPath', value))
+      .then(() => refreshFfmpegStatus())
+      .catch(() => {
+        // 写盘失败：输入框与缓存回滚，避免界面显示与实际设置不一致。
+        setFfmpegInput.value = previous || '';
+        if (mainSettingsCache) mainSettingsCache.ffmpegPath = previous || '';
+        toast('保存设置失败');
+      });
+  });
+}
 
 // ---------- 自动备份（主进程 auto-backup.js，配置存于 settings.json） ----------
 let backupStatusCache = null;
@@ -6580,6 +6651,7 @@ function openSettingsPanel() {
   setRestoreChk.checked = !!settings.restoreSession;
   setNewTabChk.checked = !!settings.openLinksInNewTab;
   loadMainSettings(); // 下载目录等主进程设置
+  refreshFfmpegStatus(); // 当前生效的 ffmpeg（视频下载/录屏）
   loadBackupStatus(); // 自动备份状态
   loadSyncStatus(); // 云端同步状态
   showPanel(settingsPanel);

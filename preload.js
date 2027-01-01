@@ -121,6 +121,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setMainSetting: (key, value) => ipcRenderer.invoke('mb-settings-set', key, value),
   // 弹出系统目录选择框，返回所选路径（取消则返回空串）
   chooseDownloadDir: () => ipcRenderer.invoke('mb-choose-download-dir'),
+  // 弹出文件选择框选择 ffmpeg 可执行文件，写入设置并返回路径（取消则返回空串）
+  chooseFfmpegPath: () => ipcRenderer.invoke('mb-choose-ffmpeg'),
+  // 当前生效的 ffmpeg（{ ok, path, source }），供设置面板展示
+  ffmpegStatus: () => ipcRenderer.invoke('mb-ffmpeg-status'),
   // 用户数据文件存储（书签/历史/界面设置）：userData 下 JSON 文件，替代 localStorage
   // 同步通道仅在正式窗口可用（需主进程已注册同步 IPC，避免诊断窗口永久阻塞）
   userStoreGetSync: (name) =>

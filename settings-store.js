@@ -15,6 +15,7 @@ const path = require('node:path');
 const DEFAULTS = {
   downloadDir: '', // 空串表示使用系统默认「下载」目录
   askWhereToSave: false, // 每次下载是否弹出保存位置对话框
+  ffmpegPath: '', // 视频下载/录制用的 ffmpeg 可执行文件；空串表示自动查找（PATH / 常见目录 / ffmpeg-static）
   // 自动备份（见 auto-backup.js）
   autoBackupEnabled: false,
   autoBackupDir: '',
@@ -96,6 +97,21 @@ function setupSettingsIpc() {
     });
     if (!picked || !picked.length) return '';
     return setSetting('downloadDir', picked[0]);
+  });
+
+  // 选择 ffmpeg 可执行文件（视频下载/录制用），确定后写入设置并返回路径；取消时返回空串
+  ipcMain.handle('mb-choose-ffmpeg', () => {
+    const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+    const picked = dialog.showOpenDialogSync(win, {
+      title: '选择 ffmpeg 可执行文件',
+      properties: ['openFile'],
+      filters:
+        process.platform === 'win32'
+          ? [{ name: '可执行文件', extensions: ['exe'] }]
+          : [{ name: '所有文件', extensions: ['*'] }]
+    });
+    if (!picked || !picked.length) return '';
+    return setSetting('ffmpegPath', picked[0]);
   });
 }
 

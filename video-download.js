@@ -49,7 +49,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { getDownloadDir } = require('./settings-store');
-const { findFfmpeg } = require('./ffmpeg-locate');
+const { findFfmpeg, locateFfmpeg } = require('./ffmpeg-locate');
 const { uniquePath } = require('./downloads');
 const vimeo = require('./video-vimeo');
 const kernelProxy = require('./video-proxy');
@@ -871,7 +871,7 @@ function runTrack(id, opts) {
     rec.settled = true;
     const msg =
       /ENOENT/.test((err && err.code) || '') || /ffmpeg/.test(String(err && err.message))
-        ? '未找到 ffmpeg（可安装 ffmpeg-static、把 ffmpeg.exe 放到 D:\\ffmpeg、加入 PATH，或用环境变量 MB_FFMPEG 指定完整路径）'
+        ? '未找到 ffmpeg：请在「设置 → ffmpeg 路径」指定 ffmpeg.exe，或将其加入系统 PATH（也可用环境变量 MB_FFMPEG 指定）'
         : '启动 ffmpeg 失败：' + (err && err.message);
     // ENOENT = ffmpeg 不存在，重试也没用 → 连分段一起清
     finishError(id, msg, !(err && err.code === 'ENOENT'));
@@ -1420,6 +1420,12 @@ function finishError(id, message, keepParts) {
 
 function setupVideoDownloads() {
   ipcMain.handle('mb-download-video', (event, descriptor) => startVideoDownload(event, descriptor));
+
+  // 设置面板用来展示当前生效的 ffmpeg（来源 + 路径），配完路径可立即确认是否被识别。
+  ipcMain.handle('mb-ffmpeg-status', () => {
+    const info = locateFfmpeg();
+    return { ok: !!info.path, path: info.path || '', source: info.source || '' };
+  });
 
   ipcMain.on('mb-video-action', (event, payload) => {
     const id = payload && payload.id;

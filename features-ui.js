@@ -21,12 +21,6 @@
   const state = {
     section: 'page',
     open: false,
-    readerOn: false,
-    translating: false,
-    summarizing: false,
-    summary: '',
-    summaryNote: '',
-    translateNote: '',
     subtitles: {},      // tabId -> [{url,label,lang,kind,format,source}]
     loginForms: {},     // tabId -> { url, origin, entries }
     candidates: [],     // 主进程暂存的密码捕获候选（无明文）
@@ -41,6 +35,38 @@
     editingScript: null,
     busy: {}
   };
+
+  // ------------------------------------------------------------ 页面级状态（按标签隔离）
+  // 阅读模式 / 整页翻译 / 整页摘要的内容都属于具体某一个页面：全局只存一份时，
+  // 切到别的标签仍显示旧标签的摘要、按钮高亮，A 标签的异步结果也会写到 B 标签头上。
+  // 这里以 tabId 为键分开存；gen 在页面导航（guest ready）时递增，
+  // 进行中的翻译/摘要据此判断结果是否已过期，避免落到导航后的新页面上。
+  const pageStates = new Map(); // tabId -> { readerOn, translating, summarizing, summary, summaryNote, translateNote, gen }
+  function emptyPageState() {
+    return {
+      readerOn: false,
+      translating: false,
+      summarizing: false,
+      summary: '',
+      summaryNote: '',
+      translateNote: '',
+      gen: 0
+    };
+  }
+  function pageState(tab) {
+    const id = tab && tab.id;
+    if (id == null) return emptyPageState();
+    let s = pageStates.get(id);
+    if (!s) { s = emptyPageState(); pageStates.set(id, s); }
+    return s;
+  }
+  function activePageState() { return pageState(hostActiveTab()); }
+  function prunePageStates() {
+    try {
+      const live = new Set(hostTabs().map(function (t) { return t.id; }));
+      pageStates.forEach(function (_v, id) { if (!live.has(id)) pageStates.delete(id); });
+    } catch (_) { /* ignore */ }
+  }
 
   // ------------------------------------------------------------ 宿主桥接
   // renderer.js 的顶层 let/const 属于全局词法作用域，同为经典脚本的这里能直接引用；
@@ -459,12 +485,23 @@
 
   function updateToolbarState() {
     const b = document.getElementById('mb-feat-reader');
-    if (b) b.classList.toggle('active', !!state.readerOn);
+    if (b) b.classList.toggle('active', !!activePageState().readerOn);
   }
+
+  // 页面级状态只在它所属的标签仍是当前标签时才刷新面板，避免把后台标签的变更画到当前面板上。
+  function refreshPageIfActive(tab) {
+    try {
+      if (tab && tab.id === hostActiveId()) refreshIfOpen('page');
+    } catch (_) { /* ignore */ }
+  }
+
+  // 当前页面是否处于阅读模式（guest 主世界）
+  const READER_ON_EXPR = '!!(window.__mbReaderMode&&window.__mbReaderMode.isOn&&window.__mbReaderMode.isOn())';
 
   async function toggleReader() {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return hostToast('没有可操作的页面');
+    const ps = pageState(tab);
     try {
       const has = await guestExec(tab, '!!(window.__mbReaderMode)');
       if (!has) {
@@ -473,15 +510,15 @@
         await guestExec(tab, 'try{' + src + '\n;window.__mbReaderInjected=true;}catch(e){console.error("[mb] reader inject failed", e);}');
       }
       const r = await guestExec(tab, 'window.__mbReaderMode.toggle(' + JSON.stringify(readerOpts()) + ')');
-      const on = await guestExec(tab, '!!(window.__mbReaderMode&&window.__mbReaderMode.isOn&&window.__mbReaderMode.isOn())');
-      state.readerOn = !!on;
+      const on = await guestExec(tab, READER_ON_EXPR);
+      ps.readerOn = !!on;
       if (r && r.ok === false) hostToast('无法进入阅读模式：' + ((r && r.reason) || '未知原因'));
     } catch (e) {
-      state.readerOn = false;
+      ps.readerOn = false;
       hostToast('阅读模式不可用：' + errText(e));
     }
     updateToolbarState();
-    refreshIfOpen('page'); // 面板里的按钮文案要跟着变（阅读模式 ⇄ 退出阅读模式）
+    refreshPageIfActive(tab); // 面板里的按钮文案要跟着变（阅读模式 ⇄ 退出阅读模式）
   }
 
   // ------------------------------------------------------------ 整页翻译的场景限制
@@ -535,82 +572,93 @@
   async function translatePage() {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return hostToast('没有可翻译的页面');
+    const ps = pageState(tab);
     // 场景限制：只在译文能真正显示出来的页面开放（判定见 translateSupport）。
     const sup = translateSupport(tab);
     if (!sup.ok) {
-      state.translateNote = sup.reason;
+      ps.translateNote = sup.reason;
       hostToast(sup.reason);
-      refreshIfOpen('page');
+      refreshPageIfActive(tab);
       return;
     }
-    if (state.translating) return hostToast('正在翻译…');
-    state.translating = true;
-    state.translateNote = '正在收集页面文字…';
-    refreshIfOpen('page');
+    if (ps.translating) return hostToast('正在翻译…');
+    const gen = ps.gen;
+    ps.translating = true;
+    ps.translateNote = '正在收集页面文字…';
+    refreshPageIfActive(tab);
     try {
       const texts = await guestExec(tab, GUEST_COLLECT_TEXT);
+      if (ps.gen !== gen) return; // 页面已导航，结果作废
       const list = Array.isArray(texts) ? texts : [];
       if (!list.length) {
-        state.translateNote = '页面上没有可翻译的文字（或已全部翻译过，可先还原原文）';
+        ps.translateNote = '页面上没有可翻译的文字（或已全部翻译过，可先还原原文）';
         return;
       }
-      state.translateNote = '正在翻译 ' + list.length + ' 段文字…';
-      refreshIfOpen('page');
+      ps.translateNote = '正在翻译 ' + list.length + ' 段文字…';
+      refreshPageIfActive(tab);
       const r = await API.translateBatch(list);
+      if (ps.gen !== gen) return;
       if (!r || !r.ok) {
-        state.translateNote = '翻译失败：' + ((r && r.error) || '未知错误');
+        ps.translateNote = '翻译失败：' + ((r && r.error) || '未知错误');
         return;
       }
       const done = await guestExec(tab, GUEST_APPLY_TEXT + '(' + JSON.stringify(r.translations || []) + ')');
-      state.translateNote = '已翻译 ' + (done || 0) + ' 段文字。';
+      if (ps.gen !== gen) return;
+      ps.translateNote = '已翻译 ' + (done || 0) + ' 段文字。';
     } catch (e) {
-      state.translateNote = '翻译失败：' + errText(e);
+      if (ps.gen === gen) ps.translateNote = '翻译失败：' + errText(e);
     } finally {
-      state.translating = false;
-      refreshIfOpen('page');
+      if (ps.gen === gen) ps.translating = false;
+      refreshPageIfActive(tab);
     }
   }
 
   async function restorePageText() {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return;
+    const ps = pageState(tab);
+    const gen = ps.gen;
     try {
       const n = await guestExec(tab, GUEST_RESTORE_TEXT);
-      state.translateNote = '已还原 ' + (n || 0) + ' 段原文。';
+      if (ps.gen === gen) ps.translateNote = '已还原 ' + (n || 0) + ' 段原文。';
     } catch (e) {
-      state.translateNote = '还原失败：' + errText(e);
+      if (ps.gen === gen) ps.translateNote = '还原失败：' + errText(e);
     }
-    refreshIfOpen('page');
+    refreshPageIfActive(tab);
   }
 
   async function summarizePage() {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return hostToast('没有可摘要的页面');
-    if (state.summarizing) return hostToast('正在生成摘要…');
-    state.summarizing = true;
-    state.summary = '';
-    state.summaryNote = '正在读取页面正文…';
-    refreshIfOpen('page');
+    const ps = pageState(tab);
+    if (ps.summarizing) return hostToast('正在生成摘要…');
+    const gen = ps.gen;
+    ps.summarizing = true;
+    ps.summary = '';
+    ps.summaryNote = '正在读取页面正文…';
+    refreshPageIfActive(tab);
     try {
       const text = await guestExec(tab, GUEST_PAGE_TEXT);
+      if (ps.gen !== gen) return;
       if (!text || !String(text).trim()) {
-        state.summaryNote = '页面没有可摘要的正文';
+        ps.summaryNote = '页面没有可摘要的正文';
         return;
       }
-      state.summaryNote = '正在生成摘要…';
-      refreshIfOpen('page');
+      ps.summaryNote = '正在生成摘要…';
+      refreshPageIfActive(tab);
       const r = await API.summarizePage(text);
+      if (ps.gen !== gen) return;
       if (!r || !r.ok) {
-        state.summaryNote = '摘要失败：' + ((r && r.error) || '未知错误');
+        ps.summaryNote = '摘要失败：' + ((r && r.error) || '未知错误');
         return;
       }
-      state.summary = r.summary || '';
-      state.summaryNote = r.truncated ? '摘要完成（正文过长，已截断后送入模型）' : '摘要完成';
+      ps.summary = r.summary || '';
+      ps.summaryNote = r.truncated ? '摘要完成（正文过长，已截断后送入模型）' : '摘要完成';
     } catch (e) {
-      state.summaryNote = '摘要失败：' + errText(e);
+      if (ps.gen === gen) ps.summaryNote = '摘要失败：' + errText(e);
     } finally {
-      state.summarizing = false;
-      refreshIfOpen('page');
+      if (ps.gen === gen) ps.summarizing = false;
+      refreshPageIfActive(tab);
     }
   }
 
@@ -976,8 +1024,9 @@
   // webview-preload 回传到这里：按钮高亮与面板文案必须跟着真实状态走，不能只认宿主自己发起的切换。
   function onReaderState(tab, payload) {
     try {
-      if (!tab || tab.id !== hostActiveId()) return; // 后台标签的状态不该改当前按钮
-      state.readerOn = !!(payload && payload.on);
+      if (!tab) return;
+      pageState(tab).readerOn = !!(payload && payload.on);
+      if (tab.id !== hostActiveId()) return; // 后台标签的状态不该改当前按钮
       updateToolbarState();
       refreshIfOpen('page');
     } catch (_) { /* 状态同步失败不影响页面 */ }
@@ -1001,19 +1050,51 @@
 
   window.__mbOnGuestReady = function (tab) {
     try {
-      if (tab && tab.id === hostActiveId()) {
-        // 导航会带走阅读模式覆盖层，按钮状态要跟着复位。
-        state.readerOn = false;
-        updateToolbarState();
+      if (tab) {
+        // 导航会带走阅读模式覆盖层、译文 DOM 与旧摘要：该标签的页面级状态复位。
+        // 进行中的翻译/摘要不改 translating/summarizing：回调结束时会按 gen 自行收尾，
+        // 避免过早放开按钮让用户对同一任务重复发起。
+        const ps = pageState(tab);
+        ps.gen += 1;
+        ps.readerOn = false;
+        ps.translateNote = '';
+        ps.summary = '';
+        ps.summaryNote = '';
+        if (tab.id === hostActiveId()) {
+          updateToolbarState();
+          refreshIfOpen('page');
+        }
       }
       updateTranslateAvailability();
       injectUserscripts(tab);
     } catch (_) { /* ignore */ }
   };
 
-  // 切换标签时刷新「整页翻译」的可用态（renderer.js 的 setActiveTab 会调用）。
-  window.__mbOnTabActivated = function () {
-    try { updateTranslateAvailability(); } catch (_) { /* ignore */ }
+  // 切换标签时：改用新标签自己的页面级状态刷新按钮 / 面板，并异步对齐 guest 里的阅读模式状态
+  // （renderer.js 的 setActiveTab 会调用，并传入新标签）。
+  window.__mbOnTabActivated = function (tab) {
+    try {
+      prunePageStates();
+      const cur = tab || hostActiveTab();
+      updateTranslateAvailability();
+      updateToolbarState();
+      refreshIfOpen('page');
+      if (cur && cur.webview) {
+        const ps = pageState(cur);
+        // 页面可能在后台期间已经被打开/关闭了阅读模式（或切换回来后状态不同），
+        // 面板状态不能只靠缓存的旧值。读取失败（guest 尚未就绪等）时保留缓存。
+        guestExec(cur, READER_ON_EXPR).then(function (on) {
+          if (pageStates.get(cur.id) !== ps) return;
+          const next = !!on;
+          if (ps.readerOn === next) return;
+          ps.readerOn = next;
+          if (cur.id === hostActiveId()) {
+            updateToolbarState();
+            refreshIfOpen('page');
+          }
+        }).catch(function () { /* guest 尚未就绪 */ });
+      }
+    } catch (_) { /* ignore */ }
   };
 
   // ------------------------------------------------------------ 动作表
@@ -1375,23 +1456,24 @@
     page: function (body) {
       const o = readerOpts();
       const sup = translateSupport(hostActiveTab());
+      const ps = activePageState(); // 只渲染当前标签自己的页面级状态
       body.innerHTML =
         '<h4>当前页面</h4>' +
         '<div class="mb-row">' +
         '<button class="mb-b" data-act="print">打印…</button>' +
         '<button class="mb-b" data-act="exportPdf">导出 PDF…</button>' +
-        '<button class="mb-b" data-act="reader">' + (state.readerOn ? '退出阅读模式' : '阅读模式') + '</button>' +
+        '<button class="mb-b" data-act="reader">' + (ps.readerOn ? '退出阅读模式' : '阅读模式') + '</button>' +
         '</div>' +
         '<div class="mb-row">' +
-        '<button class="mb-b primary" data-act="translate"' + (state.translating || !sup.ok ? ' disabled' : '') + '>整页翻译</button>' +
+        '<button class="mb-b primary" data-act="translate"' + (ps.translating || !sup.ok ? ' disabled' : '') + '>整页翻译</button>' +
         '<button class="mb-b" data-act="restoreText">还原原文</button>' +
-        '<button class="mb-b" data-act="summarize"' + (state.summarizing ? ' disabled' : '') + '>整页摘要</button>' +
+        '<button class="mb-b" data-act="summarize"' + (ps.summarizing ? ' disabled' : '') + '>整页摘要</button>' +
         '</div>' +
         '<div class="mb-note">翻译与摘要复用侧边栏智能体的模型通道，需要先配置好模型；打印与导出 PDF 会先弹系统对话框。</div>' +
         (sup.ok ? '' : '<div class="mb-warn">' + esc(sup.reason + ' ' + TRANSLATE_SUPPORTED_HINT) + '</div>') +
-        (state.translateNote ? '<div class="mb-note">' + esc(state.translateNote) + '</div>' : '') +
-        (state.summaryNote ? '<div class="mb-note">' + esc(state.summaryNote) + '</div>' : '') +
-        (state.summary ? '<div class="mb-out">' + esc(state.summary) + '</div>' : '') +
+        (ps.translateNote ? '<div class="mb-note">' + esc(ps.translateNote) + '</div>' : '') +
+        (ps.summaryNote ? '<div class="mb-note">' + esc(ps.summaryNote) + '</div>' : '') +
+        (ps.summary ? '<div class="mb-out">' + esc(ps.summary) + '</div>' : '') +
         '<h4 style="margin-top:12px">阅读模式外观</h4>' +
         '<div class="mb-row">' +
         '<select data-change="readerOpt" data-key="theme">' +

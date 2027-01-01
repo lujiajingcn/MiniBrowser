@@ -397,7 +397,7 @@ async function stopRecording(event, payload) {
   // 临时帧目录清理（失败也清，不保留垃圾）
   try { fs.rmSync(rec.tmpDir, { recursive: true, force: true }); } catch (_) {}
 
-  if (!ok) return { ok: false, error: 'ffmpeg 合成录屏失败（请确认已安装 ffmpeg）' };
+  if (!ok) return { ok: false, error: 'ffmpeg 合成录屏失败（未找到或无法运行 ffmpeg，请在「设置 → ffmpeg 路径」指定 ffmpeg.exe）' };
   const result = {
     ok: true, savePath, frames: frames.length,
     crop: crop.crop, width: crop.width, height: crop.height
