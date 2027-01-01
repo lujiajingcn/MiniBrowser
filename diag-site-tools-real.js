@@ -50,9 +50,9 @@ if (USE_PROFILE) {
   const srcProfile = process.env.MB_USER_DATA_DIR
     ? path.resolve(process.env.MB_USER_DATA_DIR)
     : path.join(app.getPath('appData'), 'MiniBrowser');
-  console.log('  [info] 从真实配置复制登录态：' + srcProfile);
+  say('  [info] 从真实配置复制登录态：' + srcProfile);
   const copied = copyProfileInto(srcProfile, USER_DATA);
-  console.log('  [info] 已复制：' + JSON.stringify(copied));
+  say('  [info] 已复制：' + JSON.stringify(copied));
 }
 app.setPath('userData', USER_DATA);
 // 注意：settings.json 必须在复制之后写，否则会被真实配置里的同名文件盖掉
@@ -65,10 +65,10 @@ fs.writeFileSync(
 // 页面跳转（微博无 Cookie 时会跳登录页）会让 guest 的渲染帧被销毁，
 // Electron 内部会抛出 "Render frame was disposed" —— 诊断脚本里忽略即可。
 process.on('uncaughtException', (e) => {
-  console.log('  [info] 忽略未捕获异常：' + (e && e.message ? e.message : String(e)));
+  say('  [info] 忽略未捕获异常：' + (e && e.message ? e.message : String(e)));
 });
 process.on('unhandledRejection', (e) => {
-  console.log('  [info] 忽略未处理拒绝：' + (e && e.message ? e.message : String(e)));
+  say('  [info] 忽略未处理拒绝：' + (e && e.message ? e.message : String(e)));
 });
 
 // 复制真实配置里跟登录态相关的部分（只读源文件，目标在临时目录里）
@@ -88,7 +88,7 @@ function copyProfileInto(srcDir, dstDir) {
       }
       copied.push(rel);
     } catch (e) {
-      console.log('  [info] 复制 ' + rel + ' 失败：' + (e && e.message));
+      say('  [info] 复制 ' + rel + ' 失败：' + (e && e.message));
     }
   };
   const copyDir = (rel) => {
@@ -100,7 +100,7 @@ function copyProfileInto(srcDir, dstDir) {
       const names = fs.readdirSync(s);
       for (let i = 0; i < names.length; i++) copyOne(path.join(rel, names[i]));
     } catch (e) {
-      console.log('  [info] 复制目录 ' + rel + ' 失败：' + (e && e.message));
+      say('  [info] 复制目录 ' + rel + ' 失败：' + (e && e.message));
     }
   };
   // Local State 里有 os_crypt.encrypted_key（DPAPI 保护，同一 Windows 账号可解密）
@@ -179,7 +179,7 @@ function featureConfig(fid) {
         if (f.id === fid) return { site: s, feature: f };
       }
     }
-  } catch (e) { console.log('  [info] 读注册表失败：' + (e && e.message)); }
+  } catch (e) { say('  [info] 读注册表失败：' + (e && e.message)); }
   return null;
 }
 
@@ -223,6 +223,21 @@ function censusCode(sel) {
     'title: String(document.title || "").slice(0, 50), url: location.href };' +
     '})(' + JSON.stringify(sel) + ');';
 }
+
+// 日志同时写文件：进程卡住时终端里的输出可能还没刷出来
+const LOG = path.join(__dirname, 'diag-site-tools-real.log');
+function say(line) {
+  console.log(line);
+  try { fs.appendFileSync(LOG, String(line) + '\n', 'utf8'); } catch (_) { }
+}
+
+// executeJavaScript 加超时：页面卡住时不能无限等
+function js(guest, code, ms) {
+  return Promise.race([
+    guest.executeJavaScript(code, true),
+    new Promise(function (resolve) { setTimeout(function () { resolve('__TIMEOUT__'); }, ms || 15000); })
+  ]);
+}
 async function main() {
   if (!STT_URL) {
     console.log('用法：设置 MB_STT_URL / MB_STT_FEAT 后运行 electron diag-site-tools-real.js [--profile]');
@@ -254,7 +269,8 @@ async function main() {
     }
   });
 
-  await win.loadURL(pathToFileURL(HOST_HTML).href);
+  // 不 await：父页面 load 可能被子页面（知乎是重型 SPA）拖住，等它会把诊断卡死
+  win.loadURL(pathToFileURL(HOST_HTML).href).catch(function () { });
   await sleep(3000);
 
   const guests = webContents.getAllWebContents().filter(function (wc) { return wc.getType() === 'webview'; });
@@ -266,45 +282,49 @@ async function main() {
   let ready = '';
   for (let i = 0; i < 60; i++) {
     await sleep(500);
-    try { ready = await guest.executeJavaScript('document.readyState', true); } catch (e) { ready = 'ERR'; }
+    ready = await js(guest, 'document.readyState', 8000);
+    if (ready === '__TIMEOUT__') { ready = 'TIMEOUT'; break; }
     if (ready === 'complete') break;
   }
   check('页面加载完成', ready === 'complete', ready);
   let realUrl = '';
   try { realUrl = guest.getURL(); } catch (_) { }
-  console.log('  [info] 目标 URL：' + STT_URL);
-  console.log('  [info] 实际 URL：' + realUrl);
+  say('  [info] 目标 URL：' + STT_URL);
+  say('  [info] 实际 URL：' + realUrl);
   await sleep(3000);
 
-  console.log('  [info] 功能 id：' + FEAT_ID);
+  say('  [info] 功能 id：' + FEAT_ID);
   const hit = featureConfig(FEAT_ID);
   if (!hit) { check('注册表里有这个功能', false, FEAT_ID); app.exit(2); return; }
   const cfg = hit.feature.config || {};
-  console.log('  [info] 卡片选择器：' + (cfg.cardSelector || '(空)'));
-  console.log('  [info] 站点匹配：' + JSON.stringify(hit.site.match));
+  say('  [info] 卡片选择器：' + (cfg.cardSelector || '(空)'));
+  say('  [info] 站点匹配：' + JSON.stringify(hit.site.match));
 
   const guestInstall = extractGuestInstall();
   const installCode = '(' + guestInstall.toString() + ')(' + JSON.stringify(FEAT_ID) + ',' + JSON.stringify(cfg) + ',[])';
   let injectOk = false, injectErr = '';
   try {
-    await guest.executeJavaScript(installCode, true);
-    injectOk = true;
+    const r = await js(guest, installCode, 20000);
+    if (r === '__TIMEOUT__') injectErr = 'executeJavaScript 超时（20s）';
+    else injectOk = true;
   } catch (e) { injectErr = (e && e.message) || String(e); }
   check('executeJavaScript 注入成功（页面 CSP 没挡住）', injectOk, injectErr);
 
   let poll = null;
   try {
-    poll = await guest.executeJavaScript('window.__mbSiteTools&&window.__mbSiteTools[' + JSON.stringify(FEAT_ID) + ']?window.__mbSiteTools[' + JSON.stringify(FEAT_ID) + '].poll():null', true);
-  } catch (e) { console.log('  [info] 轮询失败：' + ((e && e.message) || String(e))); }
-  console.log('  [info] 引擎状态：' + JSON.stringify(poll));
+    poll = await js(guest, 'window.__mbSiteTools&&window.__mbSiteTools[' + JSON.stringify(FEAT_ID) + ']?window.__mbSiteTools[' + JSON.stringify(FEAT_ID) + '].poll():null', 20000);
+    if (poll === '__TIMEOUT__') poll = 'TIMEOUT';
+  } catch (e) { say('  [info] 轮询失败：' + ((e && e.message) || String(e))); }
+  say('  [info] 引擎状态：' + JSON.stringify(poll));
   check('引擎认到卡片（total > 0）', !!(poll && poll.ok && poll.total > 0), JSON.stringify(poll));
 
   let census = null;
   try {
-    census = await guest.executeJavaScript(censusCode(cfg.cardSelector || '.mb-nothing'), true);
-  } catch (e) { console.log('  [info] 普查失败：' + ((e && e.message) || String(e))); }
+    census = await js(guest, censusCode(cfg.cardSelector || '.mb-nothing'), 20000);
+    if (census === '__TIMEOUT__') census = 'TIMEOUT';
+  } catch (e) { say('  [info] 普查失败：' + ((e && e.message) || String(e))); }
   if (census) {
-    console.log('  [info] DOM 普查：' + JSON.stringify(census, null, 2));
+    say('  [info] DOM 普查：' + JSON.stringify(census, null, 2));
   }
 }
 
