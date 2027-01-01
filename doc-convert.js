@@ -167,6 +167,69 @@ function convertEpub(source, ctx) {
   }
 
   const opfDir = String(opfPath).replace(/[\\/][^\\/]*$/, '');
+
+  // 章节目录：EPUB2 用 toc.ncx（navMap/navPoint），EPUB3 用 properties="nav" 的导航文档
+  // （nav epub:type="toc" 的 ol>li>a）。按 spine 条目的归一化路径对上号，
+  // 落到每个章节 <section> 的 data-mb-chapter 属性上——阅读模式（reader-mode.js）
+  // 会把该属性当作一级目录条目，保证 EPUB 目录与真实章节结构一致。
+  const tocTitles = new Map();
+  try {
+    const addTocPair = (href, title) => {
+      const t = String(title || '').trim();
+      if (!href || !t) return;
+      const target = String(href).split('#')[0];
+      if (!target) return;
+      // href 已由调用方按 ncx/nav 自身目录拼好（可能含 ../），以 ZIP 根为基准归一化
+      const name = normalizeEntryPath('', target);
+      if (!tocTitles.has(name)) tocTitles.set(name, t.slice(0, 120));
+    };
+    const ncxItem = opf.match(/<item\b[^>]*\bmedia-type\s*=\s*["']application\/x-dtbncx\+xml["'][^>]*>/i) ||
+      opf.match(/<item\b[^>]*\bhref\s*=\s*["'][^"']*\.ncx["'][^>]*>/i);
+    if (ncxItem) {
+      const ncxHref = (/\bhref\s*=\s*(["'])([^"']+)\1/i.exec(ncxItem[0]) || [])[2];
+      if (process.env.MB_DEBUG_EPUB_TOC) console.error('[epub-toc] ncxItem 命中, href=', ncxHref);
+      if (ncxHref) {
+        const ncxPath = normalizeEntryPath(opfDir, ncxHref);
+        const ncxDir = String(ncxPath).replace(/[\\/][^\\/]*$/, '');
+        const ncx = entryOf(zip, ncxPath);
+        if (ncx) {
+          const ncxText = decodeBuffer(ncx);
+          let np;
+          const npRe = /<navPoint\b[^>]*>([\s\S]*?)<\/navPoint>/gi;
+          let npCount = 0;
+          while ((np = npRe.exec(ncxText)) !== null) {
+            npCount++;
+            const label = (/<text[^>]*>([\s\S]*?)<\/text>/i.exec(np[1]) || [])[1] || '';
+            const src = (/\bcontent\s+src\s*=\s*(["'])([^"']+)\1/i.exec(np[1]) || [])[2] || '';
+            addTocPair(ncxDir ? ncxDir + '/' + src : src, xmlText(label));
+          }
+          if (process.env.MB_DEBUG_EPUB_TOC) console.error('[epub-toc] navPoint 数=', npCount, 'tocTitles=', [...tocTitles.entries()]);
+        }
+      }
+    }
+    const navItem = (opf.match(/<item\b[^>]*\bproperties\s*=\s*["'][^"']*\bnav\b[^"']*["'][^>]*>/i) || [])[0];
+    if (navItem) {
+      const navHref = (/\bhref\s*=\s*(["'])([^"']+)\1/i.exec(navItem) || [])[2];
+      if (navHref) {
+        const navPath = normalizeEntryPath(opfDir, navHref);
+        const navDir = String(navPath).replace(/[\\/][^\\/]*$/, '');
+        const nav = entryOf(zip, navPath);
+        if (nav) {
+          const navText = decodeBuffer(nav);
+          // 只取 epub:type="toc" 的 nav 块（其余 nav 是 page-list/landmarks）
+          const tocNav = (/<nav\b[^>]*epub:type\s*=\s*["'][^"']*\btoc\b[^"']*["'][^>]*>([\s\S]*?)<\/nav>/i.exec(navText) ||
+            /<nav\b[^>]*>([\s\S]*?)<\/nav>/i.exec(navText) || [])[1] || '';
+          for (const m of tocNav.matchAll(/<a\b[^>]*\bhref\s*=\s*(["'])([^"']+)\1[^>]*>([\s\S]*?)<\/a>/gi)) {
+            addTocPair(navDir ? navDir + '/' + m[2] : m[2], xmlText(m[3]));
+          }
+        }
+      }
+    }
+  } catch (e) {
+    if (process.env.MB_DEBUG_EPUB_TOC) console.error('[epub-toc] 解析失败:', e && e.message, e && e.stack);
+    /* 目录解析失败不阻塞正文转换：章节回退用首个标题 */
+  }
+
   const parts = [];
   for (const item of order) {
     const name = normalizeEntryPath(opfDir, item.href);
@@ -177,7 +240,14 @@ function convertEpub(source, ctx) {
     html = body ? body[1] : html;
     html = sanitizeHtml(html);
     html = rewriteZipImages(html, zip, String(name).replace(/[\\/][^\\/]*$/, ''));
-    parts.push('<section class="epub-chapter">' + html + '</section>');
+    // 章节名：toc 目录优先，回退章节里第一个 h1~h3，都没有就不标
+    let chapterTitle = tocTitles.get(name) || '';
+    if (!chapterTitle) {
+      const hm = /<h[1-3]\b[^>]*>([\s\S]*?)<\/h[1-3]>/i.exec(html);
+      if (hm) chapterTitle = xmlText(hm[1]).trim().slice(0, 120);
+    }
+    const attr = chapterTitle ? ' data-mb-chapter="' + escapeHtml(chapterTitle) + '"' : '';
+    parts.push('<section class="epub-chapter"' + attr + '>' + html + '</section>');
     if (parts.join('').length > MAX_HTML_CHARS) break;
   }
 
@@ -585,6 +655,109 @@ function convertMobi(source, ctx) {
   };
 }
 
+// ---------------- CBZ（漫画压缩包：zip + 图片，无需额外解析器） ----------------
+
+// CBZ 自定义上限：不走 MAX_HTML_CHARS（2M 字符会被 base64 图片瞬间撑爆导致截断），
+// 用字节数预算控制内存：单张 ≤4MB（扫描页常见 1~3MB），总嵌入 ≤40MB（≈53MB base64）。
+const MAX_CBZ_IMAGES = 300;
+const MAX_CBZ_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_CBZ_EMBED_BYTES = 40 * 1024 * 1024;
+
+function convertCbz(source, ctx) {
+  const zip = readZip(source);
+  const names = [];
+  for (const n of zip.names) {
+    if (!mimeOfName(n)) continue;
+    // 跳过 macOS 元数据（__MACOSX/xxx、._xxx、.DS_Store），避免出现空白页
+    if (/(^|\/)__MACOSX\//i.test(n) || /(^|\/)\._/.test(n) || /\.DS_Store$/i.test(n)) continue;
+    names.push(n);
+  }
+  // 自然排序：第 2 页排在第 10 页前面（字典序会把 p10 排到 p2 前）
+  names.sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' }));
+  if (!names.length) throw new Error('CBZ 里没有可显示的图片');
+  const parts = [];
+  let embedded = 0;
+  let shown = 0;
+  let skipped = 0;
+  for (const name of names) {
+    if (shown >= MAX_CBZ_IMAGES || embedded >= MAX_CBZ_EMBED_BYTES) { skipped += 1; continue; }
+    const data = entryOf(zip, name);
+    if (!data || data.length > MAX_CBZ_IMAGE_BYTES) { skipped += 1; continue; }
+    const uri = 'data:' + mimeOfName(name) + ';base64,' + data.toString('base64');
+    parts.push('<div class="cbz-page"><img src="' + uri + '" alt="第 ' + (shown + 1) + ' 页"></div>');
+    embedded += data.length;
+    shown += 1;
+  }
+  if (!shown) throw new Error('CBZ 里的图片都超过大小上限，无法显示');
+  return {
+    bodyHtml: parts.join('\n') +
+      (skipped ? '<p class="doc-truncated">（另有 ' + skipped + ' 张图片未显示：超过单张 4MB / 总量 40MB 上限）</p>' : ''),
+    title: (ctx && ctx.filename) || 'CBZ 漫画'
+  };
+}
+
+// ---------------- FB2（FictionBook XML 电子书；.fb2.gz 顺带支持 gunzip） ----------------
+
+function fb2BodyHtml(xml) {
+  // 取正文 body；name="notes" 的附属 body（脚注）跳过
+  let body = '';
+  let m;
+  const bodyRe = /<body\b([^>]*)>([\s\S]*?)<\/body>/gi;
+  while ((m = bodyRe.exec(xml)) !== null) {
+    if (/\bname\s*=/i.test(m[1])) continue;
+    body = m[2];
+    break;
+  }
+  if (!body) {
+    const any = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(xml);
+    body = any ? any[1] : xml;
+  }
+  // FB2 标签集很小：结构标签剥壳保文字，其余映射成等价 HTML。
+  // 不做「剥掉所有未知标签」兜底——那会把上面刚生成的 h2/p 也剥掉，顺序不可控。
+  let html = body
+    .replace(/<\/?(?:section|poem|stanza|epigraph|cite|annotation|date|style|table|tr|td|th|row|cell)\b[^>]*>/gi, '')
+    .replace(/<title\b[^>]*>([\s\S]*?)<\/title>/gi, (_all, inner) => {
+      const t = xmlText(inner).trim();
+      return t ? '<h2>' + escapeHtml(t) + '</h2>' : '';
+    })
+    .replace(/<subtitle\b[^>]*>([\s\S]*?)<\/subtitle>/gi, '<h3>$1</h3>')
+    .replace(/<p\b[^>]*>/gi, '<p>')
+    .replace(/<emphasis\b[^>]*>/gi, '<em>')
+    .replace(/<\/emphasis>/gi, '</em>')
+    .replace(/<sub\b[^>]*>/gi, '<sub>')
+    .replace(/<\/sub>/gi, '</sub>')
+    .replace(/<super\b[^>]*>/gi, '<sup>')
+    .replace(/<\/super>/gi, '</sup>')
+    .replace(/<strikethrough\b[^>]*>/gi, '<del>')
+    .replace(/<\/strikethrough>/gi, '</del>')
+    .replace(/<empty-line\s*\/?>/gi, '<br>')
+    .replace(/<v\b[^>]*>/gi, '<p>')
+    .replace(/<\/v>/gi, '</p>')
+    .replace(/<text-image\b[^>]*\/?>/gi, '')
+    // 二进制图片引用（<image l:href="#id">）暂不支持，引用锚点连同标签一起丢弃；
+    // <a> 只保留文字，链接目标剥离（FB2 链接多为脚注锚点，mb-view 渲染里无处跳转）
+    .replace(/<image\b[^>]*\/?>/gi, '')
+    .replace(/<a\b[^>]*>/gi, '')
+    .replace(/<\/a>/gi, '');
+  // 首个 h2 前如果有一段无包裹的裸文字（非规范 FB2），包成段落避免排版散掉
+  html = '<div class="fb2-body">' + html + '</div>';
+  return html;
+}
+
+function convertFb2(source, ctx) {
+  let buf = Buffer.isBuffer(source) ? source : Buffer.from(source || '');
+  if (buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+    try { buf = zlib.gunzipSync(buf); } catch (_) { /* 非法 gzip 按原始字节继续解析 */ }
+  }
+  const xml = decodeBuffer(buf);
+  if (!/<\s*(?:\w+:)?FictionBook[\s>]/i.test(xml)) throw new Error('不是有效的 FB2 文档');
+  const title = xmlText((/<book-title[^>]*>([\s\S]*?)<\/book-title>/i.exec(xml) || [])[1] || '') ||
+    (ctx && ctx.filename) || 'FB2 文档';
+  const html = fb2BodyHtml(xml);
+  if (!html || !html.replace(/<[^>]*>/g, '').trim()) throw new Error('FB2 里没有可显示的文字内容');
+  return { bodyHtml: clampHtml(sanitizeHtml(html)), title };
+}
+
 // ---------------- 注册 ----------------
 
 const CONVERTERS = {
@@ -596,12 +769,16 @@ const CONVERTERS = {
   csv: convertCsv,
   mobi: convertMobi,
   azw: convertMobi,
-  azw3: convertMobi
+  azw3: convertMobi,
+  cbz: convertCbz,
+  fb2: convertFb2
 };
 
 module.exports = {
   CONVERTERS,
   palmDocDecompress, decompressMobi,
   parseCsv, rtfToHtml,
-  MAX_HTML_CHARS, MAX_IMAGE_BYTES, MAX_TABLE_ROWS
+  fb2BodyHtml,
+  MAX_HTML_CHARS, MAX_IMAGE_BYTES, MAX_TABLE_ROWS,
+  MAX_CBZ_IMAGES, MAX_CBZ_IMAGE_BYTES, MAX_CBZ_EMBED_BYTES
 };

@@ -151,12 +151,6 @@
       <path d="M12 4v16" />
       <path d="m8.5 10 2 2-2 2M15.5 10l-2 2 2 2" />
     </symbol>
-    <!-- 更多工具：横向三个点 -->
-    <symbol id="i-more" viewBox="0 0 24 24">
-      <circle cx="5.5" cy="12" r="1.7" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none" />
-      <circle cx="18.5" cy="12" r="1.7" fill="currentColor" stroke="none" />
-    </symbol>
     <symbol id="i-settings" viewBox="0 0 24 24">
       <circle cx="12" cy="12" r="3" />
       <path
@@ -280,24 +274,24 @@
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download"></use></svg>
         <span id="dl-badge" class="dl-badge hidden">0</span>
       </button>
-      <button class="tb-more-item" id="video-dl" title="下载页面视频" aria-label="下载页面视频">
+      <button id="video-dl" title="下载页面视频" aria-label="下载页面视频">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-video"></use></svg>
       </button>
-      <button class="tb-more-item" id="save-page" title="保存页面（离线查看）" aria-label="保存页面">
+      <button id="save-page" title="保存页面（离线查看）" aria-label="保存页面">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-save"></use></svg>
       </button>
-      <button class="tb-more-item" id="saved-pages" title="已保存页面（离线存档）" aria-label="已保存页面">
+      <button id="saved-pages" title="已保存页面（离线存档）" aria-label="已保存页面">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-archive"></use></svg>
       </button>
-      <button class="tb-more-item" id="doc-library" title="文档库（已保存到 MiniBrowser 的本地文档副本）" aria-label="文档库">
+      <button id="doc-library" title="文档库（已保存到 MiniBrowser 的本地文档副本）" aria-label="文档库">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-library"></use></svg>
       </button>
-      <button class="tb-more-item" id="text-clips" title="文字收藏（选中文字的 JSON 存档）" aria-label="文字收藏">
+      <button id="text-clips" title="文字收藏（选中文字的 JSON 存档）" aria-label="文字收藏">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-textclip"></use></svg>
       </button>
       <button
         id="eraser"
-        class="eraser-btn tb-more-item"
+        class="eraser-btn"
         title="橡皮擦：选中后点击页面元素即可删除该元素及其全部子元素"
         aria-label="橡皮擦"
         aria-pressed="false"
@@ -306,7 +300,7 @@
       </button>
       <button
         id="debold"
-        class="debold-btn tb-more-item"
+        class="debold-btn"
         title="去除粗体：把所有页面的粗体字改成常规字重，含后台标签和新标签（再次点击恢复）"
         aria-label="去除粗体"
         aria-pressed="false"
@@ -315,7 +309,7 @@
       </button>
       <button
         id="grayscale"
-        class="grayscale-btn tb-more-item"
+        class="grayscale-btn"
         title="黑白模式：把所有页面变成黑白（含后台标签和新标签，再次点击恢复）"
         aria-label="黑白模式"
         aria-pressed="false"
@@ -324,7 +318,7 @@
       </button>
       <button
         id="night-mode"
-        class="night-mode-btn tb-more-item"
+        class="night-mode-btn"
         title="夜间模式：把所有网页与本地文档切成深色（再次点击恢复；PDF 阅读器内可单独切换）"
         aria-label="夜间模式"
         aria-pressed="false"
@@ -333,7 +327,7 @@
       </button>
       <button
         id="pin"
-        class="pin-btn tb-more-item"
+        class="pin-btn"
         title="钉在桌面：窗口始终保持在最前方（再次点击取消）"
         aria-label="钉在桌面"
         aria-pressed="false"
@@ -342,7 +336,7 @@
       </button>
       <button
         id="tile-tabs"
-        class="tile-tabs-btn tb-more-item"
+        class="tile-tabs-btn"
         title="并排显示所有标签页（拖动分隔线调整宽度）"
         aria-label="并排显示所有标签页"
         aria-pressed="false"
@@ -352,10 +346,6 @@
       <button id="zoom" class="zoom-btn" title="缩放级别 (Ctrl+0 恢复默认)" aria-label="缩放">100%</button>
       <button id="settings" title="设置" aria-label="设置">
         <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-settings"></use></svg>
-      </button>
-      <button id="tool-more" class="tool-more-btn" title="更多工具" aria-label="更多工具" aria-haspopup="menu" aria-expanded="false">
-        <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg>
-        <span id="tool-more-badge" class="video-badge hidden">0</span>
       </button>
     </div>
 
@@ -613,11 +603,6 @@
   <!-- 缩放菜单：点击工具栏的缩放按钮弹出，可选百分比 / 恢复默认 -->
   <div id="zoom-menu" class="zoom-menu hidden">
     <ul id="zoom-menu-list"></ul>
-  </div>
-
-  <!-- 更多工具菜单：点击工具栏「更多工具」弹出，收纳低频工具按钮 -->
-  <div id="tool-more-menu" class="context-menu tool-more-menu hidden" role="menu">
-    <ul id="tool-more-menu-list"></ul>
   </div>
 
   <div id="toast" class="toast hidden"></div>

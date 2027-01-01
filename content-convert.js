@@ -17,19 +17,22 @@ const { marked } = require('./vendor/marked.js');
 /** 需要走转换通道的扩展名（这些扩展名本身仍在 TAB_EXTENSIONS 白名单里）。 */
 const CONVERT_EXTENSIONS = new Set([
   'md', 'markdown',
-  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'
+  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv',
+  'cbz', 'fb2'
 ]);
 
 /** 扩展名 → 转换种类。新增格式在这里加一行即可。 */
 const EXT_TO_KIND = {
   md: 'markdown', markdown: 'markdown',
   epub: 'epub', mobi: 'mobi', azw: 'azw', azw3: 'azw3',
-  docx: 'docx', xlsx: 'xlsx', pptx: 'pptx', rtf: 'rtf', csv: 'csv'
+  docx: 'docx', xlsx: 'xlsx', pptx: 'pptx', rtf: 'rtf', csv: 'csv',
+  cbz: 'cbz', fb2: 'fb2'
 };
 
 /** 需要按二进制读取的 kind（ZIP/PDB 容器或含非 UTF-8 编码的文本格式）。 */
 const BINARY_KINDS = new Set([
-  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'
+  'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv',
+  'cbz', 'fb2'
 ]);
 
 function isBinaryKind(kind) {

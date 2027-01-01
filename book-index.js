@@ -93,9 +93,11 @@ function normalizeIndex(raw) {
     if (p < 1 || seen.has(p)) continue;
     seen.add(p);
     const img = !!c.img;
-    const t = img ? '' : String(c.t || '').slice(0, MAX_CHUNK_CHARS);
+    const ocr = !!(img && c.ocr); // OCR 标记只对图片页有意义
+    let t = String(c.t || '').slice(0, MAX_CHUNK_CHARS);
+    if (img && !ocr) t = ''; // 无 OCR 文本的图片页不携带正文
     if (!img && !t) continue;
-    chunks.push({ p, t, img: img ? 1 : 0 });
+    chunks.push({ p, t, img: img ? 1 : 0, ocr: ocr ? 1 : 0 });
   }
   chunks.sort((a, b) => a.p - b.p);
   const imagePages = chunks.filter((c) => c.img).map((c) => c.p);
@@ -217,7 +219,8 @@ const REPLACEMENT_CHAR = String.fromCharCode(65533);
 // 容器型文档：扩展名 → content-convert 的 kind
 const CONVERT_KINDS = {
   '.docx': 'docx', '.epub': 'epub', '.rtf': 'rtf', '.csv': 'csv',
-  '.mobi': 'mobi', '.azw': 'azw', '.azw3': 'azw3', '.xlsx': 'xlsx', '.pptx': 'pptx'
+  '.mobi': 'mobi', '.azw': 'azw', '.azw3': 'azw3', '.xlsx': 'xlsx', '.pptx': 'pptx',
+  '.cbz': 'cbz', '.fb2': 'fb2'
 };
 // 纯文本型文档
 const PLAIN_EXTS = ['.txt', '.text', '.md', '.markdown', '.log'];
@@ -302,7 +305,7 @@ function chunkText(text) {
       if (cut > MAX_CHUNK_CHARS / 2) end = pos + cut + 1;
     }
     const piece = s.slice(pos, end).trim();
-    if (piece) out.push({ p: out.length + 1, t: piece, img: 0 });
+    if (piece) out.push({ p: out.length + 1, t: piece, img: 0, ocr: 0 });
     pos = end;
   }
   return out;
@@ -372,7 +375,9 @@ function getStatus(docKey, filePath) {
     totalPages: r.index.totalPages,
     builtAt: r.index.builtAt,
     imagePages: r.index.imagePages.length,
-    chunks: r.index.chunks.length
+    chunks: r.index.chunks.length,
+    // 图片页 OCR 进度（book-ocr-core 纯逻辑，无环依赖）
+    ocr: require('./book-ocr-core').ocrProgress(r.index.chunks)
   };
 }
 
@@ -474,11 +479,11 @@ async function buildIndex(opts) {
       for (const p of pages) {
         const text = (byPage.get(p) || '').slice(0, MAX_CHUNK_CHARS);
         if (text.trim()) {
-          chunks.push({ p, t: text, img: 0 });
+          chunks.push({ p, t: text, img: 0, ocr: 0 });
           chars += text.length;
         } else {
-          // 空文本页只标记，不做 OCR —— 按需 OCR 留给 readCurrentPageText
-          chunks.push({ p, t: '', img: 1 });
+          // 空文本页只标记，不做 OCR —— 后台全书 OCR 由 book-ocr.js 在建完后接手
+          chunks.push({ p, t: '', img: 1, ocr: 0 });
         }
       }
       task.done = end;
@@ -512,6 +517,14 @@ async function buildIndex(opts) {
     task.state = 'done';
     task.totalPages = total;
     task.imagePages = index.imagePages.length;
+    // 扫描书（有图片页）：建完索引后自动接手后台全书 OCR（可 MB_BOOK_OCR=0 关闭）。
+    // 懒加载避免 book-ocr.js ⇄ book-index.js 环依赖；启动失败不影响索引结果。
+    if (index.imagePages.length && process.env.MB_BOOK_OCR !== '0') {
+      try {
+        const ocrStart = require('./book-ocr.js').ensureOcr({ docKey: key, filePath: fp });
+        if (ocrStart && ocrStart.promise) ocrStart.promise.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
     return { ok: true, totalPages: total, imagePages: index.imagePages.length, chars };
   })();
 
@@ -577,18 +590,20 @@ function searchBook(docKey, query, limit) {
   if (!terms.length) return { ok: false, error: '检索词为空' };
   const scored = [];
   for (const ch of r.index.chunks) {
-    if (ch.img || !ch.t) continue;
+    // 图片页若已有 OCR 文本（ocr=1）同样参与检索
+    if (!ch.t) continue;
     const low = ch.t.toLowerCase();
     let hit = 0;
     for (const t of terms) if (low.indexOf(t) >= 0) hit++;
-    if (hit > 0) scored.push({ page: ch.p, hit, text: ch.t });
+    if (hit > 0) scored.push({ page: ch.p, hit, text: ch.t, ocr: !!ch.img });
   }
   scored.sort((a, b) => b.hit - a.hit || a.page - b.page);
   const n = Math.max(1, Math.min(20, Number(limit) || MAX_RESULTS));
   const results = scored.slice(0, n).map((x) => ({
     page: x.page,
     score: x.hit,
-    snippet: makeSnippet(x.text, terms)
+    snippet: makeSnippet(x.text, terms),
+    fromOcr: x.ocr ? 1 : 0
   }));
   return {
     ok: true,
@@ -617,9 +632,21 @@ function readBookPages(docKey, start, end) {
   for (const ch of r.index.chunks) {
     if (ch.p < s || ch.p > e) continue;
     const head = '\n【第 ' + ch.p + ' 页】\n';
+    if (ch.img && ch.t) {
+      // 图片页的 OCR 识别文本（book-ocr 后台缓存产出）
+      imagePages.push(ch.p);
+      const piece = head + '（OCR 识别文本）\n' + ch.t + '\n';
+      if (used + piece.length > LIMIT) {
+        out += head + '（OCR 文本超长，本次已截断）\n';
+        break;
+      }
+      out += piece;
+      used += piece.length;
+      continue;
+    }
     if (ch.img) {
       imagePages.push(ch.p);
-      out += head + '（此页为图片页，索引中没有文字；如需内容请让用户翻到该页）\n';
+      out += head + '（此页为图片页，索引中没有文字；后台 OCR 进行中或未开始，可稍后再问）\n';
       used += head.length + 30;
       continue;
     }
@@ -639,7 +666,7 @@ function readBookPages(docKey, start, end) {
     text: out,
     imagePages,
     note: imagePages.length
-      ? '其中图片页（无文字层）：' + imagePages.join('、') + '；可让用户翻到这些页再做 OCR'
+      ? '其中图片页（无文字层）：' + imagePages.join('、') + '；已有 OCR 文本的页已直接给出，其余可稍后再问（后台 OCR 会逐步补全）'
       : ''
   };
 }
@@ -705,11 +732,14 @@ module.exports = {
   computeDocKey,
   normalizeIndex,
   loadIndex,
+  loadIndexCached,
   writeIndex,
+  cachePut,
   getStatus,
   buildIndex,
   ensureIndex,
   queryTerms,
+  makeSnippet,
   searchBook,
   readBookPages,
   bookOutline,

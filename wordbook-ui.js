@@ -93,8 +93,6 @@
     const btn = document.createElement('button');
     btn.id = BTN_ID;
     btn.type = 'button';
-    // 入口收进工具栏「更多工具」菜单（按钮仍在 DOM 中，面板定位只依赖 .toolbar）
-    btn.className = 'tb-more-item';
     btn.title = '单词本（收藏的单词与原文位置）';
     btn.setAttribute('aria-label', '单词本');
     // 打开的书 + 书签带：与文字收藏的双页书、知识库的三节点网络区分

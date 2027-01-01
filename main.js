@@ -181,6 +181,7 @@ const { setupVideoSniff } = require('./video-sniff');
 const { setupSavePage } = require('./save-page');
 const { setupSavedPages, applySavedPagePolicy } = require('./saved-pages');
 const { setupDocLibrary } = require('./doc-library');
+const { setupPdfSpeakIpc } = require('./pdf-speak-main');
 const { setupTextClips } = require('./text-clips');
 const { setupNotes } = require('./notes');
 const { setupWordbook } = require('./wordbook');
@@ -675,6 +676,9 @@ app.whenReady().then(() => {
   setupSavePage();
   setupSavedPages();
   setupDocLibrary();
+  // PDF 朗读的宿主 OCR 兜底：扫描件页无文本层时由 vendor 阅读器经
+  // speak_ocr 工具栏命令中继过来，这里调 pdf-text.ocrPageText 出文本。
+  setupPdfSpeakIpc();
   setupTextClips();
   setupNotes();
   setupWordbook();

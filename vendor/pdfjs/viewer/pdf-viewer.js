@@ -19,6 +19,166 @@
 
 (function () {
   if (window.__mbPdfViewer) return;
+// >>> BEGIN INLINED pdf-speak-core.js (由 tools/inline-pdf-speak.js 生成，请勿手改) >>>
+// 本段由 tools/inline-pdf-speak.js 从 pdf-speak-core.js 自动生成。
+// PDF 阅读器页面（mb-view:// 自定义 scheme，CSP script-src self）不能 require，
+// 不内联朗读纯逻辑就进不了阅读器。改 pdf-speak-core.js 后重新运行
+// node tools/inline-pdf-speak.js 同步；单测直接 require 真源。
+/**
+ * PDF 朗读·纯逻辑（无 Electron / DOM 依赖，Node 可直接单测）。
+ *
+ * 【真源与内联】
+ * 本文件是唯一真源：vendor/pdfjs/viewer/pdf-viewer.js 是普通页面脚本
+ * （CSP script-src 'self'，不能 require），由 tools/inline-pdf-speak.js
+ * 把本文件内联进去（仿 tools/inline-point-read.js 的做法）。
+ * 改完本文件后运行 `node tools/inline-pdf-speak.js` 同步，--check 用于测试前校验。
+ *
+ * 【为什么朗读逻辑要单独一层】
+ * vendor 阅读器里查找（mb-find-hit）已经趟出「页面文本 ↔ 文本层 span」
+ * 的对齐路子，但它的匹配是「整段关键词 vs 整页文本」，粒度太粗。
+ * 朗读需要**句子级**对齐：念到第几句就高亮那几个 span。本文件负责：
+ *  - 切句（与 reader-mode.js 的 splitSentences 同一套规则：句末标点收尾，
+ *    英文句点后必须跟空白才算句末，避免切开 3.14 / example.com）；
+ *  - 句子 → 文本层字符区间定位（精确匹配优先，空白差异兜底——
+ *    getPageText 的文本含 hasEOL 换行，而 textLayer.textContent 没有，
+ *    跨行句子按原文匹配必然失配，必须走忽略空白）。
+ *
+ * 【与 reader-mode 的刻意差异】
+ * reader-mode 是「改 DOM：把文本节点包成句子 span」；PDF 文本层是 pdf.js
+ * 管理的（缩放/翻页会销毁重建，标注锚点依赖字符偏移），绝不能重构它的 DOM，
+ * 只允许在现有 span 上加/去 class。所以这里输出**字符区间**而不是 span 列表，
+ * 由 viewer 侧用与查找同款的 spansForRange 映射成 span。
+ */
+
+/** 语速档位（与工具栏 ± 步进共用；展示用 data-label + CSS attr()）。 */
+const RATE_PRESETS = [0.8, 1, 1.2, 1.5, 2];
+
+/** 单页句数安全上限：正常版面一页几十句，防御异常文档撑爆内存。 */
+const MAX_SENTENCES_PER_PAGE = 2000;
+
+/**
+ * 断句：句末标点收尾；英文句点后必须跟空白/结尾才算句末。
+ * 规则与 reader-mode.js splitSentences 逐字对齐（两处口径一旦分叉，
+ * 「网页朗读」和「PDF 朗读」的断句听感会不一致）。
+ */
+function splitSentences(text) {
+  const chars = String(text || '');
+  const stops = '。！？!?；;…';
+  const out = [];
+  let buf = '';
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    buf += ch;
+    if (stops.indexOf(ch) >= 0) { out.push(buf); buf = ''; continue; }
+    if (ch === '.') {
+      const nextCode = i + 1 < chars.length ? chars.charCodeAt(i + 1) : 0;
+      if (nextCode === 0 || nextCode === 32 || nextCode === 10 || nextCode === 9) { out.push(buf); buf = ''; }
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+/**
+ * 把整页文本切成带字符偏移的句子。
+ * @returns {Array<{from:number,to:number,text:string}>} 区间 [from,to)，text 为原文切片
+ */
+function buildPageSentences(text) {
+  const chars = String(text || '');
+  const parts = splitSentences(chars);
+  const out = [];
+  let at = 0;
+  for (let i = 0; i < parts.length && out.length < MAX_SENTENCES_PER_PAGE; i++) {
+    const p = parts[i];
+    const from = chars.indexOf(p, at);
+    if (from < 0) { at += p.length; continue; } // 理论不可达（splitSentences 按序拼接）；防御性跳过
+    at = from + p.length;
+    if (!p.trim()) continue; // 纯空白/纯换行片段不进朗读队列
+    out.push({ from: from, to: from + p.length, text: p });
+  }
+  return out;
+}
+
+/**
+ * 在文本层全文里定位一段句子的字符区间（用于映射到 span）。
+ *
+ * 精确匹配优先；失配时走「忽略空白」兜底并带回原串偏移——
+ * getPageText 的文本在 hasEOL 处插了 '\n'，textLayer.textContent 没有，
+ * 跨行句子按原文匹配必然失配。
+ *
+ * @param {string} needle 句子原文（可含换行）
+ * @param {string} haystack 文本层全文（textContent 拼接）
+ * @returns {{from:number,to:number}|null} 区间 [from,to)；找不到返回 null
+ */
+function locateRange(needle, haystack) {
+  const n = String(needle || '');
+  const h = String(haystack || '');
+  if (!n.trim() || !h) return null;
+  const exact = h.toLowerCase().indexOf(n.toLowerCase());
+  if (exact >= 0) return { from: exact, to: exact + n.length };
+
+  // 兜底：两边都把空白去掉再匹配，用索引映射表还原到原串偏移。
+  const flatChars = [];
+  const map = []; // flat 下标 → haystack 原下标
+  for (let i = 0; i < h.length; i++) {
+    const ch = h[i];
+    if (/\s/.test(ch)) continue;
+    flatChars.push(ch.toLowerCase());
+    map.push(i);
+  }
+  const flat = flatChars.join('');
+  const needleFlat = n.replace(/\s+/g, '').toLowerCase();
+  if (!needleFlat) return null;
+  const at = flat.indexOf(needleFlat);
+  if (at < 0) return null;
+  const from = map[at];
+  const lastFlat = at + needleFlat.length - 1;
+  const to = map[lastFlat] + 1;
+  return { from: from, to: to };
+}
+
+/** 语速钳制： SpeechSynthesisUtterance.rate 合法域 0.1~10，这里收紧到 0.5~3。 */
+function clampRate(rate) {
+  const v = Number(rate);
+  if (!Number.isFinite(v)) return 1;
+  return Math.min(3, Math.max(0.5, v));
+}
+
+/**
+ * 语速 ± 步进：贴近当前值向 dir 方向走一档；超出预设范围时线性 ±0.1 兜底。
+ * @returns {number} 新语速（已钳制）
+ */
+function rateStep(rate, dir) {
+  const cur = clampRate(rate);
+  const d = dir >= 0 ? 1 : -1;
+  if (d > 0) {
+    for (let i = 0; i < RATE_PRESETS.length; i++) {
+      if (RATE_PRESETS[i] > cur + 1e-6) return RATE_PRESETS[i];
+    }
+    return clampRate(cur + 0.1);
+  }
+  for (let i = RATE_PRESETS.length - 1; i >= 0; i--) {
+    if (RATE_PRESETS[i] < cur - 1e-6) return RATE_PRESETS[i];
+  }
+  return clampRate(cur - 0.1);
+}
+
+/** 粗判句子语言：CJK 占比过半按中文（zh-CN），否则英文（en-US）。 */
+function isCjkDominant(text) {
+  const s = String(text || '');
+  let cjk = 0;
+  let letters = 0;
+  for (const ch of s) {
+    const code = ch.codePointAt(0);
+    if ((code >= 0x2e80 && code <= 0x9fff) || (code >= 0xf900 && code <= 0xfaff)) cjk++;
+    else if (/\p{L}/u.test(ch)) letters++;
+  }
+  return cjk * 2 > cjk + letters;
+}
+
+
+const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSentences, locateRange, clampRate, rateStep, isCjkDominant };
+// <<< END INLINED pdf-speak-core.js <<<
 
   const BASE = 'mb-view://pdf';
   const pagesEl = document.getElementById('mbPdfPages');
@@ -1129,6 +1289,386 @@
     clearFindHighlight();
   }
 
+  // ---------------- 朗读（TTS） ----------------
+  // 用 Chromium 内置 speechSynthesis 逐句念整个文档。关键取舍：
+  //  - 文本直接取 getPageText（与文本层共用同一份 getTextContent 缓存），
+  //    句子字符区间用 pdf-speak-core.locateRange 对齐回文本层——
+  //    getPageText 在 hasEOL 处插了 '\n' 而 textLayer.textContent 没有，
+  //    所以精确匹配失配时要走忽略空白兜底（core 里已实现）；
+  //  - 高亮只在现有 span 上加/去 class（同 mb-find-hit），绝不能重构
+  //    文本层 DOM：标注锚点按 document.body 字符偏移计算，pdf.js 还会
+  //    在缩放/翻页时销毁重建文本层；
+  //  - 控制条/工具栏按钮都不产生文本节点（与工具栏同一条硬约束），
+  //    语速与状态文字全走 data-* + CSS attr()；
+  //  - 扫描件页（文本层无字）经宿主 OCR 兜底：工具栏命令 speak_ocr 由
+  //    webview-preload 中继给宿主 → 主进程 ocrPageText → 宿主用
+  //    executeJavaScript 回注 speakOcrResult。OCR 慢（数秒/页），期间
+  //    控制条显示「OCR 中」，30 秒超时按跳过处理。
+  // 切句/定位/语速档位是纯逻辑，真源在 pdf-speak-core.js（内联块在文件顶部，
+  // 以 psc.* 引用），单测与内联同步见 tools/inline-pdf-speak.js。
+
+  const SPEAK_RATE_MIN = 0.5;
+  const SPEAK_RATE_MAX = 3;
+  const SPEAK_OCR_TIMEOUT_MS = 30000;
+
+  const speakState = {
+    on: false,
+    paused: false,
+    page: 0,
+    idx: 0,
+    sents: [],
+    rate: 1,
+    token: 0,          // 会话代号：stop 后旧 utterance 的收尾事件不再驱动新会话
+    jump: false,       // 手动跳句标记：本轮 utterance 结束后不自动前进
+    pendingOcr: null,  // { page, resolve }：等待宿主回注 OCR 文本
+    status: ''
+  };
+  let speakBarEl = null;
+
+  function speakSupported() {
+    try { return !!(window.speechSynthesis && typeof window.speechSynthesis.speak === 'function'); }
+    catch (_) { return false; }
+  }
+
+  function pickSpeakVoice(lang) {
+    let voices = [];
+    try { voices = window.speechSynthesis.getVoices() || []; } catch (_) { voices = []; }
+    if (!voices.length) return null;
+    const want = String(lang || '').toLowerCase();
+    for (let i = 0; i < voices.length; i++) {
+      if (String(voices[i].lang || '').toLowerCase() === want) return voices[i];
+    }
+    const pre = want.split('-')[0];
+    for (let i = 0; i < voices.length; i++) {
+      if (String(voices[i].lang || '').toLowerCase().indexOf(pre) === 0) return voices[i];
+    }
+    return null;
+  }
+
+  function speakClearHighlight() {
+    const marks = document.querySelectorAll('.textLayer span.mb-speak-hit');
+    for (let i = 0; i < marks.length; i++) marks[i].classList.remove('mb-speak-hit');
+  }
+
+  /** 把当前念到的句子映射到文本层 span 并高亮、滚动到可视区（同 highlightMatch 的滚动口径）。 */
+  function speakHighlight(entry, sent) {
+    speakClearHighlight();
+    if (!entry || !entry.textLayer || !sent) return false;
+    const layer = entry.textLayer;
+    const spans = layer.querySelectorAll('span');
+    if (!spans.length) return false;
+    const range = psc.locateRange(sent.text, layer.textContent || '');
+    if (!range) return false;
+    const hit = spansForRange(spans, range.from, range.to);
+    if (!hit.length) return false;
+    for (let i = 0; i < hit.length; i++) hit[i].classList.add('mb-speak-hit');
+    let rect = null;
+    try { rect = hit[0].getBoundingClientRect(); } catch (_) { rect = null; }
+    if (rect) {
+      const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+      const pageTop = entry.el ? entry.el.offsetTop : 0;
+      let top = Math.round(window.scrollY + rect.top - Math.round(vh * 0.4));
+      const minTop = Math.max(0, pageTop - tbPad());
+      if (top < minTop) top = minTop;
+      window.scrollTo(0, Math.max(0, top));
+    }
+    return true;
+  }
+
+  function speakStatus() {
+    return {
+      on: speakState.on,
+      paused: speakState.paused,
+      page: speakState.page,
+      idx: speakState.idx,
+      sents: speakState.sents.length,
+      rate: speakState.rate,
+      total: pages.length,
+      status: speakState.status
+    };
+  }
+
+  /** 控制条与工具栏按钮的状态同步（全部是属性更新，不产生文本节点）。 */
+  function speakSyncBar() {
+    if (speakBarEl) {
+      const play = document.getElementById('mbSpeakPlay');
+      if (play) {
+        const svgs = play.querySelectorAll('svg');
+        // svgs[0] = 播放图标（当前停着，按下继续）；svgs[1] = 暂停图标（正在念）
+        const showPlay = !speakState.on || speakState.paused;
+        for (let i = 0; i < svgs.length; i++) {
+          try { svgs[i].hidden = (i === 0) !== showPlay; } catch (_) { /* ignore */ }
+        }
+      }
+      const rate = speakBarEl.querySelector('.speak-rate');
+      if (rate) rate.setAttribute('data-label', speakState.rate.toFixed(1) + 'x');
+      const st = speakBarEl.querySelector('.speak-status');
+      if (st) st.setAttribute('data-label', speakState.status || '');
+      try { speakBarEl.hidden = !speakState.on; } catch (_) { /* ignore */ }
+    }
+    const btn = document.getElementById('mbPdfSpeakBtn');
+    if (btn) {
+      try { btn.setAttribute('aria-pressed', speakState.on ? 'true' : 'false'); } catch (_) { /* ignore */ }
+    }
+  }
+
+  /** 创建底部控制条（懒创建；按钮/标签全无文本节点，见 CSS 注释）。 */
+  function speakEnsureBar() {
+    if (speakBarEl && speakBarEl.isConnected) return speakBarEl;
+    const bar = document.createElement('div');
+    bar.id = 'mbPdfSpeakBar';
+    bar.className = 'speak-bar';
+    bar.setAttribute('role', 'group');
+    bar.setAttribute('aria-label', '朗读控制');
+    const mkBtn = (id, label, svg) => {
+      const b = document.createElement('button');
+      b.id = id;
+      b.type = 'button';
+      b.className = 'tb-btn speak-btn';
+      b.setAttribute('aria-label', label);
+      b.title = label;
+      b.innerHTML = svg;
+      bar.appendChild(b);
+      return b;
+    };
+    const sv = (d) => '<svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true" focusable="false">' + d + '</svg>';
+    mkBtn('mbSpeakPrev', '上一句',
+      sv('<path d="M3 2.4v7.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M9.3 2.6 5.4 6l3.9 3.4z" fill="currentColor"/>'));
+    mkBtn('mbSpeakPlay', '暂停 / 继续',
+      sv('<path d="M3.4 2.2v7.6L9.6 6z" fill="currentColor"/>' /* 播放 */) +
+      sv('<path d="M3.4 2.4v7.2M8.6 2.4v7.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>' /* 暂停 */));
+    mkBtn('mbSpeakNext', '下一句',
+      sv('<path d="M9 2.4v7.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M2.7 2.6 6.6 6 2.7 9.4z" fill="currentColor"/>'));
+    mkBtn('mbSpeakStop', '停止朗读',
+      sv('<rect x="3" y="3" width="6" height="6" rx="1" fill="currentColor"/>'));
+    mkBtn('mbSpeakRateDown', '减慢语速',
+      sv('<path d="M2.2 6h7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'));
+    const rate = document.createElement('span');
+    rate.className = 'speak-rate';
+    rate.setAttribute('data-label', speakState.rate.toFixed(1) + 'x');
+    bar.appendChild(rate);
+    mkBtn('mbSpeakRateUp', '加快语速',
+      sv('<path d="M6 2.2v7.6M2.2 6h7.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>'));
+    const st = document.createElement('span');
+    st.className = 'speak-status';
+    st.setAttribute('data-label', '');
+    bar.appendChild(st);
+    (document.body || document.documentElement).appendChild(bar);
+    speakBarEl = bar;
+    const on = (id, fn) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('click', fn);
+    };
+    on('mbSpeakPrev', () => speakJump(-1));
+    on('mbSpeakPlay', () => speakPauseResume());
+    on('mbSpeakNext', () => speakJump(1));
+    on('mbSpeakStop', () => speakStop());
+    on('mbSpeakRateDown', () => speakSetRate(psc.rateStep(speakState.rate, -1)));
+    on('mbSpeakRateUp', () => speakSetRate(psc.rateStep(speakState.rate, 1)));
+    return bar;
+  }
+
+  function speakSetRate(rate) {
+    speakState.rate = Math.min(SPEAK_RATE_MAX, Math.max(SPEAK_RATE_MIN, Number(rate) || 1));
+    speakSyncBar();
+  }
+
+  function speakStop() {
+    speakState.token++;
+    speakState.on = false;
+    speakState.paused = false;
+    speakState.jump = false;
+    speakState.pendingOcr = null;
+    speakState.sents = [];
+    speakState.page = 0;
+    speakState.idx = 0;
+    speakState.status = '';
+    try { window.speechSynthesis.cancel(); } catch (_) { /* ignore */ }
+    speakClearHighlight();
+    speakSyncBar();
+  }
+
+  /** 请求宿主 OCR 一页（扫描件兜底）；宿主回注 speakOcrResult 时 resolve。 */
+  function speakOcrRequest(page) {
+    return new Promise((resolve) => {
+      speakState.pendingOcr = { page: page, resolve: resolve };
+      sendToolbarCmd('speak_ocr', { page: page });
+      setTimeout(() => {
+        if (speakState.pendingOcr && speakState.pendingOcr.page === page) {
+          speakState.pendingOcr = null;
+          resolve({ text: '', error: 'OCR 请求超时' });
+        }
+      }, SPEAK_OCR_TIMEOUT_MS);
+    });
+  }
+
+  /** 宿主回注 OCR 结果（executeJavaScript 调用）；返回是否已对上等待中的请求。 */
+  function speakOcrResult(page, text, error) {
+    const p = speakState.pendingOcr;
+    if (!p || p.page !== Number(page)) return false;
+    speakState.pendingOcr = null;
+    p.resolve({ text: String(text || ''), error: String(error || '') });
+    return true;
+  }
+
+  /** 念一句话；resolve 时机 = utterance 结束/出错/兜底超时（防事件丢失卡死链条）。 */
+  function speakUtter(text) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        u.rate = speakState.rate;
+        u.lang = psc.isCjkDominant(text) ? 'zh-CN' : 'en-US';
+        const v = pickSpeakVoice(u.lang);
+        if (v) u.voice = v;
+        u.onend = finish;
+        u.onerror = finish;
+        window.speechSynthesis.speak(u);
+        // 兜底：onend/onerror 都可能丢（Chromium 的已知毛病），超时放行让
+        // 高亮跟上下文继续走；念长句时给足时间（0.9s/字，再随语速折算）。
+        setTimeout(finish, Math.max(10000, Math.round(text.length * 900 / speakState.rate)));
+      } catch (_) {
+        finish();
+      }
+    });
+  }
+
+  /** 前进一页（朗读顺序推进）；返回 false 表示朗读已结束/被停止。 */
+  function speakAdvance() {
+    speakClearHighlight();
+    if (!speakState.on) return false;
+    if (speakState.page >= pages.length) {
+      speakState.status = '全文读完';
+      speakSyncBar();
+      speakStop();
+      return false;
+    }
+    speakState.page += 1;
+    speakState.idx = 0;
+    goToPage(speakState.page);
+    return true;
+  }
+
+  /** 朗读主循环：逐句 → 念完一页自动翻页 → 直到全文结束或被停止。 */
+  async function speakRun() {
+    for (;;) {
+      if (!speakState.on) return;
+      const pageNo = speakState.page;
+      const entry = pages[pageNo - 1];
+      if (!entry) { speakStop(); return; }
+      let sents = [];
+      let ocrOnly = false;
+      try { await buildTextLayer(entry); } catch (_) { /* 建不了按无文本层处理 */ }
+      try {
+        const rec = await getPageText(entry);
+        sents = psc.buildPageSentences(rec && rec.text || '');
+      } catch (_) { sents = []; }
+      if (!sents.length) {
+        // 扫描件页：文本层无字 → 宿主 OCR 兜底；OCR 拿不到文本就跳过该页。
+        speakState.status = '第' + pageNo + '页 · OCR 中…';
+        speakSyncBar();
+        const r = await speakOcrRequest(pageNo);
+        if (!speakState.on) return;
+        const text = String(r.text || '').trim();
+        if (!text) {
+          speakState.status = '第' + pageNo + '页 · ' + (r.error || '无文本，已跳过');
+          speakSyncBar();
+          if (!speakAdvance()) return;
+          continue;
+        }
+        sents = psc.buildPageSentences(text);
+        ocrOnly = true; // OCR 文本没有文本层 span，只念不高亮，状态条显示进度
+      }
+      speakState.sents = sents;
+      if (speakState.idx >= sents.length) speakState.idx = 0;
+      while (speakState.on && speakState.idx < sents.length) {
+        const sent = sents[speakState.idx];
+        if (!ocrOnly) speakHighlight(entry, sent);
+        speakState.status = '第' + pageNo + '页 · 第' + (speakState.idx + 1) + '/' + sents.length + '句';
+        speakSyncBar();
+        await speakUtter(sent.text);
+        if (!speakState.on) return;
+        if (speakState.jump) { speakState.jump = false; continue; }
+        speakState.idx++;
+      }
+      if (!speakState.on) return;
+      if (!speakAdvance()) return;
+    }
+  }
+
+  async function speakStart() {
+    if (!pages.length) return speakStatus();
+    if (!speakSupported()) {
+      speakState.status = '当前环境不支持朗读';
+      speakEnsureBar();
+      speakSyncBar();
+      return speakStatus();
+    }
+    speakEnsureBar();
+    speakState.token++;
+    speakState.on = true;
+    speakState.paused = false;
+    speakState.jump = false;
+    speakState.page = Math.max(1, Math.min(pages.length, currentPage));
+    speakState.idx = 0;
+    speakState.status = '准备中…';
+    speakSyncBar();
+    speakRun();
+    return speakStatus();
+  }
+
+  function speakToggle() {
+    if (speakState.on) speakStop();
+    else speakStart();
+    return speakStatus();
+  }
+
+  function speakPauseResume() {
+    if (!speakState.on || speakState.pendingOcr) return speakStatus();
+    try {
+      if (speakState.paused) {
+        window.speechSynthesis.resume();
+        speakState.paused = false;
+      } else {
+        window.speechSynthesis.pause();
+        speakState.paused = true;
+      }
+    } catch (_) { /* ignore */ }
+    speakSyncBar();
+    return speakStatus();
+  }
+
+  /** 手动跳句：cancel 掉当前 utterance（其收尾事件会放行等待中的循环），
+   *  循环看到 jump 标记不自动前进、直接从新 idx 继续；idx 越过页尾时由
+   *  主循环自然翻页。向后跨页回上一页第一句。 */
+  function speakJump(dir) {
+    if (!speakState.on) return speakStatus();
+    if (dir > 0) {
+      speakState.idx = speakState.idx + 1;
+    } else if (speakState.idx > 0) {
+      speakState.idx = speakState.idx - 1;
+    } else if (speakState.page > 1) {
+      speakState.page -= 1;
+      goToPage(speakState.page);
+      speakState.idx = 0;
+    } else {
+      return speakStatus(); // 已在第一页第一句，往后跳没有上一句
+    }
+    speakState.jump = true;
+    speakState.paused = false;
+    try { window.speechSynthesis.cancel(); } catch (_) { /* ignore */ }
+    try { window.speechSynthesis.resume(); } catch (_) { /* ignore */ }
+    speakSyncBar();
+    return speakStatus();
+  }
+
+  // 工具栏「朗读」开关
+  (function () {
+    const btn = document.getElementById('mbPdfSpeakBtn');
+    if (btn) btn.addEventListener('click', () => speakToggle());
+  })();
+
   async function fitScale() {
     const first = await pdfDoc.getPage(1);
     const base = first.getViewport({ scale: 1 });
@@ -1604,6 +2144,16 @@
     // 文档内查找：文本层懒加载，未建页面 Chromium 的 findInPage 搜不到，
     // 由阅读器自己扫文档定位命中页并跳转高亮（宿主通过 executeJavaScript 调用）。
     find: findInDocument,
-    clearFind
+    clearFind,
+    // 朗读（TTS）：宿主/诊断经 executeJavaScript 调用；speakOcrResult 由宿主
+    // 在 OCR 兜底完成后回注（见 renderer.js 的 speak_ocr 分支）。
+    speakToggle: speakToggle,
+    speakStop: speakStop,
+    speakStatus: speakStatus,
+    speakPauseResume: speakPauseResume,
+    speakNext: () => speakJump(1),
+    speakPrev: () => speakJump(-1),
+    speakSetRate: speakSetRate,
+    speakOcrResult: speakOcrResult
   };
 })();

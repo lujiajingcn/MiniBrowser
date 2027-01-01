@@ -63,6 +63,21 @@ test('parseToolArguments：open_tab 拒绝 javascript: 与非法 JSON', () => {
   assert.equal(P.parseToolArguments('delete_file', '{}').ok, false);
 });
 
+test('parseToolArguments：search_library 校验关键词与长度截断', () => {
+  assert.equal(P.parseToolArguments('search_library', '{"query":""}').ok, false);
+  assert.equal(P.parseToolArguments('search_library', '{"query":"   "}').ok, false);
+  const r = P.parseToolArguments('search_library', '{"query":"量子纠缠"}');
+  assert.equal(r.ok, true);
+  assert.equal(r.args.query, '量子纠缠');
+  const long = P.parseToolArguments('search_library', JSON.stringify({ query: 'x'.repeat(500) }));
+  assert.equal(long.ok, true);
+  assert.equal(long.args.query.length, 100, '超长关键词截断到 100');
+  // 工具注册完整性：定义、风险等级（safe）、描述齐备
+  const def = P.TOOL_DEFINITIONS.find((t) => t && t.function && t.function.name === 'search_library');
+  assert.ok(def, 'search_library 应注册在 TOOL_DEFINITIONS');
+  assert.equal(P.TOOL_RISK.search_library, 'safe');
+});
+
 test('parseToolArguments：open_tab 支持本地 PDF / 文件路径与 #page / page 参数', () => {
   const encodedPath = encodeURIComponent('D:\\books\\C++ Primer.pdf');
   // mb-view 阅读器地址 + #page

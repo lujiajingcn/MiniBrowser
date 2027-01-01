@@ -171,12 +171,20 @@
       bar.querySelector('i').style.width = pct + '%';
       info.classList.add('hidden');
     } else if (status === 'ready') {
-      setChip('ready', '全文索引 已就绪');
+      const ocr = st.ocr || { done: 0, total: 0, pending: 0 };
+      const ocrRunning = ocr.pending > 0;
+      setChip('ready', ocrRunning ? ('全文索引 已就绪 · OCR ' + ocr.done + '/' + ocr.total) : '全文索引 已就绪');
       bar.classList.add('hidden');
       const img = Number(st.imagePages) || 0;
-      const tip = '已索引 <b>' + st.totalPages + '</b> 页' +
-        (img ? '，其中 ' + img + ' 页为图片页（按需 OCR）' : '') +
+      let tip = '已索引 <b>' + st.totalPages + '</b> 页' +
+        (img ? '，其中 ' + img + ' 页为图片页' : '') +
         '<br>问「总结这本书 / 第几章讲什么」时，智能体会自动检索全文。';
+      if (img && ocrRunning) {
+        tip += '<br><span style="color:#0969da">图片页 OCR 后台进行中：' + ocr.done + '/' + ocr.total +
+          '，完成后扫描页即可全文检索。</span>';
+      } else if (img && ocr.done >= ocr.total && ocr.total > 0) {
+        tip += '<br><span style="color:#1a7f37">图片页 OCR 已全部完成，扫描页可全文检索。</span>';
+      }
       info.innerHTML = tip;
     } else {
       setChip('', '全文索引 未建立');

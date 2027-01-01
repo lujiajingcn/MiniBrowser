@@ -259,9 +259,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   progressClear: (docKey) => ipcRenderer.invoke('mb-progress-clear', docKey),
   // PDF 阅读器的当前页码（主进程用 pdf-text.js 探测，guest 侧读不到时兜底）
   progressPdfState: (payload) => ipcRenderer.invoke('mb-progress-pdf-state', payload),
+  // PDF 朗读的扫描件兜底：主进程渲染该页 PNG 后走 Windows OCR（pdf-speak-main.js）
+  pdfOcrPageText: (payload) => ipcRenderer.invoke('mb-pdf-ocr-page-text', payload),
   // 全文视野：后台分块索引，供「总结这本书 / 第几章讲什么」检索。均为只读。
   bookIndexStatus: (payload) => ipcRenderer.invoke('mb-book-index-status', payload),
   bookIndexEnsure: (payload) => ipcRenderer.invoke('mb-book-index-ensure', payload),
+  // 全书 OCR 缓存：扫描书图片页后台补文字层，只读查询/手动启停
+  bookOcrStatus: (payload) => ipcRenderer.invoke('mb-book-ocr-status', payload),
+  bookOcrStart: (payload) => ipcRenderer.invoke('mb-book-ocr-start', payload),
+  bookOcrStop: (payload) => ipcRenderer.invoke('mb-book-ocr-stop', payload),
+  // 跨文档库全文检索：聚合 BookIndex 全部索引（含 OCR 文本），只读
+  bookSearchAll: (payload) => ipcRenderer.invoke('mb-book-search-all', payload),
   // 摘要缓存：分块摘要 + 整书概览，命中缓存零模型成本
   bookSummaryStatus: (payload) => ipcRenderer.invoke('mb-book-summary-status', payload),
   bookSummaryBuild: (payload) => ipcRenderer.invoke('mb-book-summary-build', payload),
@@ -521,6 +529,8 @@ injectUiScript('mb-point-read-ui-script', 'point-read-ui.js');
 injectUiScript('mb-session-doc-ui-script', 'session-doc-ui.js');
 // 个人知识库 UI：工具栏入口 + 检索/标签/笔记面板。
 injectUiScript('mb-knowledge-base-ui-script', 'knowledge-base-ui.js');
+// 文档全文跨库检索 UI：零侵入挂在知识库面板下方，共用其搜索框（须在 KB 之后）。
+injectUiScript('mb-book-search-ui-script', 'book-search-ui.js');
 // 笔记 UI：工具栏入口 + 列表/编辑器面板（在知识库之后，入口按钮排在知识库右侧）。
 injectUiScript('mb-notes-ui-script', 'notes-ui.js');
 // 单词本 UI：工具栏入口 + 收藏单词列表/定位面板。

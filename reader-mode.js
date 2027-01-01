@@ -196,6 +196,8 @@
   // 标签 => 允许保留的属性。属性之外一律丢弃：页面样式不进入阅读视图，保留 class/style 只会给原站 CSS 留后门
   const ALLOWED_TAGS = {
     a: ['href'], img: ['src', 'alt', 'title'], br: [], hr: [], p: [], div: [], span: [],
+    // section：EPUB 章节容器（doc-convert 写 data-mb-chapter 章节名，目录用）
+    section: ['data-mb-chapter'],
     h1: [], h2: [], h3: [], h4: [], h5: [], h6: [],
     ul: [], ol: ['start'], li: [], dl: [], dt: [], dd: [],
     blockquote: [], pre: [], code: [], kbd: [], samp: [], var: [],
@@ -533,6 +535,10 @@
       } else if (tag === 'abbr') {
         const t = src.getAttribute('title');
         if (t != null) dst.setAttribute('title', t);
+      } else if (tag === 'section') {
+        // EPUB 章节名（doc-convert 从 toc.ncx/nav 写入），目录 collectHeadings 用
+        const ch = src.getAttribute('data-mb-chapter');
+        if (ch != null) dst.setAttribute('data-mb-chapter', ch);
       }
     } catch (_) { /* 属性读取失败不影响节点本身 */ }
   }
@@ -1254,12 +1260,21 @@ html.mb-reader-on > body { display: none !important; }
   function collectHeadings(contentEl, doc) {
     const out = [];
     if (!contentEl || typeof contentEl.querySelectorAll !== 'function') return out;
+    // EPUB 章节：doc-convert 把 toc/nav 目录写到 <section data-mb-chapter> 上，
+    // 作为一级目录条目与 h1~h4 一起按文档顺序合并（保证 EPUB 目录与真实章节一致）
     let nodes = [];
-    try { nodes = contentEl.querySelectorAll('h1,h2,h3,h4'); } catch (_) { nodes = []; }
+    try { nodes = contentEl.querySelectorAll('[data-mb-chapter],h1,h2,h3,h4'); } catch (_) { nodes = []; }
     for (let i = 0; i < nodes.length; i++) {
       const el = nodes[i];
-      const text = normalizeText(el.textContent);
+      const isChapter = el.hasAttribute && el.hasAttribute('data-mb-chapter');
+      const text = normalizeText(isChapter ? el.getAttribute('data-mb-chapter') : el.textContent);
       if (!text) continue;
+      if (isChapter) {
+        const id = 'mb-rm-h-' + i;
+        try { el.setAttribute('data-mb-rm-heading', id); } catch (_) { /* ignore */ }
+        out.push({ id: id, text: text, level: 1, el: el });
+        continue;
+      }
       const tag = el.tagName ? String(el.tagName).toUpperCase() : 'H2';
       const level = tag.charAt(0) === 'H' ? Number(tag.charAt(1)) : 2;
       const id = 'mb-rm-h-' + i;

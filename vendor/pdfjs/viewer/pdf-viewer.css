@@ -89,6 +89,78 @@ html.mb-pdf-dark .page canvas {
   border-radius: 2px;
 }
 
+/* 朗读当前句高亮：与查找命中同款机制（只加 class），用蓝色区分黄色的查找。
+   句子↔span 的映射见 pdf-viewer.js 朗读一节；pdf.js 销毁重建文本层时
+   高亮随 DOM 一起消失，下一句重建时重新映射，无需额外恢复逻辑。 */
+.textLayer span.mb-speak-hit {
+  background: rgba(38, 132, 255, 0.45);
+  border-radius: 2px;
+}
+
+/* ---------- 朗读控制条 ----------
+   fixed 覆盖层，不参与布局；与工具栏/目录面板同一条硬约束：不产生
+   文本节点（标注锚点按 document.body 字符偏移计算）——语速与状态文字
+   全部走 data-* + CSS attr() 渲染，按钮只放内联 SVG。 */
+.speak-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 14px;
+  z-index: 12;
+  /* 与工具栏同款反向缩放：页面被宿主 setZoomLevel 放大 Z 倍时控制条恒定大小 */
+  transform: translateX(-50%) scale(var(--mb-pdf-zoom-inv, 1));
+  transform-origin: center bottom;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: rgba(13, 17, 23, 0.92);
+  border: 1px solid rgba(240, 246, 252, 0.14);
+  border-radius: 10px;
+  color: #e6edf3;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.4);
+}
+
+.speak-bar[hidden] {
+  display: none;
+}
+
+.speak-btn {
+  width: 24px;
+  height: 24px;
+}
+
+#mbPdfSpeakBtn[aria-pressed="true"] {
+  background: rgba(38, 132, 255, 0.32);
+}
+
+.speak-rate,
+.speak-status {
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: #e6edf3;
+  user-select: none;
+}
+
+.speak-rate::after {
+  content: attr(data-label);
+}
+
+.speak-rate {
+  min-width: 36px;
+  text-align: center;
+}
+
+.speak-status::after {
+  content: attr(data-label);
+}
+
+.speak-status {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .textLayer .endOfContent {
   display: block;
   position: absolute;

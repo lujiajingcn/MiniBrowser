@@ -530,45 +530,6 @@ body.full-transparent .toolbar .icon {
   flex: 0 0 auto;
 }
 
-/* ---------- 更多工具按钮（收纳低频工具，避免工具栏占三行） ---------- */
-/* 收进「更多工具」菜单的按钮仍留在 DOM 中（功能与脚本依赖不变），仅在工具栏隐藏。 */
-.extra-buttons .tb-more-item {
-  display: none !important;
-}
-
-.tool-more-btn {
-  position: relative;
-  /* 注入按钮会追加到 .extra-buttons 末尾；让「更多」始终排在最右 */
-  order: 99;
-}
-
-.tool-more-btn .icon {
-  display: block;
-  pointer-events: none;
-}
-
-/* 菜单内有开关处于开启态：更多按钮高亮，收起后也能看出还有模式在生效 */
-.tool-more-btn.has-active {
-  background: var(--eraser-active-bg);
-  color: var(--eraser-active-fg);
-  box-shadow: inset 0 0 0 1px var(--eraser-active-border);
-}
-
-.tool-more-btn.has-active:hover {
-  background: var(--eraser-active-bg-hover);
-}
-
-.tool-more-btn .video-badge.hidden {
-  display: none;
-}
-
-/* 更多工具菜单：项较多，按视口高度限高滚动，避免小窗口下超出屏幕 */
-.tool-more-menu {
-  min-width: 200px;
-  max-height: calc(100vh - 16px);
-  overflow-y: auto;
-}
-
 /* ---------- 工具栏窄内容区适配 ----------
    内容区（扣掉侧边栏）变窄时不再隐藏/压扁图标，而是让整组扩展按钮换到
    第二行，行内再自动折行。窗口控制按钮始终留在第一行最右侧，保证随时可关闭窗口。

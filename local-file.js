@@ -43,8 +43,8 @@ const TAB_EXTENSIONS = new Set([
   'mp4', 'webm', 'ogv', 'm4v',
   // PDF（Chromium 内置 viewer）
   'pdf',
-  // 电子书（doc-convert 解析 PDB/ZIP 容器）
-  'epub', 'mobi', 'azw', 'azw3',
+  // 电子书（doc-convert 解析 PDB/ZIP 容器；cbz=漫画压缩包，fb2=FictionBook XML）
+  'epub', 'mobi', 'azw', 'azw3', 'cbz', 'fb2',
   // Office Open XML（doc-convert 解析 OPC/ZIP + XML）
   'docx', 'xlsx', 'pptx',
   // 文本型表格 / 富文本（doc-convert 直接转 HTML）
@@ -71,7 +71,7 @@ for (const [kind, exts] of Object.entries(REJECTED_KINDS)) {
 
 /** 文件框分组。所有扩展名必须同时存在于 TAB_EXTENSIONS，否则视为配置错误。 */
 const FILTER_GROUPS = [
-  { name: '文档与电子书', extensions: ['pdf', 'epub', 'mobi', 'azw', 'azw3', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'] },
+  { name: '文档与电子书', extensions: ['pdf', 'epub', 'mobi', 'azw', 'azw3', 'cbz', 'fb2', 'docx', 'xlsx', 'pptx', 'rtf', 'csv'] },
   { name: '网页与文本', extensions: ['html', 'htm', 'mhtml', 'txt', 'text', 'md', 'markdown', 'json', 'xml', 'log',
     'yaml', 'yml', 'toml', 'ini', 'conf', 'cfg', 'env', 'properties', 'sql', 'rst', 'tex',
     'jsonl', 'ndjson', 'srt', 'vtt', 'css', 'js', 'ts', 'py', 'sh', 'c', 'cpp', 'java',

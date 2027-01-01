@@ -100,6 +100,7 @@ const SYSTEM_PROMPT = [
   '不要据此回答内容，也不要改用自己的知识冒充书中原文。',
   '【整本书视野】read_current_page 只覆盖当前页及相邻几页。当用户问「总结这本书」「第几章讲什么」「书里关于 X 怎么说的」这类跨越全文的问题时，',
   '先用 book_outline 看目录结构、search_book 全文检索关键词、read_book_pages 按页范围分段读，综合后回答。',
+  '若用户的问题不限于当前这本书（如「我在哪本书里读到过 X」「哪些文档提到 Y」），改用 search_library 跨全部本地文档检索，再对命中的文档用 read_book_pages 取上下文。',
   '若用户要的是「总结这本书」「全书讲什么」「大致内容」，优先用 book_digest 读已缓存的整书摘要，',
   '若问「第几章讲什么」「某部分主要观点」，优先用 book_summary 按页码范围或主题读已缓存的分块摘要；',
   '这些摘要由后台预先生成并缓存，命中时零成本；若返回「摘要尚未建立/正在构建」，改用 book_outline/search_book/read_book_pages 回答，',
@@ -158,6 +159,7 @@ const SYSTEM_PROMPT = [
 const TOOL_RISK = {
   read_current_page: 'safe',
   search_book: 'safe',
+  search_library: 'safe',
   read_book_pages: 'safe',
   book_outline: 'safe',
   book_digest: 'safe',
@@ -230,6 +232,21 @@ const TOOL_DEFINITIONS = [
         properties: {
           query: { type: 'string', description: '要检索的关键词或短语（中英文均可）' },
           limit: { type: 'integer', description: '最多返回几条命中（1~20，默认 8）' }
+        },
+        required: ['query'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'search_library',
+      description: '跨全部本地文档库检索关键词（聚合所有已建全文索引的文档，含扫描页 OCR 文本），返回命中的文档标题、页码与片段。用于回答「我在哪本书里读到过 XX」「哪些文档提到 Y」这类不限于当前文档的问题。结果只读，不含正文全文；需要某命中页的上下文时再用 read_book_pages 读那一页。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '要检索的关键词或短语（中英文均可）' }
         },
         required: ['query'],
         additionalProperties: false
@@ -1297,6 +1314,11 @@ function parseToolArguments(name, raw) {
     if (!Number.isFinite(limit)) limit = 8;
     limit = Math.max(1, Math.min(20, limit));
     return { ok: true, args: { query, limit } };
+  }
+  if (name === 'search_library') {
+    const query = String(args.query || '').trim().slice(0, 100);
+    if (!query) return { ok: false, error: '检索关键词为空' };
+    return { ok: true, args: { query } };
   }
   if (name === 'read_book_pages') {
     let start = parseInt(args.start, 10);
