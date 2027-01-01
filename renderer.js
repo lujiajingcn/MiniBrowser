@@ -2429,7 +2429,8 @@ function showPageContextMenu(x, y) {
     if (window.electronAPI && window.electronAPI.windowControl) window.electronAPI.windowControl('close');
   });
   item('隐藏窗口', () => {
-    // 隐藏后进程与下载继续运行；要重新显示，需在 cmd 中运行 show.js 连接本地服务
+    // 隐藏后进程与下载继续运行；主进程会弹恢复提示通知，
+    // 也可再次启动 MiniBrowser 或运行 node show.js 恢复
     if (window.electronAPI && window.electronAPI.hideWindow) window.electronAPI.hideWindow();
   });
 

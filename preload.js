@@ -366,7 +366,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('mb-pinned-changed', listener);
     return () => ipcRenderer.removeListener('mb-pinned-changed', listener);
   },
-  // 隐藏当前窗口（进程与下载继续；重新显示需在 cmd 中运行 show.js 连接本地服务）
+  // 隐藏当前窗口（进程与下载继续；主进程会弹恢复提示通知，再次启动或运行 node show.js 也可恢复）
   hideWindow: () => ipcRenderer.send('mb-hide-window'),
   // Alt+左键拖动移动窗口：仅在「按下」与「松开」两个时刻通知主进程，
   // 拖动过程中的位置更新由主进程按屏幕坐标自行轮询（见 window-drag.js）。

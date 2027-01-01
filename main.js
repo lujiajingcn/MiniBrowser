@@ -82,7 +82,7 @@ if (process.env.ELECTRON_RUN_AS_NODE === '1') {
 }
 
 // 到这里才安全地 require electron
-const { app, BrowserWindow, webContents, ipcMain, dialog, protocol, session, clipboard } = require('electron');
+const { app, BrowserWindow, webContents, ipcMain, dialog, protocol, session, clipboard, Notification } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const localFile = require('./local-file');
@@ -116,6 +116,60 @@ if (app.setAppUserModelId) app.setAppUserModelId(APP_USER_MODEL_ID);
 const APP_ICON = app.isPackaged
   ? path.join(process.resourcesPath, 'icon.ico')
   : path.join(__dirname, 'build', 'icon.ico');
+
+/**
+ * 恢复被「隐藏窗口」藏起来的窗口：撤掉任务栏跳过、还原最小化、显示并聚焦。
+ * show-server 的 show 命令、second-instance 与隐藏提示通知的点击共用这一处 ——
+ * 只 show() 不恢复任务栏入口的话，用户依然找不到窗口。
+ */
+function restoreHiddenWindow(w) {
+  if (!w || w.isDestroyed()) return;
+  try {
+    w.setSkipTaskbar(false);
+    skipTaskbarWins.delete(w.id);
+    if (w.isMinimized()) w.restore();
+    if (!w.isVisible()) w.show();
+    w.focus();
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+/**
+ * 「隐藏窗口」之后的恢复提示。
+ *
+ * 隐藏时任务栏入口也被摘掉（setSkipTaskbar(true) + hide()），窗口瞬间消失，
+ * 用户很容易以为程序已退出、不知道还能怎么找回。隐藏后发一条系统通知：
+ * 写明两种恢复方式（再次启动 MiniBrowser / 命令行运行 node show.js），
+ * 点击通知直接恢复窗口。系统不支持通知时退回控制台日志。
+ */
+let hideHintNote = null;
+function showHideHint(win) {
+  try {
+    if (!Notification.isSupported()) {
+      writeLine('[main] 窗口已隐藏；再次启动 MiniBrowser 或运行 node show.js 可恢复');
+      return;
+    }
+    if (hideHintNote) {
+      try { hideHintNote.close(); } catch (_) { /* ignore */ }
+      hideHintNote = null;
+    }
+    const note = new Notification({
+      title: 'MiniBrowser 已隐藏',
+      body: '再次启动 MiniBrowser，或在命令行运行 node show.js 可恢复窗口。点击本通知可直接恢复。',
+      icon: APP_ICON,
+      silent: true
+    });
+    hideHintNote = note;
+    note.on('click', () => restoreHiddenWindow(win));
+    note.on('close', () => { if (hideHintNote === note) hideHintNote = null; });
+    note.show();
+    writeLine('[main] 窗口已隐藏；已发出恢复提示（再次启动 MiniBrowser 或运行 node show.js 可恢复）');
+  } catch (e) {
+    writeLine('[main] 隐藏窗口提示通知发送失败：' + ((e && e.message) || String(e)));
+  }
+}
+
 const net = require('node:net');
 const { setupDownloads } = require('./downloads');
 const { setupSettingsIpc } = require('./settings-store');
@@ -448,17 +502,7 @@ function setupShowServer() {
       const cmd = buf.trim();
       if (cmd === 'show') {
         // 把所有窗口显示出来：取消任务栏跳过 + 还原最小化 + 显示 + 聚焦
-        BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover).forEach((w) => {
-          try {
-            w.setSkipTaskbar(false);
-            skipTaskbarWins.delete(w.id);
-            if (w.isMinimized()) w.restore();
-            if (!w.isVisible()) w.show();
-            w.focus();
-          } catch (_) {
-            /* ignore */
-          }
-        });
+        BrowserWindow.getAllWindows().filter((w) => !w.__mbSidebarCover).forEach(restoreHiddenWindow);
         socket.write('ok\n');
       } else if (cmd === 'normal' || cmd === 'reset') {
         // 恢复普通视图：关闭透明/无框等「让窗口看不见」的模式。
@@ -595,22 +639,11 @@ if (!gotSingleInstanceLock) {
 } else {
   app.on('second-instance', () => {
     // 第二次启动：把已有窗口全部显示出来并聚焦
+    // （含被「隐藏窗口」摘掉任务栏入口的情况，restoreHiddenWindow 会一并恢复）
     let shown = 0;
     for (const w of BrowserWindow.getAllWindows()) {
       if (w.__mbSidebarCover) continue;
-      if (w.isMinimized()) w.restore();
-      // 窗口被「隐藏窗口」功能隐藏过（setSkipTaskbar(true) + hide()）时，
-      // 光 show() 还不够 —— 任务栏入口也要恢复，否则用户依然找不到它。
-      if (!w.isVisible()) {
-        try {
-          w.setSkipTaskbar(false);
-          skipTaskbarWins.delete(w.id);
-        } catch (_) {
-          /* ignore */
-        }
-      }
-      w.show();
-      w.focus();
+      restoreHiddenWindow(w);
       shown++;
     }
     if (shown) {
@@ -930,14 +963,17 @@ app.whenReady().then(() => {
   });
 
   // 隐藏窗口：仅从应用内触发（右键菜单「隐藏窗口」）。窗口被隐藏但进程与下载任务继续运行；
-  // 重新显示只能通过在 cmd 中运行 show.js（连接本地服务端口发送 show 命令）实现。
+  // 重新显示：再次启动 MiniBrowser（second-instance）或运行 show.js（本地服务端口 show 命令），
+  // 隐藏后还会弹一条系统通知说明这两种恢复方式，点击通知可直接恢复。
   ipcMain.on('mb-hide-window', (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
-    if (win) {
-      win.setSkipTaskbar(true); // 连任务栏入口也去掉，做到“真正隐藏”
-      skipTaskbarWins.add(win.id);
-      win.hide();
-    }
+    if (!win) return;
+    const wasVisible = win.isVisible();
+    win.setSkipTaskbar(true); // 连任务栏入口也去掉，做到“真正隐藏”
+    skipTaskbarWins.add(win.id);
+    win.hide();
+    // 已经不可见时不重复提示（连续触发 hide 只弹一次通知）
+    if (wasVisible) showHideHint(win);
   });
 
   // 启动本地“显示”服务：监听固定端口，只处理来自本机的 show 指令，用于 cmd 命令行恢复界面。
