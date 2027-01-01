@@ -4355,15 +4355,7 @@ historyClearBtn.addEventListener('click', (e) => {
   clearHistory();
   renderHistory();
 });
-document.addEventListener('click', (e) => {
-  if (
-    !historyPanel.classList.contains('hidden') &&
-    !historyPanel.contains(e.target) &&
-    e.target !== historyBtn
-  ) {
-    historyPanel.classList.add('hidden');
-  }
-});
+// 外部点击 / Esc 收起由 float-panels.js 统一处理（history-panel 已注册到 mbFloatPanels）
 
 // ---------- 演示用：自动点击页面第一个导航链接 ----------
 // 仅由主进程 --auto-demo 模式调用，用于验证「新标签打开链接」功能。
@@ -5524,16 +5516,6 @@ if (docLibraryDirBtn) {
     }
   });
 }
-document.addEventListener('click', (e) => {
-  if (
-    docLibraryPanel &&
-    !docLibraryPanel.classList.contains('hidden') &&
-    !docLibraryPanel.contains(e.target) &&
-    e.target !== docLibraryBtn
-  ) {
-    docLibraryPanel.classList.add('hidden');
-  }
-});
 
 // ---------- 文字收藏（选中文字的 JSON 存档） ----------
 // 列表只拿预览，正文由 readTextClip 按需读取；点击条目在面板内显示纯文本正文。
@@ -5937,15 +5919,6 @@ downloadsClearBtn.addEventListener('click', (e) => {
   });
   renderDownloads();
 });
-document.addEventListener('click', (e) => {
-  if (
-    !downloadsPanel.classList.contains('hidden') &&
-    !downloadsPanel.contains(e.target) &&
-    e.target !== downloadsBtn
-  ) {
-    downloadsPanel.classList.add('hidden');
-  }
-});
 renderDownloads();
 
 // ---------- 设置 ----------
@@ -6088,23 +6061,54 @@ function openUrlFromPage(url, referrer = '') {
   }
 }
 
-// 浮层面板统一清单：showPanel 互斥与外部点击关闭共用同一份，避免两处名单漂移
+// 浮层面板统一清单：showPanel 互斥与外部点击关闭共用同一份，避免两处名单漂移。
+// 调度由 float-panels.js（window.mbFloatPanels）统一负责：宿主静态面板在下面注册，
+// preload 注入的面板（知识库 / 笔记 / 单词本 / 功能面板）各自注册到同一份注册表，
+// 互斥、外部点击、Esc 都走同一套逻辑。无调度器时保留旧的逐个加 hidden 兜底。
 const FLOATING_PANELS = [historyPanel, downloadsPanel, settingsPanel, savedPagesPanel, docLibraryPanel, textClipsPanel];
-
-// 浮层面板互斥：打开一个时收起其它
-function showPanel(panel) {
+const FLOATING_PANEL_TRIGGERS = new Map([
+  [historyPanel, historyBtn],
+  [downloadsPanel, downloadsBtn],
+  [settingsPanel, settingsBtn],
+  [savedPagesPanel, savedPagesBtn],
+  [docLibraryPanel, docLibraryBtn],
+  [textClipsPanel, textClipsBtn]
+]);
+if (window.mbFloatPanels) {
   FLOATING_PANELS.forEach((p) => {
-    if (p && p !== panel) p.classList.add('hidden');
+    if (!p) return;
+    window.mbFloatPanels.register(p.id, {
+      close: () => p.classList.add('hidden'),
+      getPanel: () => p,
+      getTriggers: () => {
+        const btn = FLOATING_PANEL_TRIGGERS.get(p);
+        return btn ? [btn] : [];
+      }
+    });
   });
+}
+
+// 浮层面板互斥：打开一个时收起其它（含注入面板）；再次点击同一触发按钮则收起
+function showPanel(panel) {
+  if (window.mbFloatPanels && panel && panel.id) {
+    window.mbFloatPanels.open(panel.id);
+  } else {
+    FLOATING_PANELS.forEach((p) => {
+      if (p && p !== panel) p.classList.add('hidden');
+    });
+  }
   panel.classList.toggle('hidden');
 }
 
-// 网页内容区（guest 进程）左键点击时收起浮层面板。
-// 外壳区域的点击由各面板自己的 document click 监听处理；
+// 网页内容区（guest 进程）左键点击时收起所有浮层面板。
+// 外壳区域的点击由 float-panels.js 的 document 捕获监听统一处理；
 // <webview> 内的点击不冒泡到外壳，只能由 webview-preload 经
-// mb-page-pointer-down 转发到这里。所有浮层面板共用 showPanel / FLOATING_PANELS，
-// 关闭行为一致（都只是加 hidden，不需要额外清理）。
+// mb-page-pointer-down 转发到这里。
 function closePanelsOnOutsideClick() {
+  if (window.mbFloatPanels) {
+    window.mbFloatPanels.closeAll();
+    return;
+  }
   FLOATING_PANELS.forEach((p) => {
     if (p) p.classList.add('hidden');
   });
@@ -6592,15 +6596,6 @@ setExportBookmarksBtn.addEventListener('click', (e) => {
 settingsBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   openSettingsPanel();
-});
-document.addEventListener('click', (e) => {
-  if (
-    !settingsPanel.classList.contains('hidden') &&
-    !settingsPanel.contains(e.target) &&
-    e.target !== settingsBtn
-  ) {
-    settingsPanel.classList.add('hidden');
-  }
 });
 
 // ---------- 缩放 ----------

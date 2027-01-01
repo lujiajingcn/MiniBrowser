@@ -297,6 +297,7 @@
     buildPanel();
     const panel = document.getElementById(PANEL_ID);
     if (!panel) return;
+    if (window.mbFloatPanels) window.mbFloatPanels.open(PANEL_ID);
     panel.classList.remove('hidden');
     positionPanel();
     loadList();
@@ -1015,6 +1016,7 @@
     buildPanel();
     const panel = document.getElementById(PANEL_ID);
     if (!panel) return;
+    if (window.mbFloatPanels) window.mbFloatPanels.open(PANEL_ID);
     panel.classList.remove('hidden');
     positionPanel();
     await loadList();
@@ -1033,12 +1035,6 @@
     createButton();
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      const panel = document.getElementById(PANEL_ID);
-      if (panel && !panel.classList.contains('hidden')) hidePanel();
-    }
-  });
   document.addEventListener('click', (e) => {
     const menu = document.getElementById('mb-kb-backup-menu');
     if (!menu || menu.classList.contains('hidden')) return;
@@ -1046,6 +1042,18 @@
     if (!inWrap) hideBackupMenu();
   });
   window.addEventListener('resize', positionPanel);
+
+  // 面板的互斥、外部点击关闭、Esc 关闭统一交给 float-panels.js 调度
+  if (window.mbFloatPanels) {
+    window.mbFloatPanels.register(PANEL_ID, {
+      close: hidePanel,
+      getPanel: () => document.getElementById(PANEL_ID),
+      getTriggers: () => {
+        const btn = document.getElementById(BTN_ID);
+        return btn ? [btn] : [];
+      }
+    });
+  }
 
   init();
   // 注入时机可能早于工具栏按钮就绪，做一次延迟兜底

@@ -490,6 +490,9 @@ function injectUiScript(id, src) {
   } catch (_) { /* 注入失败不影响浏览器主流程 */ }
 }
 
+// 浮层面板统一调度：最先注入，供宿主静态面板（renderer.js）与下面各注入 UI 面板共用。
+// index.html 里已有同 id 的同步 <script>，此处注入会被 injectUiScript 跳过。
+injectUiScript('mb-float-panels-script', 'float-panels.js');
 // guest 坐标换算层：先注入，供标注工具栏/词典卡/右键菜单/点读卡共用。
 // 页面被宿主放大（setZoomLevel）后，guest 的 CSS 像素与宿主像素不再 1:1，
 // 浮层若直接相加坐标会整体偏到左上角。

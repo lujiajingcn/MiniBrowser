@@ -312,7 +312,11 @@
 
   function openSection(id) {
     state.section = id;
-    if (!state.open) { state.open = true; ensurePanel().classList.remove('hidden'); }
+    if (!state.open) {
+      state.open = true;
+      if (window.mbFloatPanels) window.mbFloatPanels.open(PANEL_ID);
+      ensurePanel().classList.remove('hidden');
+    }
     renderNav();
     runSection();
   }
@@ -350,14 +354,7 @@
     renderSection();
   }
 
-  document.addEventListener('mousedown', function (e) {
-    if (!state.open) return;
-    const panel = document.getElementById(PANEL_ID);
-    const hub = document.getElementById('mb-feat-hub');
-    if (panel && panel.contains(e.target)) return;
-    if (hub && hub.contains(e.target)) return;
-    closePanel();
-  });
+  // 外部点击关闭与 Esc 关闭统一由 float-panels.js 调度（见 boot 里的注册）
 
   // ------------------------------------------------------------ 顶部提示条
   function showBar(text, actions) {
@@ -1041,13 +1038,8 @@
       else if (channel === 'mb-subtitles-found') onSubtitles(tab, payload);
       else if (channel === 'mb-login-form-detected') onLoginForm(tab, payload);
       else if (channel === 'mb-reader-state') onReaderState(tab, payload);
-      else if (channel === 'mb-page-pointer-down') {
-        // 网页内容区在独立的 guest 进程里，左键点击不会冒泡到宿主 document，
-        // 上面那个 document mousedown 监听器收不到，面板就关不掉。
-        // webview-preload 每次左键 mousedown 都会转发这个通道（右键不发），借此收起面板；
-        // 面板与「更多功能」按钮都是宿主 DOM，点它们不会走到这里，不会被误关。
-        if (state.open) closePanel();
-      }
+      // 网页内容区左键点击（mb-page-pointer-down）收起面板由 renderer 的
+      // closePanelsOnOutsideClick → mbFloatPanels.closeAll() 统一处理，这里不再单独处理。
     } catch (_) { /* 新增能力出错不能影响既有功能 */ }
   };
 
@@ -1834,6 +1826,16 @@
       injectStyle();
       mountToolbar();
       ensurePanel();
+      if (window.mbFloatPanels) {
+        window.mbFloatPanels.register(PANEL_ID, {
+          close: closePanel,
+          getPanel: function () { return document.getElementById(PANEL_ID); },
+          getTriggers: function () {
+            var hub = document.getElementById('mb-feat-hub');
+            return hub ? [hub] : [];
+          }
+        });
+      }
       wireBodyDelegation();
       observeTabs();
       applyVerticalTabs(vtabsOn());

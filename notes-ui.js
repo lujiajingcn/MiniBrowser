@@ -180,9 +180,6 @@
         loadList();
       });
     }
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && isPanelVisible()) hidePanel();
-    });
   }
 
   function isPanelVisible() {
@@ -194,6 +191,7 @@
     buildPanel();
     const panel = document.getElementById(PANEL_ID);
     if (!panel) return;
+    if (window.mbFloatPanels) window.mbFloatPanels.open(PANEL_ID);
     panel.classList.remove('hidden');
     if (current) renderEditor();
     else loadList();
@@ -770,6 +768,18 @@
       });
     }
   };
+
+  // 面板的互斥、外部点击关闭、Esc 关闭统一交给 float-panels.js 调度
+  if (window.mbFloatPanels) {
+    window.mbFloatPanels.register(PANEL_ID, {
+      close: hidePanel,
+      getPanel: () => document.getElementById(PANEL_ID),
+      getTriggers: () => {
+        const btn = document.getElementById(BTN_ID);
+        return btn ? [btn] : [];
+      }
+    });
+  }
 
   function boot() {
     createButton();
