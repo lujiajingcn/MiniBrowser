@@ -8,10 +8,12 @@
  *  - 按 URL 匹配出该页面应生效的功能（复用 userscript-core 的 @match 语义）
  *  - 把「勾选保存」类功能收集到的条目写成 JSON（通用校验，不写死任何站点结构）
  *
- * 三类功能：
+ * 两类功能：
  *  - pick-save      页面内挂勾选框 + 宿主悬浮工具栏，勾选后存 JSON
- *  - inject-script  在匹配页面主世界执行一段脚本
  *  - inject-style   给匹配页面注入一段 CSS
+ *
+ * 任意脚本注入统一走「用户脚本」（userscript.js，支持 @match/@include/@exclude）；
+ * 旧版数据里的 inject-script 功能在首次加载时由 site-tools-migrate.js 迁移过去。
  *
  * 安全边界：
  *  - 注册表里的 id / 目录名 / 字段名一律走白名单正则，绝不接受路径片段
@@ -24,6 +26,7 @@ const { ipcMain, app, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('./userscript-core');
+const migrate = require('./site-tools-migrate');
 
 const FILE = 'site-tools.json';
 const SCHEMA_VERSION = 1;
@@ -46,7 +49,7 @@ const ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const KEY_RE = /^[A-Za-z0-9_.-]{1,60}$/;
 const DIR_RE = /^[A-Za-z0-9_-]{1,40}$/;
 const TYPE_RE = /^[A-Za-z0-9_-]{1,40}$/;
-const FEATURE_TYPES = ['pick-save', 'inject-script', 'inject-style'];
+const FEATURE_TYPES = ['pick-save', 'inject-style'];
 
 let cache = null;
 
@@ -272,9 +275,6 @@ function normalizeNested(raw) {
 
 function normalizeConfig(type, raw) {
   const c = raw && typeof raw === 'object' ? raw : {};
-  if (type === 'inject-script') {
-    return { code: str(c.code, MAX_CODE) };
-  }
   if (type === 'inject-style') {
     return { css: str(c.css, MAX_CSS) };
   }
@@ -304,7 +304,6 @@ function normalizeFeature(raw) {
   if (!ID_RE.test(id) || FEATURE_TYPES.indexOf(type) < 0) return null;
   const cfg = normalizeConfig(type, raw.config);
   if (type === 'pick-save' && !cfg.cardSelector) return null;
-  if (type === 'inject-script' && !cfg.code) return null;
   if (type === 'inject-style' && !cfg.css) return null;
   return {
     id: id,
@@ -396,9 +395,6 @@ function validateDoc(raw) {
           return { ok: false, error: '功能「' + (f.name || fid) + '」的记录类型名只能含字母数字下划线短横' };
         }
       }
-      if (f.type === 'inject-script' && !str(cfg.code, MAX_CODE)) {
-        return { ok: false, error: '功能「' + (f.name || fid) + '」的脚本内容为空' };
-      }
       if (f.type === 'inject-style' && !str(cfg.css, MAX_CSS)) {
         return { ok: false, error: '功能「' + (f.name || fid) + '」的样式内容为空' };
       }
@@ -419,6 +415,44 @@ function writeDoc(doc) {
   fs.renameSync(tmp, storeFile());
 }
 
+function backupStore() {
+  try {
+    fs.copyFileSync(storeFile(), storeFile() + '.bak');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 一次性迁移：把注册表里旧的 inject-script 功能转成用户脚本（userscripts.json）。
+ * 顺序是「先写用户脚本，成功后再改写站点注册表」；改写前留一份 site-tools.json.bak。
+ * 迁移失败时原注册表保持不动（用户脚本数量超上限等），并打印错误，不静默丢数据。
+ */
+function migrateLegacyInjectScripts(doc) {
+  const plan = migrate.collect(doc);
+  if (!plan.count) return doc;
+  let r = null;
+  try {
+    r = require('./userscript').importScripts(plan.scripts);
+  } catch (e) {
+    r = { ok: false, error: (e && e.message) || String(e) };
+  }
+  if (!r || !r.ok) {
+    backupStore();
+    console.error('[mb-site-tools] 旧注入脚本迁移失败，保留原注册表：' + ((r && r.error) || '未知错误'));
+    return doc;
+  }
+  backupStore();
+  try {
+    writeDoc(normalizeDoc(plan.doc));
+    return plan.doc;
+  } catch (e) {
+    console.error('[mb-site-tools] 迁移后改写站点注册表失败：' + ((e && e.message) || String(e)));
+    return doc;
+  }
+}
+
 function load() {
   if (cache) return cache;
   let doc = null;
@@ -433,6 +467,7 @@ function load() {
     try { writeDoc(cache); } catch (_) { /* 写不进去也不影响本次运行 */ }
     return cache;
   }
+  doc = migrateLegacyInjectScripts(doc);
   cache = normalizeDoc(doc);
   return cache;
 }

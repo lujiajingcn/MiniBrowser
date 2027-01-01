@@ -9,8 +9,11 @@
   // 能做的事：
   //  - 看当前有哪些站点、每个站点有哪些功能
   //  - 添加 / 删除站点，编辑站点名与匹配地址
-  //  - 添加 / 删除 / 编辑功能（勾选保存 / 注入脚本 / 注入样式）
+  //  - 添加 / 删除 / 编辑功能（勾选保存 / 注入样式）
   //  - 恢复被删掉的内置站点
+  //
+  // 任意脚本注入统一由「用户脚本」面板负责（支持 @match / @include / @exclude），
+  // 这里不再提供「注入脚本」功能类型。
   //
   // 保存一律交给主进程校验（site-tools.js），这里只负责收集表单。
 
@@ -54,12 +57,10 @@
 
   const TYPE_LABEL = {
     'pick-save': '勾选保存',
-    'inject-script': '注入脚本',
     'inject-style': '注入样式'
   };
 
   function defaultConfig(type) {
-    if (type === 'inject-script') return { code: '// 在匹配的页面主世界执行' + NL };
     if (type === 'inject-style') return { css: '/* 例如：.ad { display: none !important; } */' + NL };
     return {
       cardSelector: '',
@@ -221,13 +222,12 @@
       return t + ' · 卡片 ' + (c.cardSelector || '（未填）') + ' · ' + ((c.fields || []).length) + ' 个字段' +
         ((c.nested || []).length ? ' · ' + c.nested.length + ' 个嵌套块' : '') + ' → ' + (c.dirName || 'SiteClips');
     }
-    if (f.type === 'inject-script') return t + ' · ' + ((f.config.code || '').length) + ' 字符';
-    return t + ' · ' + ((f.config.css || '').length) + ' 字符';
+    if (f.type === 'inject-style') return t + ' · ' + ((f.config.css || '').length) + ' 字符';
   }
 
   function listHtml() {
     let html = '<h4>站点专属功能</h4>' +
-      '<div class="mb-note">每个站点可以有多项功能。改动保存后立即生效；已经打开的页面需要刷新。</div>' +
+      '<div class="mb-note">每个站点可以有多项功能。改动保存后立即生效；已经打开的页面需要刷新。需要注入任意脚本（含 @include / @exclude）请用「用户脚本」。</div>' +
       '<div class="mb-row">' +
       '<button class="mb-b primary" data-st="site-new">添加站点</button>' +
       '<button class="mb-b" data-st="reset-all">恢复内置站点</button>' +
@@ -301,10 +301,7 @@
       '<label class="mb-st-chk"><input type="checkbox" data-g="enabled"' + (f.enabled ? ' checked' : '') + ' />启用</label>' +
       '</div>';
 
-    if (f.type === 'inject-script') {
-      html += '<div class="mb-st-sec">脚本（在页面主世界执行，不提供 GM_* API）</div>' +
-        '<textarea data-g="code" rows="16">' + esc(c.code || '') + '</textarea>';
-    } else if (f.type === 'inject-style') {
+    if (f.type === 'inject-style') {
       html += '<div class="mb-st-sec">样式（CSS）</div>' +
         '<textarea data-g="css" rows="16">' + esc(c.css || '') + '</textarea>';
     } else {
@@ -388,9 +385,7 @@
       : clone(doc.sites[view.siteIdx].features[view.idx]);
     f.name = v('name');
     f.enabled = c('enabled');
-    if (f.type === 'inject-script') {
-      f.config = { code: v('code') };
-    } else if (f.type === 'inject-style') {
+    if (f.type === 'inject-style') {
       f.config = { css: v('css') };
     } else {
       const cfg = f.config || {};

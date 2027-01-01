@@ -1699,13 +1699,14 @@
       }
       const list = state.scripts || [];
       let html = '<h4>用户脚本（' + list.length + '）</h4>' +
-        '<div class="mb-row"><button class="mb-b primary" data-act="usNew">新建脚本</button></div>';
+        '<div class="mb-row"><button class="mb-b primary" data-act="usNew">新建脚本</button></div>' +
+        '<div class="mb-note">按 @match / @include / @exclude 在页面主世界执行任意 JS；站点配套的勾选保存、样式注入请用「站点功能」。</div>';
       if (!list.length) {
         html += '<div class="mb-empty">还没有脚本</div>';
       } else {
         html += '<div class="mb-list">' + list.map(function (s) {
           const m = s.meta || {};
-          const matches = (m.matches || []).join(' , ');
+          const matches = (m.match || []).concat(m.include || []).join(' , ');
           return '<div class="mb-item">' +
             '<input type="checkbox" data-change="usToggle" data-id="' + esc(s.id) + '"' + (s.enabled ? ' checked' : '') + ' />' +
             '<span class="mb-grow">' + esc(m.name || s.id) +

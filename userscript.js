@@ -69,6 +69,50 @@ function publicScript(s) {
   };
 }
 
+/**
+ * 批量追加外部迁移来的脚本（目前用于旧站点功能里 inject-script 的迁移）。
+ *  - 同 id 已存在则跳过：重复迁移不会产生副本
+ *  - 超出数量上限时整批不写，避免只迁一半
+ * 返回 { ok, added, skipped, error? }
+ */
+function importScripts(entries) {
+  const list = load();
+  const raw = Array.isArray(entries) ? entries : [];
+  const have = new Set(list.map(function (x) { return x.id; }));
+  const fresh = [];
+  let skipped = 0;
+  for (const e of raw) {
+    if (!e || typeof e.id !== 'string' || !e.id || typeof e.code !== 'string' || !e.code.length) {
+      skipped++;
+      continue;
+    }
+    if (have.has(e.id)) {
+      skipped++;
+      continue;
+    }
+    have.add(e.id);
+    fresh.push({
+      id: e.id,
+      code: e.code.length > MAX_CODE ? e.code.slice(0, MAX_CODE) : e.code,
+      enabled: e.enabled !== false,
+      meta: core.parseMeta(e.code),
+      updatedAt: Number(e.updatedAt) > 0 ? Number(e.updatedAt) : Date.now()
+    });
+  }
+  if (!fresh.length) return { ok: true, added: 0, skipped: skipped };
+  if (list.length + fresh.length > MAX_SCRIPTS) {
+    return { ok: false, added: 0, skipped: skipped, error: '用户脚本数量超过上限 ' + MAX_SCRIPTS + '，无法迁移 ' + fresh.length + ' 个旧注入脚本' };
+  }
+  list.push.apply(list, fresh);
+  const w = save(list);
+  if (!w.ok) {
+    // 写盘失败：把刚追加的记录从内存缓存里撤回，避免「看得见却没落盘」
+    list.splice(list.length - fresh.length, fresh.length);
+    return { ok: false, added: 0, skipped: skipped, error: w.error };
+  }
+  return { ok: true, added: fresh.length, skipped: skipped };
+}
+
 function setupUserscript() {
   ipcMain.handle('mb-userscript-list', () => ({
     ok: true,
@@ -136,4 +180,4 @@ function setupUserscript() {
   });
 }
 
-module.exports = { setupUserscript, storeFile };
+module.exports = { setupUserscript, storeFile, importScripts };

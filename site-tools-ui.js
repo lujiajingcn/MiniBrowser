@@ -6,8 +6,9 @@
   // 职责：
   //  - 按 URL 向主进程要「这个页面该生效哪些功能」
   //  - pick-save     页面内挂勾选框（通用提取引擎，按配置工作）+ 宿主悬浮工具栏
-  //  - inject-script 在页面主世界执行一段脚本
   //  - inject-style  给页面注入一段 CSS
+  //
+  // 任意脚本注入统一由「用户脚本」模块（features-ui.js）负责，本模块不再执行脚本。
   //
   // 管理界面在 site-tools-panel.js，本文件只暴露 window.__mbSiteTools。
 
@@ -930,16 +931,11 @@
       st.feats = feats;
       st.done = {};
     }
-    // 注入类功能：每个 URL 只做一次
+    // 注入类功能：每个 URL 只做一次（脚本执行已迁到用户脚本，这里只剩样式注入）
     for (let i = 0; i < st.feats.length; i++) {
       const f = st.feats[i];
       if (st.done[f.featureId]) continue;
-      if (f.type === 'inject-script') {
-        st.done[f.featureId] = true;
-        const code = 'try{(function(){' + (f.config.code || '') +
-          '\n})();}catch(e){console.error("[mb-site-tool]", ' + JSON.stringify(f.name) + ', e);}';
-        guestExec(tab, code).catch(function () { /* 注入失败不影响页面 */ });
-      } else if (f.type === 'inject-style') {
+      if (f.type === 'inject-style') {
         st.done[f.featureId] = true;
         try { tab.webview.insertCSS(f.config.css || ''); } catch (_) { /* ignore */ }
       }

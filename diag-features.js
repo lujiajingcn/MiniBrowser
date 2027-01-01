@@ -225,6 +225,11 @@ app.whenReady().then(async () => {
     check('用户脚本保存成功', usSave && usSave.ok && usSave.script && usSave.script.meta && usSave.script.meta.name === '诊断脚本', JSON.stringify(usSave && usSave.script && usSave.script.meta));
     const usFor = await js('window.electronAPI.userscriptForUrl(' + JSON.stringify(base + '/article') + ')');
     check('用户脚本按 @match 命中', usFor && usFor.ok && usFor.scripts.length === 1);
+    await gotoSection('用户脚本');
+    const usPanelText = await panelText();
+    check('用户脚本面板显示 @match 地址', usPanelText.indexOf(base + '/*') >= 0 && usPanelText.indexOf('未声明 @match') < 0, usPanelText.slice(0, 140));
+    check('用户脚本面板提示站点配套功能走「站点功能」', usPanelText.indexOf('站点功能') >= 0);
+    await closePanel();
     await js('createTab(' + JSON.stringify(base + '/article') + ', true)');
     await wait(2500);
     const ran = await js('(async function(){var wv=document.querySelector("webview.active"); return await wv.executeJavaScript("!!window.__mbDiagScriptRan");})()');
