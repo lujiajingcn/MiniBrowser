@@ -2901,7 +2901,7 @@ body.tile-resizing .tile-drag-shield {
   --settings-top: min(calc(var(--chrome-h, 116px) + 4px), max(0px, calc(100vh - 200px)));
   top: var(--settings-top);
   right: 12px;
-  width: 340px;
+  width: 510px;
   max-height: calc(100vh - var(--settings-top) - 8px);
   display: flex;
   flex-direction: column;
