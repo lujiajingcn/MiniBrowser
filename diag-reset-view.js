@@ -32,24 +32,26 @@ const READ_STATE = `(function () {
     transparent: localStorage.getItem('mb_transparent'),
     full: localStorage.getItem('mb_full_transparent'),
     frameless: localStorage.getItem('mb_frameless'),
-    frameless2: localStorage.getItem('mb_frameless2'),
     bg: getComputedStyle(document.body).backgroundColor,
   });
 })()`;
 
 const TURN_ON = `(function () {
-  applyFullTransparent(true);
-  applyTransparent(true);
-  applyFrameless2(true);
-  applyFrameless(true);
-  return 'on';
+  try {
+    applyFullTransparent(true);
+    applyTransparent(true);
+    applyFrameless(true);
+    return 'on';
+  } catch (e) {
+    return 'error: ' + ((e && e.stack) || e);
+  }
 })()`;
 
 function isNormal(s) {
   const classes = s.cls.split(/\s+/).filter(Boolean);
   return !classes.some((c) => /transparent|frameless/.test(c)) &&
     s.transparent === '0' && s.full === '0' &&
-    s.frameless === '0' && s.frameless2 === '0' &&
+    s.frameless === '0' &&
     s.bg !== 'rgba(0, 0, 0, 0)';
 }
 
@@ -82,8 +84,10 @@ app.whenReady().then(async () => {
   await wait(1500);
 
   for (const cmd of ['normal', 'reset']) {
-    await win.webContents.executeJavaScript(TURN_ON);
+    const turnOn = await win.webContents.executeJavaScript(TURN_ON);
+    log.push([cmd + ' 准备', String(turnOn)]);
     const before = JSON.parse(await win.webContents.executeJavaScript(READ_STATE));
+    if (String(turnOn).indexOf('error:') === 0) fails.push(cmd + '：打开非普通视图出错：' + turnOn);
     const out = await runShowJs(cmd);
     await wait(400);
     const after = JSON.parse(await win.webContents.executeJavaScript(READ_STATE));

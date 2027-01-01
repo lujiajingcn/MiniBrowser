@@ -62,7 +62,7 @@ async function run() {
   const log = [];
 
   // ---- 非透明模式：四角应为 L 形 ----
-  await wc.executeJavaScript("document.body.className='frameless2'");
+  await wc.executeJavaScript("document.body.className='frameless'");
   await wait(250);
 
   const shape = await wc.executeJavaScript(`(() => {
@@ -100,7 +100,7 @@ async function run() {
   }
 
   // ---- 透明模式：加描边后仍必须是 L 形（这是本次修复的重点） ----
-  await wc.executeJavaScript("document.body.className='frameless2 transparent'");
+  await wc.executeJavaScript("document.body.className='frameless transparent'");
   await wait(300);
 
   const shapeT = await wc.executeJavaScript(`(() => {

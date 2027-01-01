@@ -1453,7 +1453,12 @@ function showContextMenu(x, y, linkUrl) {
 }
 
 // ---------- 无框模式（隐藏工具栏/收藏夹/标签栏，仅留网页内容）----------
-// 通过右键菜单「进入/退出无框模式」切换；状态持久化，重启后保持。
+// 通过右键菜单「外壳 → 无框」切换；状态持久化，重启后保持。
+// 无框后窗口没有系统标题栏，用户缺少「窗口在哪、页面到哪」的边界参照，
+// 因此无框模式始终在窗口四角显示「∟」形直角（容器 #frameless2-corners，
+// 沿用旧 id 名以免牵动样式与诊断；显示由 body.frameless 控制）。
+// 旧版本把「带直角」单独做成「无框模式2」，现已并入无框模式：
+// 旧键 mb_frameless2=1 在启动时迁移为 mb_frameless=1，并清掉旧键。
 function applyFrameless(on) {
   document.body.classList.toggle('frameless', !!on);
   try {
@@ -1465,47 +1470,6 @@ function applyFrameless(on) {
 
 function toggleFrameless() {
   applyFrameless(!document.body.classList.contains('frameless'));
-}
-
-// ---------- 无框模式2（无框 + 四角直角标识页面范围）----------
-// 与「无框模式」的差别：同样隐藏工具栏/收藏夹栏/标签栏，
-// 但在窗口四角显示「∟」形直角，用于标识页面范围——
-// 无框后窗口没有系统标题栏，用户缺少「窗口在哪、页面到哪」的边界参照。
-//
-// 三种模式互斥：进入任一模式前先退出其它模式，
-// 否则 frameless + frameless2 同时生效时，直角标识会被无框模式的
-// 全屏网页盖住（或反之），出现「进入模式2 后直角消失」这类难以排查的现象。
-function applyFrameless2(on) {
-  const next = !!on;
-  document.body.classList.toggle('frameless2', next);
-  try {
-    localStorage.setItem('mb_frameless2', next ? '1' : '0');
-    // 持久化也要互斥：否则两个键同时为 '1'，重启恢复时会出现模式叠加。
-    // 这里不直接改localStorage 的 mb_frameless（那会让模式1 的 UI 文案失真），
-    // 而是在 enterFrameless2() 里调applyFrameless(false) 统一收口。
-  } catch (_) {
-    /* 隐私模式等 localStorage 不可用时忽略 */
-  }
-}
-
-function isFrameless2() {
-  return document.body.classList.contains('frameless2');
-}
-
-/** 进入无框模式2：先退出无框模式1（两者互斥），再开启模式2。 */
-function enterFrameless2() {
-  if (document.body.classList.contains('frameless')) applyFrameless(false);
-  applyFrameless2(true);
-}
-
-/** 退出无框模式2。 */
-function exitFrameless2() {
-  applyFrameless2(false);
-}
-
-function toggleFrameless2() {
-  if (isFrameless2()) exitFrameless2();
-  else enterFrameless2();
 }
 
 // ---------- 透明模式（窗口与页面背景透明，透出桌面）----------
@@ -1701,7 +1665,7 @@ function isFullTransparent() {
  * 普通透明并没有被单独开启。若菜单文案直接取 isTransparent()，
  * 点一次「进入完全透明模式」，旁边那项就会自己翻成「退出透明模式」——
  * 用户从没开过它，却被告知它已开启，点它还会把完全透明一起拽下来。
- * 因此菜单文案一律按档位给（与上面「无框模式 / 无框模式2」的处理方式一致）。
+ * 因此菜单文案一律按档位给（与菜单里「外壳 / 透明」两组单选的处理方式一致）。
  */
 function transparentLevel() {
   if (isFullTransparent()) return 2;
@@ -2325,22 +2289,6 @@ function applyTransparent(on) {
 }
 
 /**
- * 「透明模式」这一项的动作。
- *
- * 处于完全透明档位时，这一项的文案是「进入透明模式」，
- * 语义是**降一档**到普通透明，而不是把两个模式一起关掉
- * （与同一菜单里「无框模式 / 无框模式2」互斥档位的处理方式一致）。
- */
-function toggleTransparent() {
-  const lv = transparentLevel();
-  if (lv === 2) {
-    setTransparentLevel(1);
-    return;
-  }
-  setTransparentLevel(lv === 1 ? 0 : 1);
-}
-
-/**
  * 兼容入口：开关「完全透明」这一档。
  * 退出时回到用户原本显式选择的那一档：
  * 原本只开了完全透明 → 回普通视图；原本也开着普通透明 → 回普通透明。
@@ -2360,22 +2308,19 @@ function applyFullTransparent(on, opts) {
   setTransparentLevel(autoOn ? 0 : 1);
 }
 
-function toggleFullTransparent() {
-  applyFullTransparent(!isFullTransparent());
-}
-
 // 通用右键菜单：页面空白/选中文字、或外壳工具栏右键时弹出，
 // 提供无框模式开关与常用导航项（刷新/后退/前进/开发者工具）。
 function showPageContextMenu(x, y) {
   contextMenuList.innerHTML = '';
 
-  // selected 传 true/false 时，这一项是「状态开关」：菜单里用 ✓ + 加粗标出当前生效项。
+  // selected 传 true/false 时，这一项是「状态开关 / 档位」：菜单里用 ✓ + 加粗标出当前生效项。
   // 不传则是普通动作项（刷新、后退等），不参与选中态。
-  function item(label, action, selected) {
+  // radio 为 true 表示与同组其它项互斥（单选档位，用 menuitemradio 表达语义）。
+  function item(label, action, selected, radio) {
     const li = document.createElement('li');
     li.textContent = label;
     if (selected !== undefined) {
-      li.setAttribute('role', 'menuitemcheckbox');
+      li.setAttribute('role', radio ? 'menuitemradio' : 'menuitemcheckbox');
       li.setAttribute('aria-checked', selected ? 'true' : 'false');
       if (selected) li.classList.add('selected');
     }
@@ -2390,30 +2335,36 @@ function showPageContextMenu(x, y) {
     contextMenuList.appendChild(li);
   }
 
+  // 分组标题：不可点击的纯文本标签，用来区分「外壳 / 透明」两个维度。
+  function groupLabel(text) {
+    const li = document.createElement('li');
+    li.className = 'menu-label';
+    li.textContent = text;
+    li.setAttribute('role', 'presentation');
+    contextMenuList.appendChild(li);
+  }
+
   function divider() {
     const li = document.createElement('li');
     li.className = 'divider';
     contextMenuList.appendChild(li);
   }
 
-  const on = document.body.classList.contains('frameless');
-  item(on ? '退出无框模式' : '进入无框模式', () => {
-    // 与无框模式2互斥：进入模式1 前先退出模式2，避免两个模式叠加
-    if (!on && isFrameless2()) exitFrameless2();
-    toggleFrameless();
-  }, on);
-  // 「进入无框模式2」紧跟在「进入无框模式」下方
-  const on2 = isFrameless2();
-  item(on2 ? '退出无框模式2' : '进入无框模式2', toggleFrameless2, on2);
-  // 透明模式 / 完全透明模式：同一根轴上的两档，文案按「当前生效的是哪一档」给。
-  // 不能直接用 isTransparent() —— 完全透明会连带打开普通透明（外壳 body 底色
-  // 依赖 .transparent），直接用它会让「进入透明模式」在点了「进入完全透明模式」
-  // 之后自己翻成「退出透明模式」，而用户从没单独开过普通透明。
+  // 外观分两个互相独立的维度，每组单选、点哪项就是哪档：
+  //   外壳：正常外壳 / 无框（四角直角标识始终显示）
+  //   透明：不透明 / 透明背景 / 只留文字
+  // 不再用「进入/退出」开关文案——旧版四项两两并列，用户分不清无框1/2，
+  // 也容易把「透明」与「完全透明」当成两个可叠加的开关。
+  groupLabel('外壳');
+  const framelessOn = document.body.classList.contains('frameless');
+  item('正常外壳', () => applyFrameless(false), !framelessOn, true);
+  item('无框（四角标识）', () => applyFrameless(true), framelessOn, true);
+
+  groupLabel('透明');
   const lvT = transparentLevel();
-  item(lvT === 1 ? '退出透明模式' : '进入透明模式', toggleTransparent, lvT === 1);
-  // 「进入完全透明模式」紧跟在「进入透明模式」下方
-  const lvFT = lvT === 2;
-  item(lvFT ? '退出完全透明模式' : '进入完全透明模式', toggleFullTransparent, lvFT);
+  item('不透明', () => setTransparentLevel(0), lvT === 0, true);
+  item('透明背景', () => setTransparentLevel(1), lvT === 1, true);
+  item('只留文字', () => setTransparentLevel(2), lvT === 2, true);
   // 纯文本视图也放进右键菜单：无框模式下工具栏被隐藏，按钮点不到。
   const ptTab = activeTab();
   const plainTextOn = !!(ptTab && ptTab.plainText);
@@ -2465,7 +2416,7 @@ function showPageContextMenu(x, y) {
     if (wv) wv.openDevTools();
   });
   divider();
-  // 「钉在桌面」也放在右键菜单里 —— 无框模式(1/2)下工具栏是隐藏的，
+  // 「钉在桌面」也放在右键菜单里 —— 无框模式下工具栏是隐藏的，
   // 那里没有图钉按钮可点。
   item(isWindowPinned() ? '取消钉在桌面' : '钉在桌面（窗口置顶）', () => {
     setPinned();
@@ -7189,21 +7140,17 @@ applyTheme(); // index.html 的引导脚本已抢先套用一次，这里补齐�
 updateNightModeButton(); // 全局夜间模式按钮的初始激活态（settings.docDark）
 renderBookmarks();
 
-// 恢复上次的无框模式状态（隐藏工具栏/收藏夹/标签栏，仅留网页内容）
+// 恢复上次的无框模式状态（隐藏工具栏/收藏夹/标签栏，仅留网页内容）。
+// 旧版本的「无框模式2」（带四角直角）已并入无框模式：旧键 mb_frameless2=1
+// 迁移成 mb_frameless=1，并清掉旧键，避免老配置升级后丢状态。
 try {
+  if (localStorage.getItem('mb_frameless2') === '1') {
+    localStorage.setItem('mb_frameless', '1');
+  }
+  localStorage.removeItem('mb_frameless2');
   if (localStorage.getItem('mb_frameless') === '1') applyFrameless(true);
 } catch (_) {
   /* 隐私模式下 localStorage 不可用时忽略 */
-}
-
-// 恢复上次的无框模式2 状态（无框 + 四角直角标识）。
-// 必须走 enterFrameless2() 而非 applyFrameless2(true)：前者会先把模式1 关掉，
-// 保证两种模式互斥（若直接调 applyFrameless2，两个 class 会同时挂上，
-// 直角标识可能被模式1 的样式影响而显示异常）。
-try {
-  if (localStorage.getItem('mb_frameless2') === '1') enterFrameless2();
-} catch (_) {
-  /* ignore */
 }
 
 // 恢复上次的透明档位（普通透明 / 完全透明）。
@@ -7363,7 +7310,7 @@ document.addEventListener('keydown', (e) => {
   if (handleAppShortcut(e.ctrlKey || e.metaKey, e.shiftKey, e.key)) e.preventDefault();
 });
 
-// Esc：仅在无框模式（含模式2）下退出（普通浏览的 Esc 仍用于关闭查找条等，不受影响）
+// Esc：仅在无框模式下退出（普通浏览的 Esc 仍用于关闭查找条等，不受影响）
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   // 缩放菜单开着时，Esc 先关菜单 —— 菜单是当前最上层的浮层，
@@ -7387,8 +7334,7 @@ document.addEventListener('keydown', (e) => {
     exitTileMode();
     return;
   }
-  if (isFrameless2()) exitFrameless2();
-  else if (document.body.classList.contains('frameless')) applyFrameless(false);
+  if (document.body.classList.contains('frameless')) applyFrameless(false);
 });
 
 // ---------- Alt + 左键拖动移动窗口 ----------

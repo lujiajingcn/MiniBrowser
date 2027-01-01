@@ -3115,6 +3115,16 @@ body.tile-resizing .tile-drag-shield {
   color: inherit;
 }
 
+/* 菜单分组标题（如「外壳 / 透明」）：纯标签、不可点击。
+   pointer-events:none 让鼠标划过时不触发 li:hover 高亮。 */
+.context-menu li.menu-label {
+  padding: 6px 12px 2px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  cursor: default;
+  pointer-events: none;
+}
+
 .context-menu li.divider {
   height: 1px;
   padding: 0;
@@ -3719,36 +3729,14 @@ body.frameless #frameless-drag-strip:hover {
   background: rgba(127, 127, 127, 0.35);
 }
 
-/* ---------- 无框模式2：无框 + 四角「∟」直角标识页面范围 ---------- */
-/* 与 .frameless 一样隐藏工具栏等部件，故把 frameless 的选择器一并带上。 */
-body.frameless2 .toolbar,
-body.frameless2 #bookmarks-bar,
-body.frameless2 .tab-bar {
-  display: none;
-}
-/* 无框模式2 同样需要拖拽热区，否则窗口无法移动（工具栏已被隐藏，失去了 app-region: drag 区） */
-body.frameless2 #frameless-drag-strip {
-  display: block;
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 10px;
-  z-index: 60;
-  -webkit-app-region: drag;
-  background: transparent;
-  transition: background 0.15s;
-}
-body.frameless2 #frameless-drag-strip:hover {
-  background: rgba(127, 127, 127, 0.35);
-}
-
-/* 四角直角容器：铺满整个窗口，本身不参与命中测试，
+/* ---------- 无框模式的四角「∟」直角标识页面范围 ---------- */
+/* 直角标识随无框模式常显（旧版把「带直角」单独做成无框模式2，现已并入
+   body.frameless）。容器铺满整个窗口，本身不参与命中测试，
    否则会挡住网页的点击/滚动（它只是视觉标识）。 */
 #frameless2-corners {
   display: none;
 }
-body.frameless2 #frameless2-corners {
+body.frameless #frameless2-corners {
   display: block;
   position: fixed;
   top: 0;
@@ -3829,7 +3817,7 @@ body.frameless2 #frameless2-corners {
    box-shadow 不管border 宽度，它会给整个矩形盒四边都描一遍，
    于是 L 形被补成完整方框 —— 实测表现为「四角变成四个小正方形」。
    伪元素则可以用同一套 border-width 逻辑，只描那两条边，形状仍是 L 形。 */
-body.transparent.frameless2 #frameless2-corners .corner {
+body.transparent.frameless #frameless2-corners .corner {
   --frameless2-corner-color: rgba(255, 255, 255, 0.92);
   /* 深色描边颜色 */
   --frameless2-corner-outline: rgba(0, 0, 0, 0.62);
@@ -3840,7 +3828,7 @@ body.transparent.frameless2 #frameless2-corners .corner {
    position:fixed（直角靠 fixed 相对视口定位到四角，一旦变成 relative
    就会跟着文档流跑、四个角全部堆到左上角，实测 rect 出现 left=-6 之类的错位）。
    因此描边层直接用 fixed 定位到与主体相同的角标，尺寸各边多1px。 */
-body.transparent.frameless2 #frameless2-corners .corner::before {
+body.transparent.frameless #frameless2-corners .corner::before {
   content: '';
   position: fixed;
   width: calc(var(--len) + 2px);
@@ -3854,19 +3842,19 @@ body.transparent.frameless2 #frameless2-corners .corner::before {
 }
 /* 描边层沿用主体的 border-width 逻辑（只描两条边），
    这里按四个角分别偏移到与主体重合、再外扩 1px。 */
-body.transparent.frameless2 #frameless2-corners .tl::before {
+body.transparent.frameless #frameless2-corners .tl::before {
   top: 5px; left: 5px;
   border-top-width: var(--thick); border-left-width: var(--thick);
 }
-body.transparent.frameless2 #frameless2-corners .tr::before {
+body.transparent.frameless #frameless2-corners .tr::before {
   top: 5px; right: 5px;
   border-top-width: var(--thick); border-right-width: var(--thick);
 }
-body.transparent.frameless2 #frameless2-corners .bl::before {
+body.transparent.frameless #frameless2-corners .bl::before {
   bottom: 5px; left: 5px;
   border-bottom-width: var(--thick); border-left-width: var(--thick);
 }
-body.transparent.frameless2 #frameless2-corners .br::before {
+body.transparent.frameless #frameless2-corners .br::before {
   bottom: 5px; right: 5px;
   border-bottom-width: var(--thick); border-right-width: var(--thick);
 }

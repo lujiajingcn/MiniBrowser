@@ -1,9 +1,9 @@
 'use strict';
 
 /**
- * 「无框模式2 + 透明模式」叠加验证。
+ * 「无框模式 + 透明模式」叠加验证。
  *
- * 需求：进入无框模式2 后再进入透明模式，四角直角必须保留。
+ * 需求：进入无框模式后再进入透明模式，四角直角必须保留。
  *
  * 为什么这是个需要专门验证的组合：
  *  1) 透明模式下 `body.transparent .webview-container { background: transparent }`，
@@ -149,8 +149,8 @@ async function run() {
   };
   const log = [];
 
-  // ---- 场景A：仅无框模式2 ----
-  await wc.executeJavaScript("document.body.className='frameless2'");
+  // ---- 场景A：仅无框模式 ----
+  await wc.executeJavaScript("document.body.className='frameless'");
   await wait(300);
   let a = await probe(wc);
   log.push(['A仅模式2 corners.display', a.cornersDisplay]);
@@ -158,8 +158,8 @@ async function run() {
   expect(a.cornersDisplay === 'block', 'A：直角层应显示');
   expect(a.fakePage, 'A：网页内容块应存在');
 
-  // ---- 场景B：无框模式2 + 透明模式（需求核心场景） ----
-  await wc.executeJavaScript("document.body.className='frameless2 transparent'");
+  // ---- 场景B：无框模式 + 透明模式（需求核心场景） ----
+  await wc.executeJavaScript("document.body.className='frameless transparent'");
   await wait(300);
   const b = await probe(wc);
   log.push(['B 模式2+透明 bodyClass', b.bodyClass]);
@@ -243,7 +243,7 @@ async function run() {
   }
 
   // ---- 场景C：退出透明模式后直角应回到原来的深色（验证状态可逆） ----
-  await wc.executeJavaScript("document.body.className='frameless2'");
+  await wc.executeJavaScript("document.body.className='frameless'");
   await wait(250);
   const c = await probe(wc);
   log.push(['C 仅模式2 tl 颜色', c.tl.borderTopColor]);
@@ -251,14 +251,14 @@ async function run() {
   expect(c.tl.borderTopColor === a.tl.borderTopColor,
     'C：退出透明后颜色应恢复为模式2 默认色，实际 ' + c.tl.borderTopColor);
 
-  // ---- 场景D：仅透明模式（无frameless2）时不应出现直角 ----
+  // ---- 场景D：仅透明模式（无 frameless）时不应出现直角 ----
   await wc.executeJavaScript("document.body.className='transparent'");
   await wait(250);
   const d = await probe(wc);
   log.push(['D 仅透明 corners.display', d.cornersDisplay]);
   expect(d.cornersDisplay === 'none', 'D：仅透明模式时不应显示直角，实际 ' + d.cornersDisplay);
 
-  console.log('\n========== 无框模式2 + 透明模式 验证 ==========');
+  console.log('\n========== 无框模式 + 透明模式 验证 ==========');
   for (const [k, v] of log) console.log('  ' + String(k).padEnd(22, ' ') + v);
   console.log('==============================================');
   if (failures.length) {

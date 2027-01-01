@@ -8,17 +8,17 @@
  * 见 styles.css 里 body.transparent{background:transparent}），
  * 所以完全透明档位下 body 同时带 transparent 与 full-transparent 两个类。
  *
- * 但对外只有「当前生效的是哪一档」这一件事：
- *   档位 0 普通视图    → [进入透明模式]     [进入完全透明模式]
- *   档位 1 普通透明    → [退出透明模式]     [进入完全透明模式]
- *   档位 2 完全透明    → [进入透明模式]     [退出完全透明模式]
+ * 但对外只有「当前生效的是哪一档」这一件事。菜单把透明做成一组单选档位：
+ *   档位 0 不透明    → [不透明 ✓]
+ *   档位 1 透明背景  → [透明背景 ✓]
+ *   档位 2 只留文字  → [只留文字 ✓]
  *
  * 【本诊断要防的回归】
- * 旧实现里菜单文案直接取 isTransparent()（body 有没有 transparent 类），
- * 于是点一次「进入完全透明模式」，旁边那项就自己翻成「退出透明模式」——
- * 用户从没单独开过普通透明，却被告知它已开启，点它还会把完全透明一起拽下来。
- * 现在文案一律按 transparentLevel() 给，且「进入透明模式」在完全透明档位下
- * 的语义是**降一档**到普通透明（与同菜单里「无框模式 / 无框模式2」一致）。
+ * 旧实现把「透明」与「完全透明」做成了两个并列的「进入/退出」开关，文案直接取
+ * isTransparent()（body 有没有 transparent 类），于是点一次「进入完全透明模式」，
+ * 旁边那项就自己翻成「退出透明模式」——用户从没单独开过普通透明，却被告知它已
+ * 开启，点它还会把完全透明一起拽下来。现在菜单改为同组三档单选（按档位选中），
+ * 不存在「退出」文案，且「透明背景」在完全透明档位下就是降一档到普通透明。
  */
 const { app, BrowserWindow } = require('electron');
 const path = require('node:path');
@@ -105,6 +105,13 @@ app.whenReady().then(async () => {
     }))
   `);
 
+  // 只取透明组三档的选中项（外壳组「正常外壳 / 无框」也有一项处于选中态）
+  const TRANS_LABELS = ['不透明', '透明背景', '只留文字'];
+  async function transSelected() {
+    const all = await menuSelected();
+    return all.filter((x) => TRANS_LABELS.indexOf(x.label) >= 0);
+  }
+
   async function resetView() {
     await wc.executeJavaScript(`
       try {
@@ -130,7 +137,7 @@ app.whenReady().then(async () => {
   `);
   await wait(300);
 
-  // 右键菜单里应有「进入完全透明模式」项，且在「进入透明模式」下方
+  // 右键菜单的透明组应有三档：不透明 / 透明背景 / 只留文字（相邻、单选）
   await wc.executeJavaScript(`
     document.querySelector('.toolbar').dispatchEvent(
       new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:100,button:2}));
@@ -141,18 +148,22 @@ app.whenReady().then(async () => {
       .map(li => li.textContent)
   `);
   log.push(['菜单项', JSON.stringify(items)]);
-  const iT = items.indexOf('进入透明模式');
-  const iF = items.indexOf('进入完全透明模式');
-  exp(iT >= 0, '菜单应有「进入透明模式」，实际 ' + JSON.stringify(items));
-  exp(iF >= 0, '菜单应有「进入完全透明模式」，实际 ' + JSON.stringify(items));
-  exp(iF === iT + 1, '「进入完全透明模式」应紧跟在「进入透明模式」下方，实际索引 ' + iT + ' -> ' + iF);
-  const sel0 = await menuSelected();
-  exp(sel0.length === 0, '普通视图下菜单不应有任何模式处于选中态，实际 ' + JSON.stringify(sel0));
+  const iT0 = items.indexOf('不透明');
+  const iT1 = items.indexOf('透明背景');
+  const iT2 = items.indexOf('只留文字');
+  exp(iT0 >= 0, '菜单应有「不透明」，实际 ' + JSON.stringify(items));
+  exp(iT1 >= 0, '菜单应有「透明背景」，实际 ' + JSON.stringify(items));
+  exp(iT2 >= 0, '菜单应有「只留文字」，实际 ' + JSON.stringify(items));
+  exp(iT1 === iT0 + 1 && iT2 === iT0 + 2,
+    '透明三档应相邻排列，实际索引 ' + iT0 + ' / ' + iT1 + ' / ' + iT2);
+  const sel0 = await transSelected();
+  exp(sel0.length === 1 && sel0[0].label === '不透明' && sel0[0].checked === 'true',
+    '普通视图下透明组应只有「不透明」选中，实际 ' + JSON.stringify(sel0));
 
   // 点击该项：应进入完全透明档位（transparent + full-transparent 同时生效）
   await wc.executeJavaScript(`
     Array.from(document.querySelectorAll('#context-menu-list li'))
-      .find(li => li.textContent === '进入完全透明模式').click();
+      .find(li => li.textContent === '只留文字').click();
   `);
   await wait(600);
   const st = await wc.executeJavaScript(`({
@@ -187,29 +198,27 @@ app.whenReady().then(async () => {
   exp(clearBg(shell.active.bg) && shell.active.img === 'none',
     '完全透明时选中标签 .tab.active 背景应为透明，实际 ' + JSON.stringify(shell.active));
 
-  // ---- 核心回归：完全透明档位下，「透明模式」那一项不得自己翻成「退出透明模式」----
+  // ---- 核心回归：只留文字档位下，透明组应选中「只留文字」，不能再出现旧的开关文案 ----
   const items2 = await menuItems();
-  log.push(['完全透明档位菜单项', JSON.stringify(items2)]);
-  exp(items2.indexOf('进入透明模式') >= 0,
-    '完全透明档位下菜单应仍显示「进入透明模式」，实际 ' + JSON.stringify(items2));
-  exp(items2.indexOf('退出透明模式') < 0,
-    '完全透明档位下不应出现「退出透明模式」（用户从没单独开过普通透明），实际 ' +
-    JSON.stringify(items2));
-  exp(items2.indexOf('退出完全透明模式') >= 0,
-    '完全透明档位下应显示「退出完全透明模式」，实际 ' + JSON.stringify(items2));
-  const sel2 = await menuSelected();
-  log.push(['完全透明档位选中态', JSON.stringify(sel2)]);
-  exp(sel2.length === 1 && sel2[0].label === '退出完全透明模式' &&
+  log.push(['只留文字档位菜单项', JSON.stringify(items2)]);
+  exp(items2.indexOf('不透明') >= 0 && items2.indexOf('透明背景') >= 0 &&
+      items2.indexOf('只留文字') >= 0,
+    '只留文字档位下菜单应仍显示透明三档，实际 ' + JSON.stringify(items2));
+  exp(items2.indexOf('退出完全透明模式') < 0 && items2.indexOf('进入透明模式') < 0,
+    '菜单不应再出现旧开关文案（进入/退出透明模式），实际 ' + JSON.stringify(items2));
+  const sel2 = await transSelected();
+  log.push(['只留文字档位选中态', JSON.stringify(sel2)]);
+  exp(sel2.length === 1 && sel2[0].label === '只留文字' &&
       sel2[0].checked === 'true' && sel2[0].mark.indexOf('✓') >= 0,
-    '完全透明档位下应且只应「退出完全透明模式」带 ✓ 选中态，实际 ' + JSON.stringify(sel2));
+    '只留文字档位下透明组应且只应「只留文字」带 ✓ 选中态，实际 ' + JSON.stringify(sel2));
 
-  // 点击「退出完全透明模式」：从普通视图直达完全透明时，点一次就该完整还原
-  await clickMenu('退出完全透明模式');
+  // 点击「不透明」：从普通视图直达完全透明时，点一次就该完整还原
+  await clickMenu('不透明');
   const st2 = await state();
   log.push(['退出后 body.class', st2.cls]);
   log.push(['退出后持久化标记', JSON.stringify(st2.flags)]);
   exp(st2.full === false, '退出后 full-transparent 应移除');
-  exp(st2.trans === false, '从普通视图进入完全透明后，点一次「退出完全透明模式」就应回到普通视图');
+  exp(st2.trans === false, '从普通视图进入完全透明后，点一次「不透明」就应回到普通视图');
   exp(st2.flags.t === '0' && st2.flags.f === '0' && st2.flags.auto === '0',
     '退出后三个持久化标记都应为 0，实际 ' + JSON.stringify(st2.flags));
 
@@ -222,33 +231,33 @@ app.whenReady().then(async () => {
   log.push(['退出后选中标签底色', tabAfter]);
   exp(!clearBg(tabAfter), '退出完全透明后选中标签底色应恢复，实际 ' + tabAfter);
 
-  // ---- 场景B：用户先手动开透明，再开完全透明；退出完全透明应回到「仅透明」 ----
+  // ---- 场景B：先选透明背景，再选只留文字；再选透明背景即回到「仅透明」 ----
   await resetView();
-  await clickMenu('进入透明模式');
+  await clickMenu('透明背景');
   let sb = await state();
   exp(sb.trans === true && sb.full === false && sb.flags.auto === '0',
-    'B：手动进入透明模式后 auto 标记应为 0，实际 ' + JSON.stringify(sb));
-  await clickMenu('进入完全透明模式');
+    'B：选透明背景后 auto 标记应为 0，实际 ' + JSON.stringify(sb));
+  await clickMenu('只留文字');
   sb = await state();
   exp(sb.full === true && sb.trans === true && sb.flags.auto === '0',
-    'B：在透明基础上进入完全透明不应改写 auto 标记，实际 ' + JSON.stringify(sb));
-  await clickMenu('退出完全透明模式');
+    'B：在透明基础上选只留文字不应改写 auto 标记，实际 ' + JSON.stringify(sb));
+  await clickMenu('透明背景');
   sb = await state();
-  log.push(['B 退出后', JSON.stringify(sb)]);
+  log.push(['B 降档后', JSON.stringify(sb)]);
   exp(sb.full === false && sb.trans === true && sb.flags.auto === '0',
-    'B：手动透明进入的完全透明，退出后应保留透明模式，实际 ' + JSON.stringify(sb));
+    'B：从只留文字选回透明背景后应保留普通透明，实际 ' + JSON.stringify(sb));
 
-  // ---- 场景C：完全透明档位下点「进入透明模式」= 降一档到普通透明 ----
+  // ---- 场景C：只留文字档位下点「透明背景」= 降一档到普通透明 ----
   // （不是把两个模式一起关掉，也不是留下 full-transparent 单独生效的半吊子状态）
   await resetView();
-  await clickMenu('进入完全透明模式');
+  await clickMenu('只留文字');
   let sc = await state();
   exp(sc.full === true && sc.trans === true && sc.flags.auto === '1',
-    'C：进入完全透明时 auto 标记应为 1，实际 ' + JSON.stringify(sc));
-  await clickMenu('进入透明模式');
+    'C：选中只留文字时 auto 标记应为 1，实际 ' + JSON.stringify(sc));
+  await clickMenu('透明背景');
   sc = await state();
   log.push(['C 降档后', JSON.stringify(sc)]);
-  exp(sc.full === false, 'C：完全透明档位下点「进入透明模式」应退出完全透明，实际 ' + JSON.stringify(sc));
+  exp(sc.full === false, 'C：只留文字档位下点「透明背景」应退出完全透明，实际 ' + JSON.stringify(sc));
   exp(sc.trans === true, 'C：降档后应保留普通透明（transparent 类），实际 ' + JSON.stringify(sc));
   // 降档后地址栏底色**仍应透明**：普通透明模式现在也会清掉三栏
   // （标签栏 / 收藏栏 / 地址栏）容器与内部部件的底色 —— 两档共用
@@ -260,13 +269,13 @@ app.whenReady().then(async () => {
   exp(clearBg(shellC),
     'C：降档到普通透明后 .url-bar 仍应为透明，实际 ' + shellC);
   const itemsC = await menuItems();
-  exp(itemsC.indexOf('退出透明模式') >= 0,
-    'C：降档后菜单应显示「退出透明模式」，实际 ' + JSON.stringify(itemsC));
-  const selC = await menuSelected();
+  exp(itemsC.indexOf('透明背景') >= 0,
+    'C：降档后菜单应显示「透明背景」，实际 ' + JSON.stringify(itemsC));
+  const selC = await transSelected();
   log.push(['C 降档后选中态', JSON.stringify(selC)]);
-  exp(selC.length === 1 && selC[0].label === '退出透明模式' &&
+  exp(selC.length === 1 && selC[0].label === '透明背景' &&
       selC[0].checked === 'true' && selC[0].mark.indexOf('✓') >= 0,
-    'C：降档后应且只应「退出透明模式」带 ✓ 选中态，实际 ' + JSON.stringify(selC));
+    'C：降档后透明组应且只应「透明背景」带 ✓ 选中态，实际 ' + JSON.stringify(selC));
 
   // ---- 场景D：模拟重启恢复（keepAuto），退出仍应一步还原 ----
   await resetView();
@@ -282,18 +291,18 @@ app.whenReady().then(async () => {
   let sd = await state();
   exp(sd.full === true && sd.trans === true && sd.flags.auto === '1',
     'D：重启恢复后 auto 标记应保留为 1，实际 ' + JSON.stringify(sd));
-  await clickMenu('退出完全透明模式');
+  await clickMenu('不透明');
   sd = await state();
   log.push(['D 重启后退出', JSON.stringify(sd)]);
   exp(sd.full === false && sd.trans === false && sd.flags.auto === '0',
-    'D：重启恢复的完全透明退出后应一步还原，实际 ' + JSON.stringify(sd));
+    'D：重启恢复的只留文字档位点「不透明」应一步还原，实际 ' + JSON.stringify(sd));
 
   console.log('\n======== 透明档位 UI 联动验证 ========');
   log.forEach(([k,v]) => console.log('  ' + String(k).padEnd(24) + v));
   console.log('=======================================');
   if (fails.length) { console.error('\n失败 ' + fails.length + ' 项：');
     fails.forEach(f => console.error('  X ' + f)); process.exitCode = 1; }
-  else console.log('\n全部通过：两档文案互不串档；完全透明档位下「进入透明模式」表示降一档；' +
-    '直接进完全透明可一步退出，手动透明进的完全透明退出后保留透明；重启恢复与降档均正确。');
+  else console.log('\n全部通过：透明组三档单选、选中态正确；只留文字档位下选透明背景表示降一档；' +
+    '直接选不透明可一步退出，透明背景进只留文字再降回仍保留透明；重启恢复与降档均正确。');
   app.quit();
 }).catch(e => { console.error(e && e.stack); app.quit(); });

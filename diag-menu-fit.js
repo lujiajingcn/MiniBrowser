@@ -8,7 +8,7 @@
  * 底部会被窗口边缘截断 —— 表现为「右键位置靠近下方时菜单显示不全」。
  *
  * 【覆盖】
- *   A 通用页面菜单（11 项 + 3 分隔线，实测约 310px）在多个点击位置都完整可见
+ *   A 通用页面菜单（外壳/透明两组档位 + 分组标题 + 常用操作）在多个点击位置都完整可见
  *   B 靠近底部 → 向上弹（菜单底边对齐点击点附近，且不超出窗口）
  *   C 靠近右下角 → 水平方向也翻转
  *   D 菜单比视口还高 → 限高 + 可滚动
@@ -58,13 +58,16 @@ app.whenReady().then(async () => {
       positionContextMenu(menu, anchor.left, anchor.bottom + 4, { mode: 'below', anchorTop: anchor.top });
       ` : `
       // 通用页面菜单：复刻 renderer.js 里 showPageContextMenu 的项数
+      // （'§' 前缀为分组标题 li.menu-label，'-' 为分隔线）
       list.innerHTML = '';
-      const labels = ['进入无框模式','进入无框模式2','进入透明模式','进入完全透明模式',
+      const labels = ['§外壳','正常外壳','无框（四角标识）','§透明','不透明','透明背景','只留文字',
                      '-','刷新','后退','前进','关闭当前标签页','-','开发者工具',
                      '-','最小化窗口','关闭窗口','隐藏窗口'];
       labels.forEach(t => {
         const li = document.createElement('li');
-        if (t === '-') li.className = 'divider'; else li.textContent = t;
+        if (t === '-') li.className = 'divider';
+        else if (t.charAt(0) === '§') { li.className = 'menu-label'; li.textContent = t.slice(1); }
+        else li.textContent = t;
         list.appendChild(li);
       });
       positionContextMenu(menu, ${x}, ${y});

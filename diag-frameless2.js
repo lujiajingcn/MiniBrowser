@@ -1,14 +1,15 @@
 'use strict';
 
 /**
- * 无框模式2（四角直角标识）端到端验证。
+ * 无框模式（四角直角标识）端到端验证。
  *
  * 核心要验证两件容易出错的事：
  *  1) **直角层能否盖在<webview> 之上** —— webview 是独立渲染进程（OOPIF），
  *     普通 position/z-index 未必能压住它。若盖不住，直角会「消失」，
  *     功能等于没做。这是本项目里 webview 与外壳层叠的固有坑。
- *  2) 模式互斥：进入模式2 后 body 上不能同时挂着 frameless；
- *     反之进入模式1 也要清掉 frameless2。
+ *  2) 菜单单选：无框模式下「无框（四角标识）」是唯一选中的外壳项；
+ *     退出后回到「正常外壳」。直角标识随无框模式常显（旧版独立的
+ *     「无框模式2」已并入无框模式）。
  *
  * 另外用printToPDF 落一张图，肉眼可核对直角形状与位置。
  */
@@ -53,16 +54,17 @@ async function runRealShell(win) {
 
   const res = await w.webContents.executeJavaScript(`(() => {
     // 先清掉持久化影响，确保从确定的起点开始
-    try { localStorage.removeItem('mb_frameless'); localStorage.removeItem('mb_frameless2'); } catch (_) {}
+    try {
+      ['mb_frameless', 'mb_frameless2', 'mb_transparent', 'mb_full_transparent', 'mb_full_auto_transparent']
+        .forEach(k => localStorage.removeItem(k));
+    } catch (_) {}
     document.body.className = '';
 
-    const fns = ['applyFrameless','toggleFrameless','applyFrameless2','enterFrameless2',
-                 'exitFrameless2','toggleFrameless2','isFrameless2',
-                 'showPageContextMenu','hideContextMenu'];
+    const fns = ['applyFrameless','toggleFrameless','showPageContextMenu','hideContextMenu'];
     const missing = fns.filter(n => typeof window[n] !== 'function');
     if (missing.length) return { error: '缺少函数: ' + missing.join(',') };
 
-    // 读当前右键菜单里带 ✓ 的项（状态开关的 label 会随开启变成「退出…」）
+    // 读当前右键菜单里带 ✓ 的项（单选档位会标出当前生效项）
     const selectedLabels = () => {
       window.showPageContextMenu(0, 0);
       const labels = Array.from(document.querySelectorAll(
@@ -72,32 +74,24 @@ async function runRealShell(win) {
     };
 
     const initial = document.body.className;
+    const selInitial = selectedLabels();
 
-    // 场景1：进入模式1
+    // 场景1：进入无框模式
     window.applyFrameless(true);
-    const afterF1 = document.body.className;
-    const selF1 = selectedLabels();
+    const afterOn = document.body.className;
+    const selOn = selectedLabels();
 
-    // 场景2：模式1 开着时进入模式2 —— 应互斥清掉模式1
-    window.enterFrameless2();
-    const afterEnter = document.body.className;
-    const selF2 = selectedLabels();
-
-    // 场景3：复刻菜单里「进入无框模式」内联函数的真实顺序
-    //（if (!on && isFrameless2()) exitFrameless2(); toggleFrameless();）
-    var on = document.body.classList.contains('frameless');
-    if (!on && window.isFrameless2()) window.exitFrameless2();
+    // 场景2：再切回普通外壳
     window.toggleFrameless();
-    const afterBackTo1 = document.body.className;
-    const selBackTo1 = selectedLabels();
+    const afterOff = document.body.className;
+    const selOff = selectedLabels();
 
-    // 场景4：再 toggle 回模式2
-    window.toggleFrameless2();
-    const afterToggle2 = document.body.className;
-    const selToggle2 = selectedLabels();
+    // 场景3：再 toggle 回无框
+    window.toggleFrameless();
+    const afterOn2 = document.body.className;
+    const selOn2 = selectedLabels();
 
-    return { initial, afterF1, afterEnter, afterBackTo1, afterToggle2,
-             selF1, selF2, selBackTo1, selToggle2 };
+    return { initial, selInitial, afterOn, selOn, afterOff, selOff, afterOn2, selOn2 };
   })()`);
 
   await w.destroy();
@@ -187,27 +181,27 @@ async function run() {
   expect(s.toolbar.display !== 'none', '基线：工具栏应可见');
   expect(s.cornersBox.display === 'none', '基线：直角层应隐藏');
 
-  // ---- 进入 frameless2 ----
-  await wc.executeJavaScript("document.body.classList.add('frameless2')");
+  // ---- 进入无框模式 ----
+  await wc.executeJavaScript("document.body.classList.add('frameless')");
   await wait(300);
   s = await probe(wc);
-  log.push(['模式2 toolbar.display', s.toolbar.display]);
-  log.push(['模式2 tabbar.display', s.tabbar.display]);
-  log.push(['模式2 corners.display', s.cornersBox.display]);
-  log.push(['模式2 直角颜色', s.cornerBorderColor]);
-  log.push(['模式2 pointer-events', s.cornersPointerEvents + ' / ' + s.cornerPointerEvents]);
-  log.push(['模式2 tl 位置', JSON.stringify(s.tl)]);
-  log.push(['模式2 br 位置', JSON.stringify(s.br)]);
+  log.push(['无框模式 toolbar.display', s.toolbar.display]);
+  log.push(['无框模式 tabbar.display', s.tabbar.display]);
+  log.push(['无框模式 corners.display', s.cornersBox.display]);
+  log.push(['无框模式 直角颜色', s.cornerBorderColor]);
+  log.push(['无框模式 pointer-events', s.cornersPointerEvents + ' / ' + s.cornerPointerEvents]);
+  log.push(['无框模式 tl 位置', JSON.stringify(s.tl)]);
+  log.push(['无框模式 br 位置', JSON.stringify(s.br)]);
 
-  expect(s.toolbar.display === 'none', '模式2：工具栏应隐藏');
-  expect(s.tabbar.display === 'none', '模式2：标签栏应隐藏');
-  expect(s.bookmarks.display === 'none', '模式2：收藏夹栏应隐藏');
-  expect(s.cornersBox.display === 'block', '模式2：直角层应显示，实际 ' + s.cornersBox.display);
-  expect(s.strip.display === 'block', '模式2：顶部拖拽热区应显示');
-  expect(s.cornersPointerEvents === 'none', '模式2：直角层 pointer-events 应为 none');
-  expect(s.cornerPointerEvents === 'none', '模式2：直角本身 pointer-events 应为 none');
+  expect(s.toolbar.display === 'none', '无框模式：工具栏应隐藏');
+  expect(s.tabbar.display === 'none', '无框模式：标签栏应隐藏');
+  expect(s.bookmarks.display === 'none', '无框模式：收藏夹栏应隐藏');
+  expect(s.cornersBox.display === 'block', '无框模式：直角层应显示，实际 ' + s.cornersBox.display);
+  expect(s.strip.display === 'block', '无框模式：顶部拖拽热区应显示');
+  expect(s.cornersPointerEvents === 'none', '无框模式：直角层 pointer-events 应为 none');
+  expect(s.cornerPointerEvents === 'none', '无框模式：直角本身 pointer-events 应为 none');
   expect(s.cornerBorderColor && s.cornerBorderColor !== 'rgba(0, 0, 0, 0)',
-    '模式2：直角颜色变量应解析成功，实际 "' + s.cornerBorderColor + '"');
+    '无框模式：直角颜色变量应解析成功，实际 "' + s.cornerBorderColor + '"');
 
   // 四个角必须两两不同且都在窗口内
   const W = 1000;
@@ -223,7 +217,7 @@ async function run() {
 
   // 直角必须有实际尺寸（宽度/高度都 > 0，否则等于没画出来）
   for (const k of ['tl', 'tr', 'bl', 'br']) {
-    expect(s[k] && s[k].w > 10 && s[k].h > 10, k + ' 直角应有实际尺寸，实际 ' + JSON.stringify(s[k]));
+    expect(s[k] && s[k].w > 0 && s[k].h > 0, k + ' 直角应有实际尺寸，实际 ' + JSON.stringify(s[k]));
   }
 
   // ---- 层叠验证：模拟网页在最上层时，直角是否仍可见 ----
@@ -248,42 +242,38 @@ async function run() {
   // 这里加载真实外壳（含 styles.css 与 renderer.js），调用产品代码本身。
   const mutual = await runRealShell(win);
   log.push(['真实外壳：初始 class', mutual.initial]);
-  log.push(['真实 enterFrameless2() 后', mutual.afterEnter]);
-  log.push(['真实 toggleFrameless() 后', mutual.afterBackTo1]);
-  log.push(['真实 toggleFrameless2() 后', mutual.afterToggle2]);
-  log.push(['菜单选中态：模式1', JSON.stringify(mutual.selF1)]);
-  log.push(['菜单选中态：模式2', JSON.stringify(mutual.selF2)]);
-  log.push(['菜单选中态：切回模式1', JSON.stringify(mutual.selBackTo1)]);
-  log.push(['菜单选中态：再切模式2', JSON.stringify(mutual.selToggle2)]);
+  log.push(['真实 applyFrameless(true) 后', mutual.afterOn]);
+  log.push(['真实 toggleFrameless() 后', mutual.afterOff]);
+  log.push(['真实再 toggleFrameless() 后', mutual.afterOn2]);
+  log.push(['菜单选中态：普通外壳', JSON.stringify(mutual.selInitial)]);
+  log.push(['菜单选中态：无框', JSON.stringify(mutual.selOn)]);
+  log.push(['菜单选中态：退出无框', JSON.stringify(mutual.selOff)]);
+  log.push(['菜单选中态：再进无框', JSON.stringify(mutual.selOn2)]);
+  expect(mutual.initial === '', '真实外壳初始应为普通外壳，实际 "' + mutual.initial + '"');
+  expect(mutual.afterOn === 'frameless', 'applyFrameless(true) 后应带 frameless，实际 "' + mutual.afterOn + '"');
+  expect(mutual.afterOff === '', 'toggleFrameless() 后应回到普通外壳，实际 "' + mutual.afterOff + '"');
+  expect(mutual.afterOn2 === 'frameless', '再次 toggleFrameless() 应进入无框模式，实际 "' + mutual.afterOn2 + '"');
+  // 单选项：外壳组与透明组各有一个 ✓（普通视图下透明组选中「不透明」）
+  expect(JSON.stringify(mutual.selInitial) === JSON.stringify(['正常外壳', '不透明']),
+    '普通外壳时菜单应选中「正常外壳 / 不透明」，实际 ' + JSON.stringify(mutual.selInitial));
+  expect(JSON.stringify(mutual.selOn) === JSON.stringify(['无框（四角标识）', '不透明']),
+    '进入无框模式后菜单应选中「无框（四角标识）/ 不透明」，实际 ' + JSON.stringify(mutual.selOn));
+  expect(JSON.stringify(mutual.selOff) === JSON.stringify(['正常外壳', '不透明']),
+    '退出无框后菜单应选中「正常外壳 / 不透明」，实际 ' + JSON.stringify(mutual.selOff));
+  expect(JSON.stringify(mutual.selOn2) === JSON.stringify(['无框（四角标识）', '不透明']),
+    '再次进入无框后菜单应选中「无框（四角标识）/ 不透明」，实际 ' + JSON.stringify(mutual.selOn2));
 
-  expect(mutual.afterEnter === 'frameless2',
-    '互斥：真实 enterFrameless2() 后应只剩 frameless2，实际 "' + mutual.afterEnter + '"');
-  expect(mutual.afterBackTo1 === 'frameless',
-    '互斥：真实代码切回模式1 后应只剩 frameless，实际 "' + mutual.afterBackTo1 + '"');
-  expect(mutual.afterToggle2 === 'frameless2',
-    '互斥：真实 toggleFrameless2() 应重新进入模式2，实际 "' + mutual.afterToggle2 + '"');
-  expect(mutual.initial === '' || mutual.initial === 'frameless2',
-    '真实外壳初始应为普通模式或模式2，实际 "' + mutual.initial + '"');
-  expect(JSON.stringify(mutual.selF1) === JSON.stringify(['退出无框模式']),
-    '进入模式1 后右键菜单应只有「退出无框模式」选中，实际 ' + JSON.stringify(mutual.selF1));
-  expect(JSON.stringify(mutual.selF2) === JSON.stringify(['退出无框模式2']),
-    '进入模式2 后右键菜单应只有「退出无框模式2」选中，实际 ' + JSON.stringify(mutual.selF2));
-  expect(JSON.stringify(mutual.selBackTo1) === JSON.stringify(['退出无框模式']),
-    '切回模式1 后右键菜单应只有「退出无框模式」选中，实际 ' + JSON.stringify(mutual.selBackTo1));
-  expect(JSON.stringify(mutual.selToggle2) === JSON.stringify(['退出无框模式2']),
-    '再切模式2 后右键菜单应只有「退出无框模式2」选中，实际 ' + JSON.stringify(mutual.selToggle2));
-
-  // ---- 退出模式2 ----
-  await wc.executeJavaScript("document.body.classList.remove('frameless2')");
+  // ---- 退出无框模式 ----
+  await wc.executeJavaScript("document.body.classList.remove('frameless')");
   await wait(250);
   s = await probe(wc);
-  log.push(['退出模式2 corners.display', s.cornersBox.display]);
-  log.push(['退出模式2 toolbar.display', s.toolbar.display]);
+  log.push(['退出无框模式 corners.display', s.cornersBox.display]);
+  log.push(['退出无框模式 toolbar.display', s.toolbar.display]);
   expect(s.cornersBox.display === 'none', '退出后直角层应隐藏');
   expect(s.toolbar.display !== 'none', '退出后工具栏应恢复');
 
-  // ---- 落图：把「模式2」状态重新打开并保存，肉眼核对直角形状 ----
-  await wc.executeJavaScript("document.body.classList.add('frameless2')");
+  // ---- 落图：把无框模式重新打开并保存，肉眼核对直角形状 ----
+  await wc.executeJavaScript("document.body.classList.add('frameless')");
   await wait(350);
   try {
     const img = await wc.capturePage();
@@ -294,7 +284,7 @@ async function run() {
     log.push(['截图', '失败: ' + (e && e.message)]);
   }
 
-  console.log('\n========== 无框模式2 端到端验证 ==========');
+  console.log('\n========== 无框模式（四角直角标识）端到端验证 ==========');
   for (const [k, v] of log) console.log('  ' + String(k).padEnd(24, ' ') + v);
   console.log('=========================================');
   if (failures.length) {

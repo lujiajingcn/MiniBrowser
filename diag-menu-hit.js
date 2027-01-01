@@ -21,7 +21,7 @@ app.whenReady().then(async () => {
   });
   const wc = win.webContents;
   await wc.loadURL('about:blank');
-  await wc.executeJavaScript(`try{['mb_transparent','mb_full_transparent','mb_frameless','mb_frameless2'].forEach(k=>localStorage.removeItem(k))}catch(e){}`);
+  await wc.executeJavaScript(`try{['mb_transparent','mb_full_transparent','mb_frameless'].forEach(k=>localStorage.removeItem(k))}catch(e){}`);
   await win.loadFile(path.join(ROOT, 'index.html'));
   await wait(1500);
 
@@ -50,7 +50,7 @@ app.whenReady().then(async () => {
 
     const info = await wc.executeJavaScript(`(() => {
       const li = Array.from(document.querySelectorAll('#context-menu-list li'))
-        .find(n => n.textContent === '退出透明模式');
+        .find(n => n.textContent === '不透明');
       if (!li) return { missing: true };
       const r = li.getBoundingClientRect();
       const px = Math.round(r.left + r.width / 2), py = Math.round(r.top + r.height / 2);
@@ -62,7 +62,7 @@ app.whenReady().then(async () => {
         hitIsLi: !!(hit && hit.closest && hit.closest('#context-menu-list li') === li)
       };
     })()`);
-    exp(!info.missing, label + '：菜单项「退出透明模式」不存在');
+    exp(!info.missing, label + '：菜单项「不透明」不存在');
     if (!info.missing) {
       log.push([label, JSON.stringify(info)]);
       exp(info.top >= info.shellBottom, label + '：菜单项压在拖拽区上 top=' + info.top +

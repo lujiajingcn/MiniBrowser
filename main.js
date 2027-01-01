@@ -388,7 +388,7 @@ const SHOW_HOST = '127.0.0.1';
 let _showServerStarted = false;
 
 /**
- * 「恢复普通视图」脚本：关掉透明/完全透明/无框/无框2，并把状态持久化。
+ * 「恢复普通视图」脚本：关掉透明/完全透明/无框，并把状态持久化。
  *
  * 【为什么要从主进程注入】
  * 用户把窗口调成全透明后，界面和右键菜单都看不见，没法从 UI 里退出来。
@@ -397,7 +397,7 @@ let _showServerStarted = false;
  *
  * 顺序：先用 setTransparentLevel(0) 一次性把透明档位归零
  * （普通透明与完全透明是同一根轴上的两档，分两次关会留下半吊子状态），
- * 最后撤两种无框模式。
+ * 最后撤无框模式（旧版「无框模式2」已并入无框模式）。
  */
 const RESET_VIEW_JS = `(function () {
   function off(name) {
@@ -421,13 +421,14 @@ const RESET_VIEW_JS = `(function () {
     })(),
     off('applyFullTransparent'),
     off('applyTransparent'),
-    off('applyFrameless2'),
     off('applyFrameless'),
   ];
   try {
     ['mb_full_transparent', 'mb_transparent', 'mb_full_auto_transparent',
-     'mb_frameless2', 'mb_frameless']
+     'mb_frameless']
       .forEach(function (k) { localStorage.setItem(k, '0'); });
+    // 旧版独立「无框模式2」遗留的键，一并清掉
+    localStorage.removeItem('mb_frameless2');
   } catch (_) { /* 存储不可用时忽略，class 已改，当前窗口可见即可 */ }
   return results.join(',');
 })()`;

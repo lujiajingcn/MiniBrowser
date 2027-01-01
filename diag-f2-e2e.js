@@ -1,6 +1,6 @@
 'use strict';
 /**
- * 无框模式2 四角直角最终验证（真实外壳 + 像素级形状检查）。
+ * 无框模式 四角直角最终验证（真实外壳 + 像素级形状检查）。
  * 判据：① 几何在四角视口内；② 边框宽度呈 L 形（两条边 >0、另两条 =0）；
  *③ 像素上「空缺边方向」走远后回到背景色（证明不是完整方框）。
  */
@@ -22,7 +22,7 @@ app.whenReady().then(async () => {
   const exp = (c,m) => { if(!c) fails.push(m); };
   let lastGeo = null; // 最后一个模式的几何数据，供后面的像素采样使用
 
-  for (const mode of ['frameless2', 'frameless2 transparent']) {
+  for (const mode of ['frameless', 'frameless transparent']) {
     await win.webContents.executeJavaScript(
       `document.body.className=${JSON.stringify(mode)}`);
     await wait(700);
@@ -67,7 +67,7 @@ app.whenReady().then(async () => {
   }
 
   // 像素：透明模式下 tl 沿水平走远应回到背景
-  await win.webContents.executeJavaScript("document.body.className='frameless2 transparent'");
+  await win.webContents.executeJavaScript("document.body.className='frameless transparent'");
   await wait(700);
   const img = await win.webContents.capturePage();
   const buf = img.toBitmap();
@@ -112,7 +112,7 @@ app.whenReady().then(async () => {
 
   fs.writeFileSync(path.join(ROOT,'f2-e2e.png'), img.toPNG());
 
-  console.log('\n======== 无框模式2 四角直角最终验证 ========');
+  console.log('\n======== 无框模式 四角直角最终验证 ========');
   log.forEach(([k,v]) => console.log('  ' + String(k).padEnd(24) + v));
   console.log('===========================================');
   if (fails.length) { console.error('\n失败 ' + fails.length + ' 项：');
