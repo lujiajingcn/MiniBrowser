@@ -540,10 +540,12 @@
           <button id="set-export-bookmarks" type="button">导出…</button>
         </div>
       </div>
+      <div class="settings-group-title">自动备份（本机快照）</div>
       <label class="settings-row settings-check">
         <input id="set-backup-enabled" type="checkbox" />
-        <span>自动备份（ZIP：文字收藏、标注、阅读进度、书签、历史、设置）</span>
+        <span>开启自动备份（ZIP：书签、历史、界面设置、文字收藏、笔记、文档标注、阅读进度、单词本、知识库标签、设置）</span>
       </label>
+      <div class="settings-note">按周期把以上数据打包成带时间戳的 ZIP 存到指定目录，保留最近 10 份；只做本机快照，不与其他设备合并，恢复时手动解压。</div>
       <div class="settings-row">
         <span>备份周期</span>
         <select id="set-backup-interval">
@@ -564,8 +566,9 @@
         <span>上次备份</span>
         <span id="set-backup-last" class="dl-dir" title="">尚未备份</span>
       </div>
+      <div class="settings-group-title">云端同步（WebDAV · 多设备双向合并）</div>
       <label class="settings-row">
-        <span>云端同步（WebDAV 地址）</span>
+        <span>WebDAV 地址</span>
         <input id="set-sync-url" type="text" spellcheck="false" autocomplete="off" placeholder="https://dav.jianguoyun.com/dav/MiniBrowser" />
       </label>
       <div class="settings-note">坚果云：先在网页端建好文件夹（如 MiniBrowser），地址填 https://dav.jianguoyun.com/dav/MiniBrowser；密码用「账户信息 → 安全选项 → 第三方应用管理」生成的应用密码；若提示 403，请关闭微信二次验证。</div>
@@ -579,8 +582,9 @@
       </label>
       <label class="settings-row settings-check">
         <input id="set-sync-enabled" type="checkbox" />
-        <span>开启多设备同步（书签、历史、设置、收藏、标注、进度）</span>
+        <span>开启多设备同步（书签、历史、界面设置、文字收藏、笔记、文档标注、阅读进度、单词本、知识库标签）</span>
       </label>
+      <div class="settings-note">与另一台设备双向合并以上数据；不含「设置」（settings.json，含本机路径等设备相关项）。与自动备份用途不同，互不替代。</div>
       <div class="settings-row">
         <span>同步状态</span>
         <div class="settings-actions">

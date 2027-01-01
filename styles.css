@@ -2961,6 +2961,17 @@ body.tile-resizing .tile-drag-shield {
   border-top: 1px solid var(--divider);
 }
 
+/* 设置分组标题：区分「自动备份」与「云端同步」两块配置 */
+.settings-group-title {
+  margin-top: 6px;
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--divider);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  letter-spacing: 0.02em;
+}
+
 .settings-row input[type='text'],
 .settings-row select {
   flex: 1 1 auto;
@@ -2982,6 +2993,7 @@ body.tile-resizing .tile-drag-shield {
 
 .settings-check {
   justify-content: flex-start;
+  align-items: flex-start;
   cursor: pointer;
 }
 

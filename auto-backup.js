@@ -12,6 +12,10 @@
  *   - KnowledgeBase/meta.json（标签与笔记；index-cache 是可重建缓存，不备份）
  *   - 用户数据 JSON：bookmarks.json / history.json / ui-settings.json / settings.json
  *
+ * 备份范围统一声明在 data-manifest.js（backup 字段），与 WebDAV 同步（webdav-sync.js）
+ * 共用同一份清单；本模块只负责「怎么打包 / 轮转 / 调度」。目录内 JSON 全部收集，
+ * 不按同步的严格文件名规则过滤（例如阅读进度的测试文件 prog.json 也会进备份）。
+ *
  * 触发策略：
  *   - 设置开启且配置了目录后，按周期（1 / 7 / 30 天）检查；启动后延迟检查一次，
  *     之后每小时检查一次；到期自动写出一份 MiniBrowser-backup-YYYYMMDD-HHmmss.zip
@@ -30,6 +34,7 @@ const { writeZip } = require('./zip-writer');
 const settingsStore = require('./settings-store');
 const userStore = require('./user-store');
 const { createPollScheduler } = require('./poll-scheduler');
+const manifest = require('./data-manifest');
 
 const INTERVAL_CHOICES = [1, 7, 30]; // 天
 const DEFAULT_INTERVAL_DAYS = 7;
@@ -79,7 +84,7 @@ function addFileIfExists(entries, zipName, filePath) {
   }
 }
 
-/** 收集要备份的文件：返回 Map<zip 内路径, Buffer>。 */
+/** 收集要备份的文件：返回 Map<zip 内路径, Buffer>。范围见 data-manifest.js。 */
 function collectBackupEntries() {
   const entries = new Map();
   const TC = require('./text-clips');
@@ -88,21 +93,29 @@ function collectBackupEntries() {
   const KB = require('./knowledge-base');
   const RP = require('./reading-progress');
   const WB = require('./wordbook');
+  const dirs = {
+    clips: TC.getTextClipsDir(),
+    notes: NT.getNotesDir(),
+    annotations: AN.getAnnotationsDir(),
+    progress: RP.getProgressDir(),
+    wordbook: WB.getWordbookDir(),
+    kb: KB.getKnowledgeBaseDir()
+  };
 
-  addJsonDir(entries, 'TextClips', TC.getTextClipsDir());
-  addJsonDir(entries, 'Notes', NT.getNotesDir());
-  addJsonDir(entries, 'Annotations', AN.getAnnotationsDir());
-  addJsonDir(entries, 'ReadingProgress', RP.getProgressDir());
-  addJsonDir(entries, 'WordBook', WB.getWordbookDir());
-  addFileIfExists(entries, 'KnowledgeBase/meta.json', path.join(KB.getKnowledgeBaseDir(), 'meta.json'));
-
-  const ud = userStore.getStoreDir();
-  addFileIfExists(entries, 'bookmarks.json', path.join(ud, userStore.STORE_FILES.bookmarks));
-  addFileIfExists(entries, 'history.json', path.join(ud, userStore.STORE_FILES.history));
-  addFileIfExists(entries, 'ui-settings.json', path.join(ud, userStore.STORE_FILES.uiSettings));
-  // settings.json 由 settings-store 固定写到 app.getPath('userData')，不能用 userStore.getStoreDir()
-  // （后者在设置 MB_USER_STORE_DIR 时会分叉成不同目录，导致备份里丢 settings.json）。
-  addFileIfExists(entries, 'settings.json', settingsStore.settingsFile());
+  for (const ds of manifest.backupDatasets()) {
+    const b = ds.backup;
+    if (b.kind === 'dir') {
+      addJsonDir(entries, b.zipDir, dirs[b.dirKey]);
+    } else if (b.kind === 'file') {
+      addFileIfExists(entries, b.zipName, path.join(dirs[b.dirKey], b.fileName));
+    } else if (b.kind === 'storeFile') {
+      addFileIfExists(entries, b.zipName, path.join(userStore.getStoreDir(), userStore.STORE_FILES[b.storeKey]));
+    } else if (b.kind === 'settings') {
+      // settings.json 由 settings-store 固定写到 app.getPath('userData')，不能用 userStore.getStoreDir()
+      // （后者在设置 MB_USER_STORE_DIR 时会分叉成不同目录，导致备份里丢 settings.json）。
+      addFileIfExists(entries, b.zipName, settingsStore.settingsFile());
+    }
+  }
   return entries;
 }
 

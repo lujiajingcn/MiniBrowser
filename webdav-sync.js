@@ -10,10 +10,13 @@
  *  - 调度：开启后启动延迟同步一次 + 每 10 分钟检查一次；设置页可手动「立即同步」
  *  - 通知：本地数据被远端更新时向渲染层广播 mb-sync-applied，让书签/历史/界面设置刷新内存缓存
  *
- * 同步范围（与自动备份一致的核心小数据）：
- *   书签、历史、界面设置、单词本、知识库标签笔记、文字收藏、文档标注、阅读进度。
- * 不同步：SavedPages/AgentSessions/BookIndex 等大体积或可重建数据；settings.json 里的
- *   设备相关项；智能体 API Key（safeStorage/DPAPI 绑本机，传过去也解不开，且不应上传）。
+ * 同步范围（由 data-manifest.js 统一声明，与自动备份共用同一份清单）：
+ *   书签、历史、界面设置、单词本、知识库标签、文字收藏、文档标注、阅读进度、笔记。
+ * 与自动备份的差异：settings.json 只进备份、不参与同步（含本机路径等设备相关配置，
+ *   同步到另一台机器会互相覆盖）；同步的文档类数据集按严格文件名规则过滤
+ *   （见 data-manifest.js 的 accept），自动备份则按整个目录收集 *.json。
+ * 不同步：SavedPages/AgentSessions/BookIndex 等大体积或可重建数据；智能体 API Key
+ *   （safeStorage/DPAPI 绑本机，传过去也解不开，且不应上传）。
  *
  * 安全边界：
  *  - 密码只以 safeStorage 密文落盘，IPC 只回 hasPassword，绝不回传明文
@@ -28,6 +31,7 @@ const { ipcMain, app, safeStorage, shell, net, BrowserWindow } = require('electr
 const userStore = require('./user-store');
 const core = require('./webdav-core');
 const { createPollScheduler } = require('./poll-scheduler');
+const manifest = require('./data-manifest');
 
 const SYNC_INTERVAL_MS = 10 * 60 * 1000; // 每 10 分钟检查一次
 const STARTUP_DELAY_MS = 6000; // 启动后稍等再同步，避免拖慢首屏
@@ -499,68 +503,37 @@ async function syncClips(dc, ctx) {
 }
 
 function buildDatasets(dirs, ctx) {
-  const wbFile = path.join(dirs.wordbook, 'wordbook.json');
-  const kbMetaFile = path.join(dirs.kb, 'meta.json');
-  return {
-    json: [
-      {
-        id: 'bookmarks', label: '书签', remote: 'bookmarks.json',
-        readLocal: () => readUserStore('bookmarks'),
-        writeLocal: (d) => userStore.writeStore('bookmarks', d),
-        removeLocal: () => userStore.removeStore('bookmarks'),
-        merge: core.mergeBookmarks
-      },
-      {
-        id: 'history', label: '历史记录', remote: 'history.json',
-        readLocal: () => readUserStore('history'),
-        writeLocal: (d) => userStore.writeStore('history', d),
-        removeLocal: () => userStore.removeStore('history'),
-        merge: core.mergeHistory
-      },
-      {
-        id: 'ui-settings', label: '界面设置', remote: 'ui-settings.json',
-        readLocal: () => readUserStore('uiSettings'),
-        writeLocal: (d) => userStore.writeStore('uiSettings', d),
-        removeLocal: () => userStore.removeStore('uiSettings'),
-        merge: core.mergeUiSettings
-      },
-      {
-        id: 'wordbook', label: '单词本', remote: 'wordbook.json',
-        readLocal: () => readLocalJsonFile(wbFile),
-        writeLocal: (d) => writeLocalJsonFile(wbFile, d),
-        removeLocal: async () => ({ ok: await ctx.removeLocal(wbFile) }),
-        merge: core.mergeWordbook
-      },
-      {
-        id: 'kb-meta', label: '知识库标签', remote: 'kb-meta.json',
-        readLocal: () => readLocalJsonFile(kbMetaFile),
-        writeLocal: (d) => writeLocalJsonFile(kbMetaFile, d),
-        removeLocal: async () => ({ ok: await ctx.removeLocal(kbMetaFile) }),
-        merge: core.mergeKbMeta
+  const sets = { json: [], docs: [], clips: null };
+  for (const ds of manifest.syncDatasets()) {
+    const s = ds.sync;
+    if (s.kind === 'json') {
+      const item = { id: ds.id, label: ds.label, remote: s.remote, merge: core[s.merge] };
+      if (s.storeKey) {
+        item.readLocal = () => readUserStore(s.storeKey);
+        item.writeLocal = (d) => userStore.writeStore(s.storeKey, d);
+        item.removeLocal = () => userStore.removeStore(s.storeKey);
+      } else {
+        const localFile = path.join(dirs[s.dirKey], s.fileName);
+        item.readLocal = () => readLocalJsonFile(localFile);
+        item.writeLocal = (d) => writeLocalJsonFile(localFile, d);
+        item.removeLocal = async () => ({ ok: await ctx.removeLocal(localFile) });
       }
-    ],
-    docs: [
-      {
-        id: 'annotations', label: '文档标注', dir: dirs.annotations, remoteDir: 'annotations', prefix: 'annotations~',
-        accept: (name) => /^[0-9a-f]{24}\.json$/i.test(name),
-        merge: core.mergeAnnotationsDoc
-      },
-      {
-        id: 'progress', label: '阅读进度', dir: dirs.progress, remoteDir: 'progress', prefix: 'progress~',
-        accept: (name) => /^[0-9a-f]{24}\.json$/i.test(name),
-        merge: core.mergeProgress
-      },
-      {
-        id: 'notes', label: '笔记', dir: dirs.notes, remoteDir: 'notes', prefix: 'notes~',
-        accept: (name) => /^\d{8}-\d{6}-[0-9a-f]{6}\.json$/i.test(name),
-        merge: core.mergeNote
-      }
-    ],
-    clips: {
-      id: 'clips', label: '文字收藏', dir: dirs.clips, remoteDir: 'clips', prefix: 'clips~',
-      accept: (name) => core.isSafeSyncName(name)
+      sets.json.push(item);
+    } else if (s.kind === 'doc') {
+      sets.docs.push({
+        id: ds.id, label: ds.label, dir: dirs[s.dirKey],
+        remoteDir: s.remoteDir, prefix: s.prefix,
+        accept: (name) => s.accept.test(name),
+        merge: core[s.merge]
+      });
+    } else if (s.kind === 'clips') {
+      sets.clips = {
+        id: ds.id, label: ds.label, dir: dirs[s.dirKey],
+        remoteDir: s.remoteDir, prefix: s.prefix, accept: core.isSafeSyncName
+      };
     }
-  };
+  }
+  return sets;
 }
 
 // ---------------- 同步主流程 ----------------
