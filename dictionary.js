@@ -202,7 +202,6 @@ function _reset() {
 function setupDictionary() {
   const { ipcMain } = require('electron');
   ipcMain.handle('mb-dict-lookup', (_e, word) => lookup(word));
-  ipcMain.handle('mb-dict-status', () => status());
   ipcMain.handle('mb-dict-translate', async (_e, payload) => {
     const text = payload && typeof payload === 'object' ? payload.text : payload;
     try {

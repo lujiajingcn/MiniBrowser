@@ -145,11 +145,6 @@ function setupUserStoreIpc() {
     event.returnValue = r;
   });
   ipcMain.handle('mb-user-store-get', (_e, name) => readStore(name));
-  ipcMain.handle('mb-user-store-set', (e, name, data) => {
-    const r = writeStore(name, data);
-    if (r && r.ok) notifyStoreChanged(name, e.sender);
-    return r;
-  });
   ipcMain.handle('mb-user-store-remove', (e, name) => {
     const r = removeStore(name);
     if (r && r.ok) notifyStoreChanged(name, e.sender);

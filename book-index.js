@@ -694,16 +694,6 @@ function setupBookIndex() {
   });
   ipcMain.handle('mb-book-index-ensure', (_e, payload) => ensureIndex(payload || {}));
   ipcMain.handle('mb-book-index-build', async (_e, payload) => buildIndex(payload || {}));
-  ipcMain.handle('mb-book-index-search', (_e, payload) => {
-    const p = payload || {};
-    return searchBook(p.docKey, p.query, p.limit);
-  });
-  ipcMain.handle('mb-book-index-read-pages', (_e, payload) => {
-    const p = payload || {};
-    return readBookPages(p.docKey, p.start, p.end);
-  });
-  ipcMain.handle('mb-book-index-outline', (_e, docKey) => bookOutline(docKey));
-  ipcMain.handle('mb-book-index-clear', (_e, docKey) => clearIndex(docKey));
 }
 
 module.exports = {

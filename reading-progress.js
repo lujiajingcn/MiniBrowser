@@ -249,7 +249,6 @@ function setupReadingProgress() {
   ipcMain.handle('mb-progress-get', (_e, docKey) => getProgress(docKey));
   ipcMain.handle('mb-progress-save', (_e, payload) => saveProgress(payload));
   ipcMain.handle('mb-progress-clear', (_e, docKey) => clearProgress(docKey));
-  ipcMain.handle('mb-progress-list', () => listAllProgress());
   ipcMain.handle('mb-progress-pdf-state', (_e, payload) => {
     const p = payload || {};
     return progressPdfState(p.url, p.totalPages);

@@ -298,10 +298,6 @@ function setupVideoSniff() {
   });
 
   ipcMain.handle('mb-video-sniff-list', (event, webContentsId) => listFor(webContentsId));
-  ipcMain.handle('mb-video-sniff-clear', (event, webContentsId) => {
-    clearFor(webContentsId);
-    return { ok: true };
-  });
 
   // 导航到新页面时旧候选就失效了；webContents 销毁时回收内存。
   const attach = (contents) => {

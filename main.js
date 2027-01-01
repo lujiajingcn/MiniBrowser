@@ -850,8 +850,6 @@ app.whenReady().then(() => {
   } catch (_) { /* 拦截器装不上时保持不拦截 */ }
 
   ipcMain.handle('mb-open-local-file', openLocalFile);
-  // 旧通道保留为别名，避免历史诊断脚本 / 外部集成拿到「No handler registered」。
-  ipcMain.handle('mb-open-local-pdf', openLocalFile);
 
   // 导出收藏夹：弹出保存对话框，生成 Netscape 书签 HTML 写入磁盘
   ipcMain.handle('mb-export-bookmarks', async (event, bookmarks) => {

@@ -305,9 +305,7 @@ function setupAnnotations() {
     const p = payload || {};
     return deleteAnnotation(p.docKey, p.id);
   });
-  ipcMain.handle('mb-anno-list-all', () => listAllAnnotations());
   ipcMain.handle('mb-anno-export', (_e, docKey) => exportAnnotations(docKey));
-  ipcMain.handle('mb-anno-reveal', () => revealAnnotationsDir());
 }
 
 module.exports = {

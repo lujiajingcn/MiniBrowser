@@ -125,7 +125,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 同步通道仅在正式窗口可用（需主进程已注册同步 IPC，避免诊断窗口永久阻塞）
   userStoreGetSync: (name) =>
     SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-get-sync', name) : { ok: false, exists: false, data: null, disabled: true },
-  userStoreSet: (name, data) => ipcRenderer.invoke('mb-user-store-set', name, data),
   userStoreSetSync: (name, data) =>
     SIDEBAR_SYNC ? ipcRenderer.sendSync('mb-user-store-set-sync', name, data) : { ok: false, disabled: true },
   userStoreRemoveSync: (name) =>
@@ -152,8 +151,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   // 打开本地文件：可渲染类型返回 {ok:true,mode:'tab',url}，其余返回 {ok:true,mode:'system'}
   openLocalFile: () => ipcRenderer.invoke('mb-open-local-file'),
-  // 旧接口保留为别名（内部已走同一条通用通道）
-  openLocalPdf: () => ipcRenderer.invoke('mb-open-local-file'),
   // 文档库：把当前本地 PDF / 单文件转换文档复制保存到应用目录，原文件删除后仍可打开
   saveDocToLibrary: (url) => ipcRenderer.invoke('mb-doc-library-save', url),
   listDocLibrary: () => ipcRenderer.invoke('mb-doc-library-list'),
@@ -164,7 +161,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 本地 PDF 阅读器 URL 工具：渲染层统一用它判断 PDF、还原文件路径、
   // 生成历史一致的 docKey（file:// 形式）。
   pdfIsViewUrl: (url) => pdfIsViewUrl(url),
-  pdfIsLocalPdf: (url) => !!pdfFilePathOf(url),
   pdfFilePathOf: (url) => pdfFilePathOf(url),
   pdfFileUrlOf: (url) => pdfFileUrlOf(url),
   pdfDocKeyOf: (url) => pdfDocKeyOf(url),
@@ -183,7 +179,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   videoDownloadAction: (id, action) => ipcRenderer.send('mb-video-action', { id, action }),
   // 网络层嗅探到的媒体候选（主进程按 webContents 归集，含 m3u8/MPD 解析出的清晰度变体）
   listSniffedVideos: (webContentsId) => ipcRenderer.invoke('mb-video-sniff-list', webContentsId),
-  clearSniffedVideos: (webContentsId) => ipcRenderer.invoke('mb-video-sniff-clear', webContentsId),
   onVideoSniffUpdated: (cb) => {
     const listener = (_e, payload) => cb(payload);
     ipcRenderer.on('mb-video-sniff-updated', listener);
@@ -248,9 +243,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   annoList: (docKey) => ipcRenderer.invoke('mb-anno-list', docKey),
   annoSave: (payload) => ipcRenderer.invoke('mb-anno-save', payload),
   annoDelete: (payload) => ipcRenderer.invoke('mb-anno-delete', payload),
-  annoListAll: () => ipcRenderer.invoke('mb-anno-list-all'),
   annoExport: (docKey) => ipcRenderer.invoke('mb-anno-export', docKey),
-  annoReveal: () => ipcRenderer.invoke('mb-anno-reveal'),
   // 标注写回副本：把高亮/下划线/批注/书签写进原文档的副本，不覆盖原文件
   annoWriteback: (payload) => ipcRenderer.invoke('mb-anno-writeback', payload),
   annoRevealFile: (filePath) => ipcRenderer.invoke('mb-anno-reveal-file', filePath),
@@ -258,16 +251,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   progressGet: (docKey) => ipcRenderer.invoke('mb-progress-get', docKey),
   progressSave: (payload) => ipcRenderer.invoke('mb-progress-save', payload),
   progressClear: (docKey) => ipcRenderer.invoke('mb-progress-clear', docKey),
-  progressList: () => ipcRenderer.invoke('mb-progress-list'),
   // PDF 阅读器的当前页码（主进程用 pdf-text.js 探测，guest 侧读不到时兜底）
   progressPdfState: (payload) => ipcRenderer.invoke('mb-progress-pdf-state', payload),
   // 全文视野：后台分块索引，供「总结这本书 / 第几章讲什么」检索。均为只读。
   bookIndexStatus: (payload) => ipcRenderer.invoke('mb-book-index-status', payload),
   bookIndexEnsure: (payload) => ipcRenderer.invoke('mb-book-index-ensure', payload),
-  bookIndexSearch: (payload) => ipcRenderer.invoke('mb-book-index-search', payload),
-  bookIndexReadPages: (payload) => ipcRenderer.invoke('mb-book-index-read-pages', payload),
-  bookIndexOutline: (docKey) => ipcRenderer.invoke('mb-book-index-outline', docKey),
-  bookIndexClear: (docKey) => ipcRenderer.invoke('mb-book-index-clear', docKey),
   // 摘要缓存：分块摘要 + 整书概览，命中缓存零模型成本
   bookSummaryStatus: (payload) => ipcRenderer.invoke('mb-book-summary-status', payload),
   bookSummaryBuild: (payload) => ipcRenderer.invoke('mb-book-summary-build', payload),
@@ -277,7 +265,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   bookSummaryClear: (docKey) => ipcRenderer.invoke('mb-book-summary-clear', docKey),
   // 划词翻译/词典：离线查词 + AI 兜底翻译
   dictLookup: (word) => ipcRenderer.invoke('mb-dict-lookup', word),
-  dictStatus: () => ipcRenderer.invoke('mb-dict-status'),
   dictTranslate: (text) => ipcRenderer.invoke('mb-dict-translate', text),
   // 单词本：收藏单词（含在正文中的位置锚点）、列出、删除、打开目录
   wordbookAdd: (payload) => ipcRenderer.invoke('mb-wordbook-add', payload),
