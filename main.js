@@ -1048,8 +1048,23 @@ ipcMain.on('mb-create-window', (event, payload) => {
  * 安全加固：拦截所有 webview 的创建与窗口弹出，
  * 强制剥离危险的 preload/nodeIntegration，并禁止独立的弹窗窗口。
  */
+// 已注册过 mb-view:// 处理器的 PDF 分区名，幂等防重复注册。
+const pdfPartitionsWithHandler = new Set();
+function ensurePdfPartitionHandler(name) {
+  if (!name || pdfPartitionsWithHandler.has(name)) return;
+  pdfPartitionsWithHandler.add(name);
+  const ses = session.fromPartition(name); // 无 persist: 前缀 = 内存分区，随进程销毁
+  contentProtocol.registerHandler(ses.protocol);
+}
 app.on('web-contents-created', (event, contents) => {
   contents.on('will-attach-webview', (event, webPreferences, params) => {
+    // PDF 阅读器标签的独立内存分区（mb-pdf-<tabId>，见 renderer.js createTab）：
+    // 该分区此前不存在，必须先给它注册 mb-view:// 协议处理器，webview 才能加载
+    // 阅读器页面/PDF 字节/静态资源。attach 发生在导航之前，这里是注册的可靠时机。
+    const wpPartition = String(webPreferences.partition || params.partition || '');
+    if (/^mb-pdf-/.test(wpPartition)) {
+      try { ensurePdfPartitionHandler(wpPartition); } catch (_) { /* 注册失败会在 did-fail-load 体现 */ }
+    }
     // 安全加固：强制关闭危险能力。preload 只允许本应用自带的 webview-preload.js，
     // 任何 guest 试图注入的其它 preload（理论上 guest 无法设置本宿主 webview 的属性，
     // 但为稳妥仍做校验）一律剥离，避免任意代码执行。

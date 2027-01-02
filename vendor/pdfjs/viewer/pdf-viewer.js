@@ -2115,6 +2115,10 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
   /** 宿主检测到 webview 尺寸变化时直接调用（不依赖 guest 的 resize 事件/定时器）。 */
   function refitWidth() {
     if (!pages.length) return false;
+    // 标签隐藏（display:none）时视口宽度为 0：此时 clientWidth 兜底成 900、
+    // 拟合算出的百分比没有意义，直接跳过；等宿主重新显示标签、尺寸真实恢复
+    // 后由 ResizeObserver / fitWatch 再触发一轮。
+    if (!document.documentElement.clientWidth) return false;
     if (!fitMode) setFitMode(true, false);
     noteFitViewportChange();
     return true;

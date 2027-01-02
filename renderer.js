@@ -441,6 +441,16 @@ function createTab(url, setActive = true, options = {}) {
   if (window.electronAPI && window.electronAPI.isIncognito && window.electronAPI.isIncognito()) {
     webview.setAttribute('partition', 'mb-incognito');
   }
+  // PDF 阅读器标签一律走「每标签一个」的内存分区（覆盖上面的无痕分区）。
+  // 原因：Electron 的 setZoomLevel 落在分区的 HostZoomMap 里，按 host 记忆、
+  // 持久分区还会落盘；所有 PDF 标签的 URL host 都是 'pdf'（mb-view://pdf/…），
+  // 共享分区时任一标签的「适应宽度/手动缩放」会同步污染其它所有 PDF 标签
+  // ——切标签时被 Chromium 突然改缩放、阅读器再拟合回来，就是用户看到的
+  // 「反复变大变小」。独立分区彻底隔离（diag-pdf-zoom-isolation.js 实锤）。
+  // 前缀 'mb-pdf-' 是主进程 will-attach-webview 注册 mb-view:// 协议处理器的依据。
+  if (isPdfViewerUrl(url || '')) {
+    webview.setAttribute('partition', 'mb-pdf-' + id);
+  }
   if (window.electronAPI && window.electronAPI.getWebviewPreloadPath) {
     webview.setAttribute('preload', window.electronAPI.getWebviewPreloadPath());
   }
@@ -5957,7 +5967,7 @@ const DEFAULT_SETTINGS = {
   searchEngine: 'bing',
   restoreSession: true,
   openLinksInNewTab: true,
-  zoomLevels: {}, // 站点域名 -> 缩放档位，实现「按站点记忆缩放」
+  zoomLevels: {}, // 站点域名（PDF 为文档 docKey）-> 缩放档位，实现「按站点/文档记忆缩放」
   fitWidthDocs: {}, // 文档 URL（归一化后）-> true，记住「适应宽度」状态
   docDark: false // 夜间模式全局总开关：网页 + 全部本地文档（PDF / 转换文档 / 纯文本）统一跟随
 };
@@ -6694,20 +6704,31 @@ function leaveFitModeForManualZoom(tab) {
   } catch (_) { /* 页面尚未就绪时忽略 */ }
 }
 
-// 把当前标签的缩放档位记到该站点名下
+/**
+ * 缩放记忆键：普通网页按站点域名；PDF 阅读器标签按文档（file:// docKey）。
+ * 所有 PDF 标签共享 mb-view://pdf 这一个 origin，hostname 一律是 'pdf'；
+ * 按 hostname 记忆会让每篇文档「适应宽度」算出的缩放互相串台（切到另一篇
+ * 文档/重载时被套上别人的缩放），所以必须落到文档粒度。
+ */
+function zoomMemoryKeyOf(tab) {
+  if (tab && isAppPdfViewerTab(tab)) return fitWidthKeyOf(tab.url);
+  return hostOf(tab ? tab.url : '');
+}
+
+// 把当前标签的缩放档位记到该站点（PDF 则是文档）名下
 function rememberZoom(tab) {
-  const host = hostOf(tab.url);
-  if (!host) return;
+  const key = zoomMemoryKeyOf(tab);
+  if (!key) return;
   if (!settings.zoomLevels) settings.zoomLevels = {};
-  if (tab.zoomLevel) settings.zoomLevels[host] = tab.zoomLevel;
-  else delete settings.zoomLevels[host];
+  if (tab.zoomLevel) settings.zoomLevels[key] = tab.zoomLevel;
+  else delete settings.zoomLevels[key];
   saveSettings();
 }
 
-// 导航到新页面时，套用该站点记忆的缩放档位
+// 导航到新页面时，套用该站点（PDF 则是文档）记忆的缩放档位
 function restoreZoomFor(tab) {
-  const host = hostOf(tab.url);
-  const saved = host && settings.zoomLevels ? settings.zoomLevels[host] : undefined;
+  const key = zoomMemoryKeyOf(tab);
+  const saved = key && settings.zoomLevels ? settings.zoomLevels[key] : undefined;
   tab.zoomLevel = typeof saved === 'number' ? saved : 0;
   applyZoomToTab(tab);
 }
