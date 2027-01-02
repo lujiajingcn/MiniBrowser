@@ -1320,6 +1320,7 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
     rate: 1,
     token: 0,          // 会话代号：stop 后旧 utterance 的收尾事件不再驱动新会话
     jump: false,       // 手动跳句标记：本轮 utterance 结束后不自动前进
+    replay: false,     // 暂停打断本句标记：恢复后整句重念（见 speakGate/speakPauseResume）
     pendingOcr: null,  // { page, resolve }：等待宿主回注 OCR 文本
     status: ''
   };
@@ -1473,6 +1474,30 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
     speakSyncBar();
   }
 
+  // ---------- 暂停恢复闸门 ----------
+  // 【为什么需要】Chromium + Windows 语音下 speechSynthesis.pause() 常会直接让当前
+  // utterance 触发 end 事件（平台行为差异），主循环若照常消费这次"结束"就会 idx++、
+  // 高亮下一句——音频停了高亮却一路推进（用户实测踩到的正是这个）。
+  // 约定：暂停时主循环在 speakGate() 处停住不放行；恢复时放行，并按 replay 标记
+  // 把被打断的句子整句重念（pause 触发 end 意味着这句的后半段音频已丢失）。
+  let speakResumeGate = null; // { promise, resolve } | null：null = 没有循环停在这里
+  function speakGate() {
+    if (!speakState.paused) return Promise.resolve();
+    if (!speakResumeGate) {
+      let resolve;
+      const promise = new Promise((r) => { resolve = r; });
+      speakResumeGate = { promise: promise, resolve: resolve };
+    }
+    return speakResumeGate.promise;
+  }
+  function speakReleaseGate() {
+    if (speakResumeGate) {
+      const g = speakResumeGate;
+      speakResumeGate = null;
+      g.resolve();
+    }
+  }
+
   function speakStop() {
     speakState.token++;
     speakState.on = false;
@@ -1483,7 +1508,12 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
     speakState.page = 0;
     speakState.idx = 0;
     speakState.status = '';
+    speakReleaseGate(); // 停止时必须放行闸门，否则停在闸门上的旧循环永远不退出
+    speakState.replay = false;
     try { window.speechSynthesis.cancel(); } catch (_) { /* ignore */ }
+    // cancel 不保证清掉 paused 控制态（平台差异）：不清的话「暂停中停止→再开」
+    // 的新 utterance 会排队却永远不出声。resume 空队列是幂等无害的。
+    try { window.speechSynthesis.resume(); } catch (_) { /* ignore */ }
     speakClearHighlight();
     speakSyncBar();
   }
@@ -1552,24 +1582,28 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
 
   /** 朗读主循环：逐句 → 念完一页自动翻页 → 直到全文结束或被停止。 */
   async function speakRun() {
+    const myToken = speakState.token; // 防陈旧循环：stop→start 连按后，被放行的旧循环必须退出
+    const stale = () => !speakState.on || speakState.token !== myToken;
     for (;;) {
-      if (!speakState.on) return;
+      if (stale()) return;
       const pageNo = speakState.page;
       const entry = pages[pageNo - 1];
       if (!entry) { speakStop(); return; }
       let sents = [];
       let ocrOnly = false;
       try { await buildTextLayer(entry); } catch (_) { /* 建不了按无文本层处理 */ }
+      if (stale()) return;
       try {
         const rec = await getPageText(entry);
         sents = psc.buildPageSentences(rec && rec.text || '');
       } catch (_) { sents = []; }
+      if (stale()) return;
       if (!sents.length) {
         // 扫描件页：文本层无字 → 宿主 OCR 兜底；OCR 拿不到文本就跳过该页。
         speakState.status = '第' + pageNo + '页 · OCR 中…';
         speakSyncBar();
         const r = await speakOcrRequest(pageNo);
-        if (!speakState.on) return;
+        if (stale()) return;
         const text = String(r.text || '').trim();
         if (!text) {
           speakState.status = '第' + pageNo + '页 · ' + (r.error || '无文本，已跳过');
@@ -1583,16 +1617,28 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
       speakState.sents = sents;
       if (speakState.idx >= sents.length) speakState.idx = 0;
       while (speakState.on && speakState.idx < sents.length) {
+        // 暂停期间不推进：停在当前句上（含"暂停点击发生在两句之间"的情形）。
+        if (speakState.paused) {
+          await speakGate();
+          if (stale()) return;
+          if (speakState.replay) { speakState.replay = false; continue; }
+        }
         const sent = sents[speakState.idx];
         if (!ocrOnly) speakHighlight(entry, sent);
         speakState.status = '第' + pageNo + '页 · 第' + (speakState.idx + 1) + '/' + sents.length + '句';
         speakSyncBar();
         await speakUtter(sent.text);
-        if (!speakState.on) return;
+        if (stale()) return;
         if (speakState.jump) { speakState.jump = false; continue; }
+        // 暂停若打断了本句朗读（pause 触发了 end），恢复后整句重念而不是跳下一句。
+        if (speakState.paused) {
+          await speakGate();
+          if (stale()) return;
+          if (speakState.replay) { speakState.replay = false; continue; }
+        }
         speakState.idx++;
       }
-      if (!speakState.on) return;
+      if (stale()) return;
       if (!speakAdvance()) return;
     }
   }
@@ -1630,7 +1676,18 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
       if (speakState.paused) {
         window.speechSynthesis.resume();
         speakState.paused = false;
+        if (speakResumeGate) {
+          // 循环停在闸门上 = 暂停时本句 utterance 已经被 end 掉（后半段音频丢失），
+          // 放行闸门让循环消费 replay 标记、整句重念。不能在这里清 replay——
+          // 闸门唤醒是微任务，若先清标记循环会误以为没被打断而跳到下一句。
+          speakReleaseGate();
+        } else {
+          // 闸门未启用 = 当前 utterance 还挂着（pause 真正挂起了它），resume 后
+          // onend 会在念完时自然到来，无需重念，清掉没用上的 replay 标记。
+          speakState.replay = false;
+        }
       } else {
+        speakState.replay = true; // 暂停可能吞掉本句后半段；由闸门处决定是否重念
         window.speechSynthesis.pause();
         speakState.paused = true;
       }
@@ -1657,6 +1714,8 @@ const psc = { RATE_PRESETS, MAX_SENTENCES_PER_PAGE, splitSentences, buildPageSen
     }
     speakState.jump = true;
     speakState.paused = false;
+    speakState.replay = false; // 跳句语义覆盖重念语义
+    speakReleaseGate();        // 暂停中跳句：放行停在闸门上的循环，让它消费 jump
     try { window.speechSynthesis.cancel(); } catch (_) { /* ignore */ }
     try { window.speechSynthesis.resume(); } catch (_) { /* ignore */ }
     speakSyncBar();

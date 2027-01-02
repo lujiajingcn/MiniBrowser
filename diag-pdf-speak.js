@@ -17,7 +17,7 @@
  * 结果：%TEMP%/mb-pdf-speak-diag/result.json
  */
 
-const { app, BrowserWindow, protocol } = require('electron');
+const { app, BrowserWindow, protocol, session } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -38,6 +38,7 @@ function check(name, cond, detail) {
   if (!cond) result.fails.push(name + (detail ? ' :: ' + detail : ''));
 }
 function note(msg) { result.notes.push(msg); }
+const stepMark = (m) => { console.log('[step] ' + m); result.notes.push('step:' + m); };
 function save() {
   try {
     fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -83,6 +84,20 @@ app.whenReady().then(async () => {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   cp.registerHandler(protocol);
 
+  // PDF 标签用独立分区 mb-pdf-<tabId>（renderer.js createTab），该分区的 mb-view://
+  // 处理器在完整 app 里由 main.js 的 will-attach-webview 钩子注册。本诊断不 require
+  // main.js，必须自己照抄这段，否则 PDF webview 导航永不完成、executeJavaScript 挂死。
+  const pdfPartitionsWithHandler = new Set();
+  app.on('web-contents-created', (_ev, contents) => {
+    contents.on('will-attach-webview', (_ev2, webPreferences, params) => {
+      const wpPartition = String(webPreferences.partition || params.partition || '');
+      if (/^mb-pdf-/.test(wpPartition) && !pdfPartitionsWithHandler.has(wpPartition)) {
+        pdfPartitionsWithHandler.add(wpPartition);
+        try { cp.registerHandler(session.fromPartition(wpPartition).protocol); } catch (_) { /* ignore */ }
+      }
+    });
+  });
+
   win = new BrowserWindow({
     width: 1200, height: 850, show: false,
     webPreferences: {
@@ -96,19 +111,26 @@ app.whenReady().then(async () => {
   });
 
   try {
+    stepMark('loadFile begin');
     await win.loadFile(path.join(ROOT, 'index.html'));
+    stepMark('loadFile done');
     await sleep(1500);
+    stepMark('settle done');
 
     // ---- 3 页夹具：两页有文字 + 一页纯图片（模拟扫描件） ----
+    stepMark('makePdf begin');
     const pdfPath = path.join(OUT_DIR, 'speak.pdf');
     fs.writeFileSync(pdfPath, await makePdf([
       { text: '朗读测试第一页。这是第一页的第二句！第三句来了。' },
       { text: '第二页开头的句子。跟着是第二页的另一句话。' },
       { img: true }
     ]));
+    stepMark('makePdf done');
     const viewerUrl = PDFURL.buildPdfViewUrl(pdfPath);
+    stepMark('createTab begin');
     await win.webContents.executeJavaScript(`(() => { createTab(${JSON.stringify(viewerUrl)}); return true; })()`);
 
+    stepMark('createTab done');
     // 等阅读器就绪
     let state = null;
     for (let i = 0; i < 60; i++) {
@@ -117,6 +139,7 @@ app.whenReady().then(async () => {
       if (st) { try { state = JSON.parse(st); } catch (_) { state = null; } }
       if (state && state.total === 3 && state.ready) break;
     }
+    stepMark('readiness poll done');
     check('阅读器就绪（3 页）', !!(state && state.total === 3), JSON.stringify(state));
     check('朗读 API 已暴露', !!(await guest('window.__mbPdfViewer && typeof window.__mbPdfViewer.speakToggle === "function"')));
 
@@ -124,36 +147,49 @@ app.whenReady().then(async () => {
     await sleep(400);
     const voiceCount = Number(await guest('window.speechSynthesis ? window.speechSynthesis.getVoices().length : -1'));
     const hasVoices = voiceCount > 0;
-    let usingFake = false;
+    // 受控假 speechSynthesis（900ms/句）：
+    //  - 快了不行：诊断轮询（sleep+executeJavaScript 往返）节奏约 300-400ms，
+    //    句子窗口必须明显宽于轮询节奏才能稳定断言；
+    //  - pause 感知：__mbFakePaused 时 utterance 的 onend 不触发（循环冻结在当前句）；
+    //  - __mbFakeFireEndOnPause=true 时模拟 Windows 下的平台缺陷：pause() 直接让当前
+    //    utterance 触发 end（旧实现会因此误推进高亮，正是用户报的 bug）；
+    //  - __mbFakeLog 记录每次 speak 的文本、__mbFakeSpeakCount 计数，用于断言重念/重复念。
+    // viewer 在朗读时才读 speechSynthesis，就绪后注入有效。
+    const FAKE_JS = '(function(){ try {' +
+      '  window.__mbFakePaused = false;' +
+      '  window.__mbFakeFireEndOnPause = false;' +
+      '  window.__mbFakeLog = [];' +
+      '  window.__mbFakeSpeakCount = 0;' +
+      '  window.__mbFakeCur = null;' +
+      '  Object.defineProperty(window, "speechSynthesis", { configurable: true, value: {' +
+      '    speak: function (u) {' +
+      '      window.__mbFakeCur = u;' +
+      '      window.__mbFakeSpeakCount++;' +
+      '      try { window.__mbFakeLog.push(String(u.text || "")); } catch (e) {}' +
+      '      var tick = function () {' +
+      '        if (window.__mbFakePaused) { setTimeout(tick, 200); return; }' +
+      '        try { u.onend && u.onend(); } catch (e) {}' +
+      '      };' +
+      '      setTimeout(tick, 900);' +
+      '    },' +
+      '    cancel: function () { window.__mbFakePaused = false; window.__mbFakeCur = null; },' +
+      '    pause: function () {' +
+      '      window.__mbFakePaused = true;' +
+      '      if (window.__mbFakeFireEndOnPause) {' +
+      '        var cu = window.__mbFakeCur; window.__mbFakeCur = null;' +
+      '        try { cu && cu.onend && cu.onend(); } catch (e) {}' +
+      '      }' +
+      '    },' +
+      '    resume: function () { window.__mbFakePaused = false; },' +
+      '    getVoices: function () { return []; }, speaking: false, pending: false' +
+      '  } });' +
+      '} catch (e) { return false; } return true; })()';
+    let usingFake = !hasVoices;
     if (!hasVoices) {
-      // 无语音环境（CI/沙箱）：utterance 立即 onerror，整篇秒读完，状态机断言
-      // 抓不到中间态。注入受控假 speechSynthesis（900ms/句）慢速可观测——
-      // 快了不行：诊断轮询（sleep+executeJavaScript 往返）节奏约 300-400ms，
-      // 句子窗口必须明显宽于轮询节奏才能稳定断言。
-      // viewer 在朗读时才读 speechSynthesis，就绪后注入有效。
-      usingFake = !!(await guest(
-        '(function(){ try {' +
-        // 暂停感知：paused 时 utterance 的 onend 不触发（循环冻结在当前句），
-        // 诊断可以在「冻结态」做跳句断言，不受轮询节奏 vs 句子时长的竞态影响。
-        '  window.__mbFakePaused = false;' +
-        '  Object.defineProperty(window, "speechSynthesis", { configurable: true, value: {' +
-        '    speak: function (u) {' +
-        '      var tick = function () {' +
-        '        if (window.__mbFakePaused) { setTimeout(tick, 200); return; }' +
-        '        try { u.onend && u.onend(); } catch (e) {}' +
-        '      };' +
-        '      setTimeout(tick, 900);' +
-        '    },' +
-        '    cancel: function () {},' +
-        '    pause: function () { window.__mbFakePaused = true; },' +
-        '    resume: function () { window.__mbFakePaused = false; },' +
-        '    getVoices: function () { return []; }, speaking: false, pending: false' +
-        '  } });' +
-        '} catch (e) { return false; } return window.__mbSpeakFakeAfter = true; })()'
-      ));
+      usingFake = !!(await guest(FAKE_JS));
     }
     note(hasVoices
-      ? ('系统语音 ' + voiceCount + ' 个，完整验证（含真实发声断言）')
+      ? ('系统语音 ' + voiceCount + ' 个，第 1-3 步用真实语音验证')
       : (usingFake ? '无系统语音，已注入假 speechSynthesis（900ms/句），验证状态机与高亮时序' : '无系统语音'));
 
     const bodyLen0 = Number(await guest('document.body.textContent.length'));
@@ -222,6 +258,64 @@ app.whenReady().then(async () => {
     await guest('window.__mbPdfViewer.speakPauseResume(); true');
     const p2 = JSON.parse(await guest('JSON.stringify(window.__mbPdfViewer.speakStatus())'));
     check('继续 → paused=false', p2.paused === false && p2.on === true, JSON.stringify(p2));
+    await guest('window.__mbPdfViewer.speakStop(); true');
+
+    // ---- 3b. 平台缺陷模拟：pause() 直接触发 end（Windows 常见）----
+    // 用户实测的 bug：暂停后音频停了，但高亮/句序一路往前推。旧行为下循环把
+    // pause 触发的 end 当成"这句念完了"，idx++ 推进下一句。
+    // 修复后：闸门冻结在当前句，恢复时整句重念；暂停中停止必须干净退出（闸门放行）。
+    if (hasVoices) {
+      // 有语音环境：真实 pause 的行为不可控（可能真挂起也可能触发 end），
+      // 临时换成受控假语音让 3b 可复现；后续步骤（自动翻页等）也因此在假语音下更确定。
+      await guest('(function(){ try { window.speechSynthesis.cancel(); } catch (e) {} return true; })()');
+      usingFake = !!(await guest(FAKE_JS));
+      if (usingFake) note('3b 起已切换为受控假语音（真实 pause 行为不可控，无法稳定复现缺陷）');
+    }
+    // 开始朗读，等第一句进入发声窗口
+    await guest('window.__mbPdfViewer.speakToggle(); true');
+    const s3b = await pollStatus((s) => s.on && /第1页 · 第1\//.test(s.status), 8000);
+    check('3b 前置：第一句开始', s3b.on && s3b.page === 1 && s3b.idx === 0, JSON.stringify(s3b));
+    // 打开缺陷模式并暂停 → 假语音立即触发当前 utterance 的 end
+    await guest('window.__mbFakeFireEndOnPause = true; window.__mbPdfViewer.speakPauseResume(); true');
+    const f3b = await pollStatus((s) => s.paused === true, 6000);
+    const cntAtPause = Number(await guest('window.__mbFakeSpeakCount'));
+    // 冻结观察 1.6s（旧 bug 下这里会推进好几句甚至翻页）
+    await sleep(1600);
+    const f4b = JSON.parse(await guest('JSON.stringify(window.__mbPdfViewer.speakStatus())'));
+    const cntFrozen = Number(await guest('window.__mbFakeSpeakCount'));
+    check('pause 触发 end：高亮/句序不推进',
+      f4b.on && f4b.paused === true && f4b.page === f3b.page && f4b.idx === f3b.idx,
+      'at=' + JSON.stringify({ page: f3b.page, idx: f3b.idx }) + ' 1.6s后=' + JSON.stringify(f4b));
+    check('pause 触发 end：冻结期间不排新 utterance', cntFrozen === cntAtPause,
+      'pause时=' + cntAtPause + ' 冻结1.6s后=' + cntFrozen);
+    // 恢复 → 被打断的句子整句重念（replay），不跳下一句
+    await guest('window.__mbPdfViewer.speakPauseResume(); true');
+    await pollStatus((s) => s.on && !s.paused, 6000);
+    await sleep(300); // 等闸门放行后的重念 utterance 排上
+    const replayIdx = JSON.parse(await guest('JSON.stringify(window.__mbPdfViewer.speakStatus())'));
+    const cntAfter = Number(await guest('window.__mbFakeSpeakCount'));
+    check('恢复后整句重念（新 utterance 排上）', cntAfter > cntFrozen,
+      '冻结时=' + cntFrozen + ' 恢复后=' + cntAfter);
+    check('重念的是原句（不跳句）', replayIdx.on && replayIdx.page === f3b.page && replayIdx.idx === f3b.idx,
+      '期望=' + JSON.stringify({ page: f3b.page, idx: f3b.idx }) + ' 实际=' + JSON.stringify(replayIdx));
+    // 暂停中直接停止：闸门必须放行，状态干净复位，之后重启不得出现陈旧循环重复念句
+    await guest('window.__mbPdfViewer.speakPauseResume(); true'); // 再暂停（缺陷模式仍开）
+    const fz = await pollStatus((s) => s.paused === true, 6000);
+    check('停止前置：再次冻结', fz.paused === true, JSON.stringify(fz));
+    await guest('window.__mbPdfViewer.speakStop(); true');
+    await sleep(300);
+    const st3b = JSON.parse(await guest('JSON.stringify(window.__mbPdfViewer.speakStatus())'));
+    check('暂停中停止：状态干净复位', st3b.on === false && st3b.page === 0 && st3b.paused === false,
+      JSON.stringify(st3b));
+    // 重启并观察念句日志：陈旧循环（闸门没放行）会并发念同一句 → 日志出现连续重复
+    await guest('window.__mbFakeLog = []; window.__mbFakeFireEndOnPause = false; true');
+    await guest('window.__mbPdfViewer.speakToggle(); true');
+    await sleep(2300); // 假语音 900ms/句：干净循环应推进 2-3 句且无重复
+    const log3b = JSON.parse(await guest('JSON.stringify(window.__mbFakeLog)'));
+    let dup = false;
+    for (let i = 1; i < log3b.length; i++) { if (log3b[i] === log3b[i - 1]) { dup = true; break; } }
+    check('停止放行闸门：重启后无陈旧循环重复念句', log3b.length >= 2 && !dup,
+      'log=' + JSON.stringify(log3b.map((t) => String(t).slice(0, 12))));
     await guest('window.__mbPdfViewer.speakStop(); true');
 
     // ---- 4. 自动翻页：从头开念，等它走到第 2 页 ----
