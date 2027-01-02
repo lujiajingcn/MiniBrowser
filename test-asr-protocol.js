@@ -23,10 +23,15 @@ function test(name, fn) {
 
 console.log('[asr-protocol] 开始单测');
 
-test('配置校验：地址必须是 http(s)，模型不能为空', () => {
+test('配置校验：地址必须是 http(s)，非 deepseek 模式模型不能为空', () => {
   assert.equal(P.normalizeConfig({ baseUrl: 'ftp://x/v1' }).ok, false);
   assert.equal(P.normalizeConfig({ baseUrl: 'https://api.x.com/v1' }).ok, true);
-  assert.equal(P.normalizeConfig({ model: '  ' }).ok, false);
+  // 默认 deepseek 模式无需模型名（接口只收 file 字段）。
+  assert.equal(P.normalizeConfig({ model: '  ' }).ok, true);
+  // 同一次补丁切换 mode 并清空 model 时，必须按更新后的 mode 校验。
+  assert.equal(P.normalizeConfig({ mode: 'openai', model: '' }).ok, false);
+  assert.equal(P.normalizeConfig({ mode: 'qwen', model: '  ' }).ok, false);
+  assert.equal(P.normalizeConfig({ mode: 'deepseek', model: '' }).ok, true);
 });
 
 test('配置校验：地址去掉尾部斜杠', () => {
@@ -34,9 +39,10 @@ test('配置校验：地址去掉尾部斜杠', () => {
   assert.equal(r.config.baseUrl, 'https://api.x.com/v1');
 });
 
-test('配置校验：协议模式只能是 openai / qwen', () => {
+test('配置校验：协议模式只能是 openai / qwen / deepseek', () => {
   assert.equal(P.normalizeConfig({ mode: 'whisper' }).ok, false);
   assert.equal(P.normalizeConfig({ mode: 'qwen' }).config.mode, 'qwen');
+  assert.equal(P.normalizeConfig({ mode: 'deepseek' }).config.mode, 'deepseek');
 });
 
 test('配置校验：录音上限 5~300 秒', () => {

@@ -37,8 +37,11 @@ const DEFAULT_CONFIG = {
   enabledSkills: [],
   mcpServers: [],
   allowDelegation: false,
-  // 网页交互工具（web_interact）：默认关闭，且必须显式配置域名白名单才可用。
-  // 这是账号写操作能力（点击/受限 JS），fail-closed：开关没开或白名单为空一律拒绝。
+  // 网页交互工具（web_interact）：可在当前页面执行点击、输入与任意 JS（含 fetch / 读写存储）。
+  // 实际门控由 webInteractMode 决定：open（默认，保持用户已选择的「完全取消限制」行为，
+  // 不校验域名；TOOL_RISK 标为 safe，默认 ask 模式下免确认）/ allowlist（校验 webInteractDomains，
+  // 白名单为空时 fail-closed）。permissionMode='readonly' 时一律拒绝。
+  // webInteractEnabled 仅作旧配置兼容保留，不参与任何执行门控。
   webInteractEnabled: false,
   webInteractDomains: [],
   // 网页交互域名模式：open（保持既有行为，不校验域名）/ allowlist（必须命中白名单）。
@@ -1745,6 +1748,7 @@ function validateConfigPatch(patch, current) {
     next.webProvider = wp;
   }
   if ('allowDelegation' in patch) next.allowDelegation = !!patch.allowDelegation;
+  // 旧版兼容字段：允许读取旧配置，但不再参与 web_interact 的执行门控。
   if ('webInteractEnabled' in patch) next.webInteractEnabled = !!patch.webInteractEnabled;
   if ('webInteractMode' in patch) {
     const wm = String(patch.webInteractMode || '').trim();

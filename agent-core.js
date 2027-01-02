@@ -161,8 +161,8 @@ function getPublicConfig() {
     mcpServers: (Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [])
       .map((s) => ({ id: s.id, command: s.command, args: s.args, enabled: s.enabled !== false })),
     allowDelegation: !!cfg.allowDelegation,
-    // 网页交互：开关与域名白名单下发渲染层，供执行前二次校验（fail-closed）。
-    webInteractEnabled: !!cfg.webInteractEnabled,
+    // 网页交互：仅下发域名模式与白名单（allowlist 模式下做 fail-closed 校验）。
+    // webInteractEnabled 是旧版兼容字段，不参与执行门控，也不再下发给渲染层。
     webInteractDomains: Array.isArray(cfg.webInteractDomains) ? cfg.webInteractDomains : [],
     webInteractMode: cfg.webInteractMode === 'allowlist' ? 'allowlist' : 'open',
     permissionMode: cfg.permissionMode || 'ask',

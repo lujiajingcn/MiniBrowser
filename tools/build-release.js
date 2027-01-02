@@ -80,6 +80,26 @@ function step(n, total, title) {
   console.log('\n[' + n + '/' + total + '] ' + title);
 }
 
+/**
+ * 检查 package.json build.extraResources 里声明的可选原生资源是否存在。
+ * electron-builder（25.x）对不存在的 extraResources 源只打 warn 不中断构建，
+ * pdf-render.js 也会自动降级；因此这里不阻断打包，但把降级事实显式告知构建者，
+ * 避免产出「少带原生库、OCR 不可用」的包却没有任何醒目提示。
+ */
+function checkOptionalExtraResources() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const extras = (pkg.build && pkg.build.extraResources) || [];
+  const missing = extras
+    .map((r) => (typeof r === 'string' ? { from: r } : r))
+    .filter((r) => r.from && !fs.existsSync(path.join(ROOT, r.from)));
+  if (!missing.length) return;
+  console.warn('  ! 以下可选打包资源缺失，构建继续但相关能力将降级：');
+  for (const r of missing) console.warn('    - ' + r.from);
+  if (missing.some((r) => String(r.from).includes('@napi-rs'))) {
+    console.warn('    PDF 原生渲染 / OCR 加速不可用；执行 npm install 安装完整依赖后可恢复。');
+  }
+}
+
 /** 清理输出目录，避免上一次构建的产物（尤其已改过图标的 exe）混入本次结果。 */
 function cleanDir(dir) {
   if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
@@ -120,6 +140,7 @@ function syncDir(src, dst) {
 function main() {
   const total = 5;
   fs.mkdirSync(RELEASE, { recursive: true });
+  checkOptionalExtraResources();
   cleanDir(APP_OUT);
   cleanDir(PKG_OUT);
 

@@ -163,12 +163,9 @@
         "to": "icon.ico"
       },
       {
-        "from": "node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node",
-        "to": "napi-native/skia.win32-x64-msvc.node"
-      },
-      {
-        "from": "node_modules/@napi-rs/canvas-win32-x64-msvc/icudtl.dat",
-        "to": "napi-native/icudtl.dat"
+        "from": "node_modules/@napi-rs/canvas-win32-x64-msvc",
+        "to": "napi-native",
+        "filter": ["*.node", "icudtl.dat"]
       }
     ],
     "files": [

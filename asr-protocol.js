@@ -86,6 +86,13 @@ function normalizeConfig(patch, current) {
     if (raw && !safeHttpUrl(raw)) return { ok: false, error: '接口地址必须是 http(s) URL' };
     next.baseUrl = raw;
   }
+  // 先应用 mode，再按「更新后的模式」校验 model，避免同一次补丁里
+  // { mode: 'openai', model: '' } 借用旧模式 deepseek 绕过非空校验。
+  if ('mode' in p) {
+    const m = String(p.mode || '').trim();
+    if (MODES.indexOf(m) < 0) return { ok: false, error: '协议模式只能是 openai / qwen / deepseek' };
+    next.mode = m;
+  }
   if ('model' in p) {
     const m = String(p.model == null ? '' : p.model).trim();
     // DeepSeek 语音识别不需要模型名（接口只收 file 字段），其余模式必须有。
@@ -93,11 +100,6 @@ function normalizeConfig(patch, current) {
     next.model = m;
   }
   if ('inheritAgent' in p) next.inheritAgent = !!p.inheritAgent;
-  if ('mode' in p) {
-    const m = String(p.mode || '').trim();
-    if (MODES.indexOf(m) < 0) return { ok: false, error: '协议模式只能是 openai 或 qwen' };
-    next.mode = m;
-  }
   if (p.apiKey !== undefined && p.apiKey !== null) {
     next.apiKey = String(p.apiKey).trim();
   }
