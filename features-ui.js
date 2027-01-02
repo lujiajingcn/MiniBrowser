@@ -624,7 +624,9 @@
     refreshPageIfActive(tab);
   }
 
-  async function summarizePage() {
+  // 整页摘要：主进程按「页面 URL + 正文哈希」缓存结果，内容没变时直接读缓存、不调模型。
+  // force=true（「重新生成」）跳过缓存重新调模型并覆盖缓存。
+  async function summarizePage(force) {
     const tab = hostActiveTab();
     if (!tab || !tab.webview) return hostToast('没有可摘要的页面');
     const ps = pageState(tab);
@@ -641,22 +643,48 @@
         ps.summaryNote = '页面没有可摘要的正文';
         return;
       }
-      ps.summaryNote = '正在生成摘要…';
+      ps.summaryNote = force ? '正在重新生成摘要…' : '正在生成摘要…';
       refreshPageIfActive(tab);
-      const r = await API.summarizePage(text);
+      const r = await API.summarizePage({
+        url: tabUrl(tab),
+        title: tabTitle(tab),
+        text: String(text),
+        force: !!force
+      });
       if (ps.gen !== gen) return;
       if (!r || !r.ok) {
         ps.summaryNote = '摘要失败：' + ((r && r.error) || '未知错误');
         return;
       }
       ps.summary = r.summary || '';
-      ps.summaryNote = r.truncated ? '摘要完成（正文过长，已截断后送入模型）' : '摘要完成';
+      if (r.cached) ps.summaryNote = '摘要完成（来自缓存，未调用模型；点「重新生成」可强制刷新）';
+      else if (r.truncated) ps.summaryNote = '摘要完成（正文过长，已截断后送入模型）';
+      else ps.summaryNote = '摘要完成';
     } catch (e) {
       if (ps.gen === gen) ps.summaryNote = '摘要失败：' + errText(e);
     } finally {
       if (ps.gen === gen) ps.summarizing = false;
       refreshPageIfActive(tab);
     }
+  }
+
+  // 把当前页的整页摘要送进笔记面板：与选区右键「存为笔记」同一路径（createFrom），
+  // 由用户在笔记面板里确认内容后保存到 Notes/。
+  function saveSummaryAsNote() {
+    const tab = hostActiveTab();
+    if (!tab) return hostToast('没有可保存的页面');
+    const ps = pageState(tab);
+    if (!ps.summary || !ps.summary.trim()) return hostToast('还没有可保存的摘要');
+    const ui = window.__mbNotesUI;
+    if (!ui || typeof ui.createFrom !== 'function') return hostToast('笔记面板未就绪');
+    const url = tabUrl(tab);
+    const pageTitle = tabTitle(tab) || url || '当前页面';
+    ui.createFrom({
+      title: String(pageTitle + ' · 摘要').slice(0, 200),
+      content: '> 来源：' + (url || '当前页面') + '\n\n' + ps.summary.trim() + '\n',
+      source: { url: String(url || ''), title: String(pageTitle) }
+    });
+    hostToast('摘要已送进笔记面板，确认后保存');
   }
 
   // ------------------------------------------------------------ 稍后读
@@ -1109,7 +1137,9 @@
     reader: function () { toggleReader(); },
     translate: function () { translatePage(); },
     restoreText: function () { restorePageText(); },
-    summarize: function () { summarizePage(); },
+    summarize: function () { summarizePage(false); },
+    summarizeRegen: function () { summarizePage(true); },
+    summarizeToNote: function () { saveSummaryAsNote(); },
     readerOpt: function (ds, t) {
       const o = readerOpts();
       const key = ds.key;
@@ -1460,8 +1490,10 @@
         '<button class="mb-b primary" data-act="translate"' + (ps.translating || !sup.ok ? ' disabled' : '') + '>整页翻译</button>' +
         '<button class="mb-b" data-act="restoreText">还原原文</button>' +
         '<button class="mb-b" data-act="summarize"' + (ps.summarizing ? ' disabled' : '') + '>整页摘要</button>' +
+        (ps.summary ? '<button class="mb-b" data-act="summarizeRegen"' + (ps.summarizing ? ' disabled' : '') + '>重新生成</button>' : '') +
+        (ps.summary ? '<button class="mb-b" data-act="summarizeToNote">存为笔记</button>' : '') +
         '</div>' +
-        '<div class="mb-note">翻译与摘要复用侧边栏智能体的模型通道，需要先配置好模型；打印与导出 PDF 会先弹系统对话框。</div>' +
+        '<div class="mb-note">翻译与摘要复用侧边栏智能体的模型通道，需要先配置好模型；整页摘要按页面缓存，内容不变时不会重复调用模型；打印与导出 PDF 会先弹系统对话框。</div>' +
         (sup.ok ? '' : '<div class="mb-warn">' + esc(sup.reason + ' ' + TRANSLATE_SUPPORTED_HINT) + '</div>') +
         (ps.translateNote ? '<div class="mb-note">' + esc(ps.translateNote) + '</div>' : '') +
         (ps.summaryNote ? '<div class="mb-note">' + esc(ps.summaryNote) + '</div>' : '') +

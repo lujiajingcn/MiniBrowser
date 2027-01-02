@@ -749,11 +749,12 @@
     edit.appendChild(tagRow);
 
     const noteLabel = document.createElement('label');
-    noteLabel.textContent = '我的笔记';
+    // 批注收口到 Notes/：保存时会写进笔记面板「知识库批注」笔记本里的关联笔记
+    noteLabel.textContent = '我的笔记（保存为笔记 · 笔记本「知识库批注」）';
     edit.appendChild(noteLabel);
     const textarea = document.createElement('textarea');
     textarea.id = 'mb-kb-note';
-    textarea.placeholder = '写下你对这条内容的批注、总结或联想…';
+    textarea.placeholder = '写下你对这条内容的批注、总结或联想；保存后可在笔记面板的「知识库批注」笔记本里继续编辑…';
     textarea.value = currentEntry.note || '';
     textarea.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') saveCurrentMeta({});

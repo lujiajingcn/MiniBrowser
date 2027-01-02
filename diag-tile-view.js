@@ -163,7 +163,11 @@ app.whenReady().then(async function () {
   for (let i = 0; i < 60; i++) {
     await wait(250);
     const list = BrowserWindow.getAllWindows();
-    if (list.length) { win = list[0]; break; }
+    // 选加载了 index.html 的主窗口，避免抓到隐藏辅助窗口（例如 PDF 朗读等后台窗口）。
+    win = list.find(function (w) {
+      try { return String(w.webContents.getURL() || '').indexOf('index.html') >= 0; } catch (_) { return false; }
+    }) || null;
+    if (win) break;
   }
   if (!win) { finish({ fails: ['未创建主窗口'] }); return; }
   // 诊断窗口置顶，避免被用户自己的窗口遮挡后 rAF/输入事件被系统节流导致误报。

@@ -337,7 +337,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   translateBatch: (texts) => ipcRenderer.invoke('mb-translate-batch', texts),
 
   // ---- 整页摘要（当前页正文 → 摘要通道）----
-  summarizePage: (text) => ipcRenderer.invoke('mb-page-summarize', text),
+  // payload: { url, title, text, force }；同一 URL 且正文未变时主进程直接返回缓存摘要，
+  // force=true 跳过缓存强制重新生成。兼容旧调用：直接传字符串正文。
+  summarizePage: (payload) => ipcRenderer.invoke('mb-page-summarize', payload),
 
   // ---- 密码捕获候选：主进程暂存明文，渲染层只拿到 id / origin / 用户名 ----
   onPasswordCandidate: (cb) => {

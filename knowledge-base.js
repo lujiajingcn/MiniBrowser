@@ -47,6 +47,10 @@ const MAX_INDEX_CACHE_BYTES = 100 * 1024 * 1024;
 const MAX_TAGS = 20;
 const MAX_TAG_LEN = 32;
 const MAX_META_NOTE_LEN = 20000;
+// 知识库批注在 Notes/ 里的归属：每个条目对应一条关联笔记（kb-meta 只存 noteId 指向它）。
+// 该笔记本的笔记是条目的批注附件，不作为独立条目重复参与知识库聚合（笔记面板里仍可见）。
+const KB_NOTE_NOTEBOOK = '知识库批注';
+const KB_NOTE_TITLE_MAX = 60;
 const MAX_PREVIEW_LEN = 180;
 const MAX_QUERY_LEN = 200;
 const DEFAULT_LIMIT = 200;
@@ -143,11 +147,59 @@ function metaFilePath() {
 }
 
 function normalizeMetaEntry(raw) {
-  if (!raw || typeof raw !== 'object') return { tags: [], note: '' };
+  if (!raw || typeof raw !== 'object') return { tags: [], note: '', noteId: '' };
   return {
     tags: normalizeTags(raw.tags),
-    note: clampStr(raw.note, MAX_META_NOTE_LEN)
+    // note 为历史遗留字段（收口前直接存在 kb-meta 里的批注正文），保留读取兼容；
+    // noteId 指向 Notes/ 里的关联笔记，收口后批注正文只存在那里
+    note: clampStr(raw.note, MAX_META_NOTE_LEN),
+    noteId: NOTES.isSafeNoteId(raw.noteId) ? String(raw.noteId) : ''
   };
+}
+
+/** 条目关联笔记（Notes/）的正文；笔记不存在/读取失败返回 ''。 */
+function linkedNoteContent(noteId) {
+  if (!NOTES.isSafeNoteId(noteId)) return '';
+  let r;
+  try { r = NOTES.getNote(noteId); } catch (_) { r = null; }
+  if (!r || !r.ok || !r.note) return '';
+  return String(r.note.content || '');
+}
+
+/** 批注笔记的标题：稳定可辨认，方便在笔记面板里定位。 */
+function linkedNoteTitle(entry, id) {
+  const t = String((entry && entry.title) || id || '知识库条目').replace(/\s+/g, ' ').trim();
+  return ('批注 · ' + (t || '知识库条目')).slice(0, KB_NOTE_TITLE_MAX);
+}
+
+/**
+ * 把一条批注文本写入关联笔记（已有可用笔记按 id 更新，否则新建一条）。
+ * @returns {{ok:boolean, noteId?:string, error?:string}}
+ */
+function writeLinkedNote(noteId, entry, id, text, tags) {
+  const title = linkedNoteTitle(entry, id);
+  const source = {
+    url: (entry && entry.url) || '',
+    title: (entry && entry.title) || ''
+  };
+  if (noteId && NOTES.isSafeNoteId(noteId)) {
+    let cur = null;
+    try { cur = NOTES.getNote(noteId); } catch (_) { cur = null; }
+    if (cur && cur.ok && cur.note) {
+      const keepTags = Array.isArray(cur.note.tags) ? cur.note.tags : [];
+      const r = NOTES.saveNote({
+        id: noteId, title, content: text, notebook: KB_NOTE_NOTEBOOK, tags: keepTags, source
+      });
+      if (r && r.ok) return { ok: true, noteId };
+      // 关联笔记写失败（如文件损坏）时不丢批注：下面按新建处理
+    }
+  }
+  const r = NOTES.saveNote({
+    title, content: text, notebook: KB_NOTE_NOTEBOOK,
+    tags: Array.isArray(tags) ? tags : [], source
+  });
+  if (!r || !r.ok) return { ok: false, error: (r && r.error) || '写入笔记失败' };
+  return { ok: true, noteId: r.id };
 }
 
 function loadMeta() {
@@ -328,7 +380,10 @@ function buildEntries() {
   for (const ent of noteEntries) {
     if (!ent.isFile() || !/^\d{8}-\d{6}-[0-9a-f]{6}\.json$/i.test(ent.name)) continue;
     const e = entryFromNote(ent, path.join(getNotesDir(), ent.name));
-    if (e) entries.push(e);
+    if (!e) continue;
+    // 批注附件笔记属于某个知识条目的「我的笔记」，不重复作为独立条目出现在知识库
+    if (e.notebook === KB_NOTE_NOTEBOOK) continue;
+    entries.push(e);
   }
 
   for (const e of entries) attachChunks(e);
@@ -492,13 +547,38 @@ function metaFor(meta, entryOrId) {
   const isEntry = entryOrId && typeof entryOrId === 'object';
   const id = isEntry ? String(entryOrId.id || '') : String(entryOrId || '');
   const m = meta.entries[id];
-  const base = m ? { tags: m.tags || [], note: m.note || '' } : { tags: [], note: '' };
+  let tags = [];
+  let note = '';
+  let noteId = '';
+  if (m) {
+    tags = m.tags || [];
+    noteId = m.noteId || '';
+    if (noteId) {
+      // 关联笔记正文：同一个 meta 对象只读一次盘（列表/检索里 metaFor 会被多次调用）
+      let cacheMap = meta.__noteTexts;
+      if (!cacheMap) {
+        cacheMap = new Map();
+        Object.defineProperty(meta, '__noteTexts', { value: cacheMap, enumerable: false });
+      }
+      if (cacheMap.has(noteId)) {
+        note = cacheMap.get(noteId);
+      } else {
+        note = linkedNoteContent(noteId);
+        // 关联笔记被删/读不到时退回历史遗留 note 字段，旧批注不至于直接消失
+        if (!note && m.note) note = m.note;
+        cacheMap.set(noteId, note);
+      }
+    } else {
+      note = m.note || '';
+    }
+  }
+  const base = { tags, note, noteId };
   if (isEntry && Array.isArray(entryOrId.tags) && entryOrId.tags.length) {
-    const merged = base.tags.slice();
+    const merged = tags.slice();
     for (const t of entryOrId.tags) {
       if (!merged.some((x) => String(x).toLowerCase() === String(t).toLowerCase())) merged.push(t);
     }
-    return { tags: merged, note: base.note };
+    return { tags: merged, note, noteId };
   }
   return base;
 }
@@ -740,7 +820,10 @@ function getKnowledgeBaseEntry(id) {
   };
 }
 
-/** 设置某条目的标签与笔记（未提供的字段保持原值）。 */
+/**
+ * 设置某条目的标签与笔记（未提供的字段保持原值）。
+ * 批注正文不再存在 kb-meta：写入 Notes/ 里的关联笔记，kb-meta 只记 noteId。
+ */
 function setKnowledgeBaseMeta(payload) {
   const p = payload && typeof payload === 'object' ? payload : {};
   const id = String(p.id || '');
@@ -751,20 +834,36 @@ function setKnowledgeBaseMeta(payload) {
   } catch (e) {
     return { ok: false, error: (e && e.message) || String(e) };
   }
-  if (!idx.byId.has(id)) return { ok: false, error: '条目不存在' };
+  const entry = idx.byId.get(id);
+  if (!entry) return { ok: false, error: '条目不存在' };
 
   const meta = loadMeta();
   const prev = metaFor(meta, id);
+  const prevRaw = meta.entries[id] || { tags: [], note: '', noteId: '' };
+  const hasNoteField = Object.prototype.hasOwnProperty.call(p, 'note');
+  const nextTags = Object.prototype.hasOwnProperty.call(p, 'tags') ? normalizeTags(p.tags) : prev.tags;
+
+  let nextNote = prev.note;
+  let nextNoteId = prev.noteId || '';
+  if (hasNoteField) {
+    nextNote = clampStr(p.note, MAX_META_NOTE_LEN);
+    if (nextNote.trim() || nextNoteId) {
+      const w = writeLinkedNote(nextNoteId, entry, id, nextNote, nextTags);
+      if (!w.ok) return { ok: false, error: '保存批注到笔记失败：' + ((w && w.error) || '未知错误') };
+      nextNoteId = w.noteId;
+    }
+  }
+
   const next = {
-    tags: Object.prototype.hasOwnProperty.call(p, 'tags') ? normalizeTags(p.tags) : prev.tags,
-    note: Object.prototype.hasOwnProperty.call(p, 'note')
-      ? clampStr(p.note, MAX_META_NOTE_LEN)
-      : prev.note
+    tags: nextTags,
+    // 只改标签且该条目还有未迁移的历史批注时，保留旧 note 字段不丢数据
+    note: (!nextNoteId && prevRaw.note && !hasNoteField) ? prevRaw.note : '',
+    noteId: nextNoteId
   };
   meta.entries[id] = next;
   const saved = saveMeta(meta);
   if (!saved.ok) return saved;
-  return { ok: true, id, tags: next.tags, note: next.note };
+  return { ok: true, id, tags: next.tags, note: nextNote, noteId: next.noteId };
 }
 
 // ---------------- 智能体（RAG）调用封装 ----------------
@@ -1079,7 +1178,16 @@ async function deleteKnowledgeBaseEntries(payload) {
   if (deleted.length) {
     const meta = loadMeta();
     for (const id of deleted) {
-      if (meta.entries[id]) delete meta.entries[id];
+      const m = meta.entries[id];
+      if (!m) continue;
+      // 条目的批注已收口为 Notes/ 关联笔记：条目删除时一并移入回收站（尽力而为，失败不影响删除结果）
+      if (m.noteId && NOTES.isSafeNoteId(m.noteId) && shell && typeof shell.trashItem === 'function') {
+        try {
+          const nf = path.join(path.resolve(getNotesDir()), m.noteId + '.json');
+          if (fs.existsSync(nf)) await shell.trashItem(nf);
+        } catch (_) { /* ignore */ }
+      }
+      delete meta.entries[id];
     }
     saveMeta(meta);
     const fresh = getEntries(true);
@@ -1323,7 +1431,18 @@ function importBackupData(obj) {
     }
     const tags = normalizeTags(e.tags);
     const note = clampStr(e.note, MAX_META_NOTE_LEN);
-    if (tags.length || note) meta.entries['clip:' + name] = { tags, note };
+    let noteId = '';
+    if (note.trim()) {
+      const w = writeLinkedNote('', { url, title }, 'clip:' + name, note, []);
+      if (w.ok) noteId = w.noteId;
+    }
+    if (tags.length || noteId || note) {
+      meta.entries['clip:' + name] = {
+        tags,
+        note: noteId ? '' : note,   // 笔记写入失败时退回历史字段，不丢导入的批注
+        noteId
+      };
+    }
     imported += 1;
   }
   if (imported) {
@@ -1373,7 +1492,56 @@ async function importKnowledgeBaseBackup(win) {
   return importBackupData(obj);
 }
 
+/**
+ * 一次性迁移：把历史 kb-meta 里直接存的批注正文（note）转存为 Notes/ 关联笔记（noteId）。
+ * - 只处理 note 非空且没有可用关联笔记的条目；幂等，可重复执行；
+ * - 任一条目写入失败保留其旧 note 不动（读取时仍能显示，下次启动再试）；
+ * - 有迁移发生时先把 meta.json 备份为 meta.json.bak 再原子写回。
+ */
+function migrateLegacyMetaNotes() {
+  const meta = loadMeta();
+  const ids = Object.keys(meta.entries).filter((id) => {
+    const m = meta.entries[id];
+    if (!m || !m.note || !String(m.note).trim()) return false;
+    if (m.noteId) return !linkedNoteContent(m.noteId); // 已有可用关联笔记 → 只需清旧字段
+    return true;
+  });
+  if (!ids.length) return { ok: true, moved: 0, failed: 0 };
+  let idx;
+  try { idx = getEntries(false); } catch (_) { idx = { byId: new Map() }; }
+  let moved = 0;
+  let failed = 0;
+  for (const id of ids) {
+    const m = meta.entries[id];
+    const entry = idx.byId.get(id) || null;
+    if (!m.noteId) {
+      const w = writeLinkedNote('', entry, id, m.note, m.tags || []);
+      if (!w.ok) { failed += 1; continue; }
+      m.noteId = w.noteId;
+    }
+    m.note = '';
+    moved += 1;
+  }
+  if (moved) {
+    try {
+      const f = metaFilePath();
+      if (fs.existsSync(f)) fs.copyFileSync(f, f + '.bak');
+    } catch (_) { /* ignore */ }
+    const saved = saveMeta(meta);
+    if (!saved.ok) return { ok: false, error: saved.error, moved, failed };
+  }
+  return { ok: true, moved, failed };
+}
+
 function setupKnowledgeBase() {
+  // 历史批注收口到 Notes/：启动时迁移一次（幂等；失败保留旧字段，下次启动再试）
+  try {
+    const mig = migrateLegacyMetaNotes();
+    if (mig && mig.moved) console.log('[kb] 已把 ' + mig.moved + ' 条知识库批注迁移为 Notes 关联笔记');
+    if (mig && !mig.ok) console.error('[kb] 批注迁移写回失败：' + (mig.error || '未知错误'));
+  } catch (e) {
+    console.error('[kb] 批注迁移异常：' + ((e && e.message) || e));
+  }
   ipcMain.handle('mb-kb-list', (_e, params) => listKnowledgeBase(params));
   ipcMain.handle('mb-kb-get', (_e, id) => getKnowledgeBaseEntry(id));
   ipcMain.handle('mb-kb-set-meta', (_e, payload) => setKnowledgeBaseMeta(payload));
@@ -1395,10 +1563,12 @@ module.exports = {
   getAnnotationsDir,
   getNotesDir,
   normalizeTags,
+  KB_NOTE_NOTEBOOK,
   buildEntries,
   listKnowledgeBase,
   getKnowledgeBaseEntry,
   setKnowledgeBaseMeta,
+  migrateLegacyMetaNotes,
   refreshKnowledgeBase,
   revealKnowledgeBaseDir,
   agentSearch,

@@ -200,10 +200,20 @@ const { setupPasswordStore } = require('./password-store');
 const { setupUserscript } = require('./userscript');
 const { setupVideoExtra } = require('./video-extra');
 const { setupPageTranslate } = require('./page-translate');
+const PAGE_SUMMARY = require('./page-summary-cache');
 
 // 无痕窗口用的内存分区：不带 persist: 前缀 => 不落盘，关闭即销毁。
 // 渲染层通过 preload 的 isIncognito() 给 <webview> 设同名 partition。
 const INCOGNITO_PARTITION = 'mb-incognito';
+
+/**
+ * 整页摘要缓存的落盘目录：userData/PageSummary（按 URL 哈希分文件，属于可重建数据，
+ * 不进入自动备份与 WebDAV 同步）。MB_PAGE_SUMMARY_DIR 环境变量可覆盖（诊断/测试用）。
+ */
+function pageSummaryDir() {
+  if (process.env.MB_PAGE_SUMMARY_DIR) return path.resolve(process.env.MB_PAGE_SUMMARY_DIR);
+  return path.join(app.getPath('userData'), 'PageSummary');
+}
 
 /**
  * ---------- 独立的用户数据目录 ----------
@@ -705,16 +715,40 @@ app.whenReady().then(() => {
   setupPageTranslate();
 
   // 整页摘要：复用智能体的摘要通道（不入会话历史、不带工具）。
+  // 结果按「页面 URL + 正文哈希」缓存在 userData/PageSummary：同一页面内容不变时
+  // 再次点摘要直接读缓存、不调模型；正文变了缓存视为过期自动重算；force=true 强制重算。
   // 页面正文可能极长，超过上限时截断并如实告知渲染层，不假装读完了全文。
-  ipcMain.handle('mb-page-summarize', async (_e, text) => {
-    const src = String(text || '').trim();
+  ipcMain.handle('mb-page-summarize', async (_e, payload) => {
+    const p = typeof payload === 'string' ? { text: payload }
+      : (payload && typeof payload === 'object' ? payload : {});
+    const src = String(p.text || '').trim();
     if (!src) return { ok: false, error: '页面没有可摘要的正文' };
+    const url = PAGE_SUMMARY.normalizePageUrl(p.url || '');
+    const hash = PAGE_SUMMARY.textHash(src);
+    const cacheDir = pageSummaryDir();
+    if (url && !p.force) {
+      const hit = PAGE_SUMMARY.load(cacheDir, url, hash);
+      if (hit.ok && hit.record) {
+        return {
+          ok: true,
+          summary: hit.record.summary,
+          truncated: !!hit.record.truncated,
+          cached: true,
+          updatedAt: hit.record.updatedAt || ''
+        };
+      }
+    }
     const MAX = 12000;
     const clipped = src.length > MAX ? src.slice(0, MAX) + '\n\n（正文过长，已截断）' : src;
     try {
       const out = await require('./agent-core').summarizeBookText(clipped, 'block');
       if (!out) return { ok: false, error: '模型没有返回内容' };
-      return { ok: true, summary: out, truncated: src.length > MAX };
+      const truncated = src.length > MAX;
+      if (url) {
+        // 缓存写入失败不影响本次返回：降级为「本次正常生成、下次仍会重算」。
+        try { PAGE_SUMMARY.save(cacheDir, url, { title: p.title, textHash: hash, summary: out, truncated }); } catch (_) { /* ignore */ }
+      }
+      return { ok: true, summary: out, truncated, cached: false };
     } catch (e) {
       return { ok: false, error: (e && e.message) || String(e) };
     }

@@ -148,6 +148,28 @@ app.whenReady().then(async () => {
       "(document.getElementById('mb-kb-edit-status')||{}).textContent||''");
     check('详情区显示保存状态', /保存/.test(String(status)), String(status));
 
+    // 批注收口到 Notes/：保存后应在 Notes 目录生成一条「知识库批注」笔记本的关联笔记，
+    // 且 kb-meta 不再存批注正文
+    let noted = 0;
+    try {
+      for (const n of fs.readdirSync(process.env.MB_NOTES_DIR)) {
+        if (!/^\d{8}-\d{6}-[0-9a-f]{6}\.json$/.test(n)) continue;
+        try {
+          const obj = JSON.parse(fs.readFileSync(path.join(process.env.MB_NOTES_DIR, n), 'utf8'));
+          if (obj.notebook === '知识库批注' && obj.content === '我的测试笔记') noted += 1;
+        } catch (_) { /* ignore */ }
+      }
+    } catch (_) { /* ignore */ }
+    let metaNoteLeft = 0;
+    try {
+      const metaObj = JSON.parse(fs.readFileSync(path.join(KB, 'meta.json'), 'utf8'));
+      for (const m of Object.values(metaObj.entries || {})) {
+        if (m && m.note) metaNoteLeft += 1;
+      }
+    } catch (_) { /* ignore */ }
+    check('批注收口到 Notes/：生成「知识库批注」关联笔记且 kb-meta 不存正文',
+      noted === 1 && metaNoteLeft === 0, 'noted=' + noted + ' metaNoteLeft=' + metaNoteLeft);
+
     // 打开来源：走应用内新标签（mbAgentHost.openTab），而不是系统浏览器
     await win.webContents.executeJavaScript(
       "(function(){window.__kbOpened='';window.mbAgentHost={openTab:function(u){window.__kbOpened=u;return {action:'new',url:u};}};" +

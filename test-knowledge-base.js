@@ -522,6 +522,91 @@ test('笔记作为第三来源进入知识库：检索、类型过滤、标签�
   assert.equal(K.listKnowledgeBase({}).counts.note, 0);
 });
 
+// ---------- 批注收口到 Notes/ ----------
+test('批注写入 Notes 关联笔记，kb-meta 不再存批注正文', () => {
+  const N = require('./notes.js');
+  const id = 'clip:20260102-000000-0-RAG notes.json';
+  const countNotes = () => fs.readdirSync(NOTES).filter((n) => /^\d{8}-\d{6}-[0-9a-f]{6}\.json$/.test(n)).length;
+  const notesBefore = countNotes();
+  const res = K.setKnowledgeBaseMeta({ id, tags: ['批注'], note: '批注收口测试：关联笔记正文' });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.note, '批注收口测试：关联笔记正文');
+  assert.match(String(res.noteId), /^\d{8}-\d{6}-[0-9a-f]{6}$/);
+  const notesAfter = countNotes();
+  assert.ok(notesAfter === notesBefore || notesAfter === notesBefore + 1, '应在 Notes/ 新建关联笔记');
+  const meta = K._internal.loadMeta();
+  assert.equal(meta.entries[id].note, '', 'kb-meta 不再保存批注正文');
+  assert.equal(meta.entries[id].noteId, res.noteId);
+  const noteFile = path.join(NOTES, res.noteId + '.json');
+  assert.equal(fs.existsSync(noteFile), true);
+  const noteObj = JSON.parse(fs.readFileSync(noteFile, 'utf8'));
+  assert.equal(noteObj.notebook, K.KB_NOTE_NOTEBOOK);
+  assert.equal(noteObj.notebook, '知识库批注');
+  assert.equal(noteObj.content, '批注收口测试：关联笔记正文');
+  assert.ok(noteObj.title.startsWith('批注 · '), noteObj.title);
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.note, '批注收口测试：关联笔记正文');
+  // 批注附件不重复作为独立条目出现在知识库
+  assert.equal(K.listKnowledgeBase({}).counts.note, 0);
+  // 批注内容可被检索到（通过条目笔记参与打分）
+  assert.ok(K.listKnowledgeBase({ query: '批注收口测试' }).matched >= 1);
+
+  // 更新批注：复用同一条关联笔记，不新增文件
+  const res2 = K.setKnowledgeBaseMeta({ id, note: '批注第二版' });
+  assert.equal(res2.ok, true, res2.error);
+  assert.equal(res2.noteId, res.noteId);
+  assert.equal(countNotes(), notesAfter);
+  assert.equal(JSON.parse(fs.readFileSync(noteFile, 'utf8')).content, '批注第二版');
+
+  // 只改标签：批注保持原值
+  const res3 = K.setKnowledgeBaseMeta({ id, tags: ['批注', '档案'] });
+  assert.equal(res3.ok, true, res3.error);
+  assert.equal(res3.note, '批注第二版');
+  assert.equal(res3.noteId, res.noteId);
+
+  // 清空批注：关联笔记正文清空，读回为空
+  const res4 = K.setKnowledgeBaseMeta({ id, note: '' });
+  assert.equal(res4.ok, true, res4.error);
+  assert.equal(res4.note, '');
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.note, '');
+  assert.equal(JSON.parse(fs.readFileSync(noteFile, 'utf8')).content, '');
+  void N;
+});
+
+test('历史 kb-meta.note 迁移为 Notes 关联笔记，保留 .bak 且幂等', () => {
+  const N = require('./notes.js');
+  const id = 'clip:20260102-000000-0-RAG notes.json';
+  const metaFile = path.join(KB, 'meta.json');
+  const countNotes = () => fs.readdirSync(NOTES).filter((n) => /^\d{8}-\d{6}-[0-9a-f]{6}\.json$/.test(n)).length;
+  // 手工构造旧结构：批注正文直接存在 kb-meta，没有 noteId
+  const disk = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  disk.entries[id] = { tags: ['旧标签'], note: '历史批注正文' };
+  fs.writeFileSync(metaFile, JSON.stringify(disk, null, 2));
+  const before = countNotes();
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.note, '历史批注正文', '迁移前仍能读到历史批注');
+
+  const m = K.migrateLegacyMetaNotes();
+  assert.equal(m.ok, true, m.error);
+  assert.ok(m.moved >= 1, JSON.stringify(m));
+  assert.equal(countNotes(), before + 1, '迁移应新建关联笔记');
+  const after = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  assert.equal(after.entries[id].note, '', '迁移后旧字段清空');
+  assert.match(String(after.entries[id].noteId), /^\d{8}-\d{6}-[0-9a-f]{6}$/);
+  assert.ok(fs.existsSync(metaFile + '.bak'), '迁移前应保留 meta.json.bak');
+  assert.equal(K.getKnowledgeBaseEntry(id).entry.note, '历史批注正文', '迁移后仍读到同一批注');
+  assert.deepEqual(K._internal.loadMeta().entries[id].tags, ['旧标签']);
+  const note = N.getNote(after.entries[id].noteId);
+  assert.equal(note.ok, true);
+  assert.equal(note.note.content, '历史批注正文');
+  assert.equal(note.note.notebook, '知识库批注');
+  assert.ok(note.note.title.startsWith('批注 · '));
+
+  // 幂等：再次迁移无动作、不新增文件
+  const again = K.migrateLegacyMetaNotes();
+  assert.equal(again.ok, true);
+  assert.equal(again.moved, 0);
+  assert.equal(countNotes(), before + 1);
+});
+
 (async () => {
   for (const t of asyncTests) {
     try {

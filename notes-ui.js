@@ -236,6 +236,8 @@
       body.appendChild(empty);
       return;
     }
+    // 请求期间可能已经进入编辑态（如 createFrom 打开新笔记草稿）：不能用列表覆盖编辑器。
+    if (current) return;
     notes = Array.isArray(r.notes) ? r.notes : [];
     notebooks = Array.isArray(r.notebooks) ? r.notebooks : [];
     tags = Array.isArray(r.tags) ? r.tags : [];

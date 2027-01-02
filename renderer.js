@@ -206,8 +206,11 @@ let activeTabId = null;
 let closedTabs = []; // 最近关闭的标签（用于 Ctrl+Shift+T 恢复）
 // 并排显示（内容区平铺）状态：tileMode 表示当前处于平铺视图；tileWeights 是各列宽度权重（和为 1）。
 // 进入/退出并排都只替换浏览器内容区，不改变窗口大小、不最大化/还原窗口。
+// tileSet 为 null 表示平铺全部标签（默认，工具栏按钮左键）；为 Set<tabId> 表示只平铺勾选的标签
+// （按钮右键弹出选择浮层，≥2 个才能开始）。并排中新建的标签会自动加入集合并成为一列。
 let tileMode = false;
 let tileWeights = [];
+let tileSet = null;
 let tileDragState = null;
 let tileTransitioning = false; // 进出平铺时正在异步采集各页滚动位置，期间忽略重复切换
 const TILE_DIVIDER_WIDTH = 8;
@@ -466,8 +469,12 @@ function createTab(url, setActive = true, options = {}) {
   if (deboldEnabled) applyPageDebold(webview, true);
   if (grayscaleEnabled) applyPageGrayscale(webview, true);
   renderTabElement(tab);
-  // 并排视图期间新建的标签（含智能体 open_tab / 页面 window.open）也立刻成为一列。
-  if (tileMode) addTilePaneForTab(tab);
+  // 并排视图期间新建的标签（含智能体 open_tab / 页面 window.open）也立刻成为一列；
+  // 子集并排时同步加入选中集合（用户可在选择浮层里移除）。
+  if (tileMode) {
+    if (tileSet) tileSet.add(id);
+    addTilePaneForTab(tab);
+  }
   if (setActive) setActiveTab(id);
   else {
     updateTilePane(tab);
@@ -848,9 +855,10 @@ function updateTileButtonState() {
   tileBtn.setAttribute('aria-pressed', tileMode ? 'true' : 'false');
   tileBtn.setAttribute('aria-label', tileMode ? '退出并排显示' : '并排显示所有标签页');
   tileBtn.title = tileMode
-    ? '退出并排显示'
-    : '并排显示所有标签页（拖动分隔线调整宽度）';
+    ? '退出并排显示（右下角箭头：管理并排列）'
+    : '并排显示所有标签页（拖动分隔线调整宽度；右下角箭头：选择要并排的标签页）';
   // 并排中只切换图标（三栏图标 ↔ 退出并排图标），不给按钮加高亮选中底色。
+  // 右下角箭头里的 svg 不带 class 且排在主图标之后，这里的 querySelector 命中的永远是主图标。
   const use = tileBtn.querySelector('use');
   if (use) use.setAttribute('href', tileMode ? '#i-tile-exit' : '#i-tiles');
 }
@@ -1108,13 +1116,49 @@ function removeTilePaneForTab(tabId) {
   tileWeights = SplitViewCore.removePaneWeight(tileWeights, paneIndex);
   reindexTileDividers();
   applyTileWeights();
+  // 子集并排：同步选中集合；一列都不剩（平铺的标签都被关完）时自动退出并排。
+  // exitTileMode 内部有 isConnected 防护，不会把刚移除的 webview 塞回普通容器。
+  if (tileSet) tileSet.delete(Number(tabId));
+  if (!tileView.querySelector('.tile-pane')) exitTileMode();
 }
 
 /**
  * 在搬移 webview 之前异步采集所有标签页的滚动位置。
- * webview 换父节点时 Chromium 会把 guest 的滚动位置重置为 0（页面 DOM/变量不丢），
- * 重新挂载后再把滚动位置恢复，用户看到的就是页面原地保持不动。
+ * webview 换父节点时 Chromium 会重置 guest 的滚动位置（页面 DOM 不丢、不重载，
+ * 但元素上临时打的 data 标记会丢），所以采集时记录「结构路径 + id」而不是标记：
+ * 很多站点的滚动发生在内部容器（overflow 容器）而不是 window 上，window.scrollY 恒为 0，
+ * 只记 window 会漏掉这类页面——内部容器也一并记录，恢复时按路径重新查找元素写回。
  */
+const TILE_SCROLL_CAPTURE_JS = '(function(){' +
+  'function cssPath(el){' +
+  'var parts=[];var node=el;' +
+  'while(node&&node.nodeType===1&&node!==document.documentElement){' +
+  'var sel=String(node.nodeName).toLowerCase();' +
+  'var parent=node.parentNode;' +
+  'if(parent&&parent.children){' +
+  'var idx=Array.prototype.indexOf.call(parent.children,node)+1;' +
+  'sel+=":nth-child("+idx+")";' +
+  '}' +
+  'parts.unshift(sel);node=parent;' +
+  '}' +
+  'return parts.join(">");' +
+  '}' +
+  'try{' +
+  'var win={x:Math.round(window.scrollX||0),y:Math.round(window.scrollY||0)};' +
+  'var els=[];' +
+  'var all=document.querySelectorAll("*");' +
+  'for(var i=0;i<all.length&&els.length<32;i++){' +
+  'var el=all[i];' +
+  'if(!el||el===document.documentElement||el===document.body)continue;' +
+  'var sx=el.scrollLeft||0,sy=el.scrollTop||0;' +
+  'if(sx<=0&&sy<=0)continue;' +
+  'if(el.scrollHeight<=el.clientHeight+1&&el.scrollWidth<=el.clientWidth+1)continue;' +
+  'els.push({id:el.id?String(el.id).slice(0,120):"",path:cssPath(el),x:Math.round(sx),y:Math.round(sy)});' +
+  '}' +
+  'return{win:win,els:els};' +
+  '}catch(_){return{win:{x:0,y:0},els:[]};}' +
+  '})()';
+
 async function captureTileScrolls() {
   const saved = new Map();
   await Promise.all(tabs.map(async (tab) => {
@@ -1124,12 +1168,17 @@ async function captureTileScrolls() {
       // 单个页面卡顿/正在导航时 executeJavaScript 可能长时间不返回，
       // 最多等 300ms 就放弃该页，不能让进出平铺被某一个 guest 卡死。
       const pos = await Promise.race([
-        tab.webview.executeJavaScript(
-          '({ x: Math.round(window.scrollX || 0), y: Math.round(window.scrollY || 0) })'
-        ),
+        tab.webview.executeJavaScript(TILE_SCROLL_CAPTURE_JS),
         new Promise((resolve) => { timer = setTimeout(() => resolve(null), 300); })
       ]);
-      if (pos && (pos.x || pos.y)) saved.set(tab.id, { x: Math.round(pos.x), y: Math.round(pos.y) });
+      const hasWin = pos && pos.win && (pos.win.x || pos.win.y);
+      const hasEls = pos && Array.isArray(pos.els) && pos.els.length > 0;
+      if (hasWin || hasEls) {
+        saved.set(tab.id, {
+          win: pos.win || { x: 0, y: 0 },
+          els: hasEls ? pos.els : []
+        });
+      }
     } catch (_) {
       /* 页面尚未就绪或正在导航：没有可恢复的滚动位置 */
     } finally {
@@ -1139,31 +1188,67 @@ async function captureTileScrolls() {
   return saved;
 }
 
-/** 等新布局（列宽 / 最大化 / 普通容器）生效后，把搬移前记下的滚动位置写回各页。 */
+/**
+ * 等新布局（列宽 / 最大化 / 普通容器）生效后，把搬移前记下的滚动位置写回各页。
+ * Chromium 重置 guest 滚动的时机并不固定（重建合成器视图、延迟布局都可能推迟它），
+ * 双 rAF 只写回两次会被「来得更晚的重置」覆盖——所以除前两次 rAF 外，
+ * 再按 150/400/800/1300ms 节奏补写几轮（幂等的 scrollTo，重置多少次就盖回来多少次）。
+ * 内部容器按「id 优先、结构路径兜底」重新查找（换父后元素上的临时标记会丢，不能靠标记）。
+ */
 function restoreTileScrolls(saved, expectedTileMode) {
   if (!saved || !saved.size) return;
-  const apply = () => {
-    if (tileMode !== expectedTileMode) return;
-    saved.forEach((pos, id) => {
-      const tab = tabs.find((t) => t.id === id);
-      if (!tab || !tab.webview) return;
-      try {
-        const p = tab.webview.executeJavaScript(
-          'window.scrollTo(' + Math.round(pos.x) + ',' + Math.round(pos.y) + ');'
-        );
-        if (p && typeof p.catch === 'function') p.catch(() => {});
-      } catch (_) {
-        /* ignore */
-      }
-    });
+  const buildJs = (pos) => {
+    let js = '(function(){try{';
+    js += 'window.scrollTo(' + Math.round(pos.win.x) + ',' + Math.round(pos.win.y) + ');';
+    if (pos.els && pos.els.length) {
+      js += 'var ents=' + JSON.stringify(pos.els) + ';';
+      js += 'for(var k=0;k<ents.length;k++){';
+      js += 'var el=ents[k].id?document.getElementById(ents[k].id):null;';
+      js += 'if(!el){try{el=document.querySelector(ents[k].path);}catch(_){el=null;}}';
+      js += 'if(el){try{el.scrollLeft=ents[k].x;el.scrollTop=ents[k].y;}catch(_){}}';
+      js += '}';
+    }
+    js += '}catch(_){}})()';
+    return js;
   };
-  requestAnimationFrame(() => {
-    apply();
-    requestAnimationFrame(apply);
-  });
+  const runAt = (delay, viaRaf) => {
+    const fire = () => {
+      if (tileMode !== expectedTileMode) return;
+      saved.forEach((pos, id) => {
+        const tab = tabs.find((t) => t.id === id);
+        if (!tab || !tab.webview) return;
+        try {
+          const p = tab.webview.executeJavaScript(buildJs(pos));
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) {
+          /* ignore */
+        }
+      });
+    };
+    if (viaRaf) requestAnimationFrame(fire);
+    else setTimeout(fire, delay);
+  };
+  runAt(0, true);
+  runAt(0, true);
+  runAt(150, false);
+  runAt(400, false);
+  runAt(800, false);
+  runAt(1300, false);
 }
 
-async function enterTileMode() {
+/**
+ * 平铺视图要显示的标签列表：有选中集合（≥2 个有效标签）时取集合，否则全部标签。
+ * 集合里已关闭/失效的 id 会被过滤；过滤后不足 2 个时回落为全部，避免出现单列「并排」。
+ */
+function tileTabList() {
+  if (tileSet && tileSet.size >= 2) {
+    const list = tabs.filter((t) => tileSet.has(t.id));
+    if (list.length >= 2) return list;
+  }
+  return tabs.slice();
+}
+
+async function enterTileMode(selection) {
   if (tileMode || tileTransitioning || !tileView) return;
   if (!tabs.length) createTab(homeUrl());
   endTileDrag();
@@ -1172,6 +1257,15 @@ async function enterTileMode() {
   if (typeof closeBookmarksPopover === 'function') closeBookmarksPopover();
   if (typeof closePanelsOnOutsideClick === 'function') closePanelsOnOutsideClick();
   if (findBar && !findBar.classList.contains('hidden') && typeof closeFindBar === 'function') closeFindBar();
+
+  // 记录本次平铺的标签集合：外部传入选择（Set/Array，≥2 个有效 id）时只平铺这些，否则全部。
+  if (selection) {
+    const ids = Array.from(selection).filter((id) => tabs.some((t) => t.id === id));
+    tileSet = ids.length >= 2 ? new Set(ids) : null;
+  } else {
+    tileSet = null;
+  }
+  const list = tileTabList();
 
   tileTransitioning = true;
   let savedScrolls = new Map();
@@ -1187,8 +1281,8 @@ async function enterTileMode() {
   // 避免 webview 经历额外的 display:none；滚动位置由 restoreTileScrolls 写回。
   tileView.classList.add('tile-visible');
   tileView.innerHTML = '';
-  tileWeights = SplitViewCore.equalWeights(tabs.length);
-  tabs.forEach((tab, i) => {
+  tileWeights = SplitViewCore.equalWeights(list.length);
+  list.forEach((tab, i) => {
     if (i > 0) tileView.appendChild(createTileDivider(i - 1));
     const pane = createTilePane(tab);
     tileView.appendChild(pane);
@@ -1197,7 +1291,7 @@ async function enterTileMode() {
   applyTileWeights();
   document.body.classList.add('tile-mode');
   updateTileButtonState();
-  tabs.forEach(updateTilePane);
+  list.forEach(updateTilePane);
   updateTilePanesActiveState();
   restoreTileScrolls(savedScrolls, true);
 }
@@ -1216,16 +1310,19 @@ async function exitTileMode() {
   if (!tileMode) return;
 
   tileMode = false;
+  tileSet = null;
   const active = tabs.find((t) => t.id === activeTabId) || tabs[tabs.length - 1] || null;
   // 退出顺序与进入相反：先恢复普通浏览区（此时平铺覆盖层仍显示着，避免列内 webview 被隐藏），
   // 标记活动标签后优先把活动 webview 放回可见的普通容器，最后撤掉覆盖层并清空列。
+  // isConnected 防护：子集并排中关掉最后一列时会从这里自动退出，此时被关标签的
+  // webview 已从 DOM 移除（parentNode 为 null），不能再被 appendChild 塞回普通容器。
   document.body.classList.remove('tile-mode', 'tile-resizing');
   if (active) setActiveTab(active.id);
-  if (active && active.webview && active.webview.parentNode !== container) {
+  if (active && active.webview && active.webview.isConnected && active.webview.parentNode !== container) {
     try { container.appendChild(active.webview); } catch (_) { /* ignore */ }
   }
   tabs.forEach((tab) => {
-    if (tab.webview && tab.webview.parentNode !== container) {
+    if (tab.webview && tab.webview.isConnected && tab.webview.parentNode !== container) {
       try { container.appendChild(tab.webview); } catch (_) { /* ignore */ }
     }
   });
@@ -1243,11 +1340,270 @@ function toggleTileMode() {
   else enterTileMode();
 }
 
+// ---------- 并排按钮右下角的「选择标签页」箭头 ----------
+// 按钮主体左键 = 并排全部；右下角箭头 = 只弹「选择并排标签页」浮层，绝不进并排。
+// 纯 JS 注入 + 内联样式（不碰 index.html/styles.css），chevron 复用现有 #i-chevron-down 图标。
+// 箭头在 tileBtn 内，而 tileBtn 已注册为浮层 trigger：浮层开启时点箭头不算「外部点击」，
+// mbFloatPanels 不会替我们收起，所以这里自己 toggle 开/关。
+// 注意：本段必须位于下方 if (tileBtn) 绑定块之前——TILE_ARROW_ID 是 const，
+// 绑定块里的 ensureTilePickerArrow() 调用若先于声明执行会撞 TDZ。
+const TILE_ARROW_ID = 'mb-tile-picker-arrow';
+function ensureTilePickerArrow() {
+  if (!tileBtn) return null;
+  let arrow = document.getElementById(TILE_ARROW_ID);
+  if (arrow && arrow.parentNode === tileBtn) return arrow;
+  if (arrow && arrow.parentNode) arrow.parentNode.removeChild(arrow);
+  // 按钮本身是静态定位，箭头要绝对定位在右下角；内联设置避免动 styles.css。
+  tileBtn.style.position = 'relative';
+  arrow = document.createElement('span');
+  arrow.id = TILE_ARROW_ID;
+  arrow.setAttribute('role', 'button');
+  arrow.setAttribute('aria-label', '选择并排标签页');
+  arrow.title = '选择并排标签页（勾选 ≥2 个可只并排所选）';
+  arrow.style.cssText =
+    'position:absolute;right:1px;bottom:1px;width:13px;height:13px;' +
+    'display:flex;align-items:center;justify-content:center;border-radius:4px;' +
+    'cursor:pointer;color:var(--toolbar-fg,#5f6b7a);opacity:.75;';
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  svg.style.cssText = 'width:10px;height:10px;pointer-events:none;display:block;';
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#i-chevron-down');
+  svg.appendChild(use);
+  arrow.appendChild(svg);
+  arrow.addEventListener('mouseenter', () => {
+    arrow.style.opacity = '1';
+    arrow.style.background = 'var(--toolbar-hover,rgba(0,0,0,.08))';
+  });
+  arrow.addEventListener('mouseleave', () => {
+    arrow.style.opacity = '.75';
+    arrow.style.background = 'transparent';
+  });
+  arrow.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation(); // 别让事件冒到按钮主体触发「并排全部」
+    if (tilePickerEl && tilePickerEl.style.display !== 'none') closeTilePicker();
+    else openTilePicker();
+  });
+  tileBtn.appendChild(arrow);
+  return arrow;
+}
+
 if (tileBtn) {
+  ensureTilePickerArrow();
+  updateTileButtonState(); // 启动时同步一次 title/aria：提示右下角箭头的存在（默认只在切换并排时才会刷新）
   tileBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     toggleTileMode();
   });
+  // 右键：弹出「选择并排标签页」浮层（普通模式选标签进入并排；并排中实时增删列）。
+  // 保留为兼容路径：右下角箭头是主要入口，右键行为不变。
+  tileBtn.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openTilePicker();
+  });
+}
+
+// ---------- 「选择并排标签页」浮层 ----------
+// 按钮左键 = 并排全部（原行为不变）；右键 = 本浮层，可只并排勾选的标签（≥2 个）。
+// 并排中再开浮层可实时增删列（走现成的 addTilePaneForTab / removeTilePaneForTab）。
+// 纯 JS 动态创建 + 内联样式（引用外壳主题变量，自动跟随深浅色），不依赖 index.html/styles.css。
+const TILE_PICKER_ID = 'mb-tile-picker';
+let tilePickerEl = null;
+let tilePickerChecked = new Set();
+
+function tilePickerEnsure() {
+  if (tilePickerEl) return tilePickerEl;
+  const el = document.createElement('div');
+  el.id = TILE_PICKER_ID;
+  el.style.cssText =
+    'position:fixed;display:none;flex-direction:column;gap:8px;' +
+    'background:var(--surface-bg,#fff);color:var(--fg-app,#1f2933);' +
+    'border:1px solid var(--surface-border,#d2dce6);border-radius:10px;' +
+    'box-shadow:0 8px 24px var(--surface-shadow,rgba(0,0,0,.2));' +
+    'padding:10px;z-index:120000;width:300px;max-width:calc(100vw - 24px);' +
+    'font-size:13px;line-height:1.4;';
+  document.body.appendChild(el);
+  tilePickerEl = el;
+  if (window.mbFloatPanels) {
+    window.mbFloatPanels.register(TILE_PICKER_ID, {
+      close: closeTilePicker,
+      getPanel: () => tilePickerEl,
+      getTriggers: () => (tileBtn ? [tileBtn, tilePickerEl] : [tilePickerEl]),
+      isOpen: () => !!tilePickerEl && tilePickerEl.style.display !== 'none'
+    });
+  }
+  return el;
+}
+
+function closeTilePicker() {
+  if (tilePickerEl) tilePickerEl.style.display = 'none';
+}
+
+function tilePickerRender() {
+  const el = tilePickerEl;
+  if (!el) return;
+  el.textContent = '';
+
+  const title = document.createElement('div');
+  title.textContent = tileMode ? '并排列管理（勾选实时增删列）' : '选择要并排显示的标签页';
+  title.style.cssText = 'font-weight:600;flex:none;';
+  el.appendChild(title);
+
+  // 操作行：全选 / 清空 /（仅普通模式）直接并排全部。
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;gap:6px;flex:none;';
+  const mkAction = (label, handler) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.style.cssText =
+      'flex:1;padding:4px 0;border:1px solid var(--surface-border,#d2dce6);' +
+      'background:transparent;color:var(--fg-app,#1f2933);border-radius:6px;' +
+      'cursor:pointer;font-size:12px;';
+    b.addEventListener('click', handler);
+    actions.appendChild(b);
+  };
+  mkAction('全选', () => { tilePickerChecked = new Set(tabs.map((t) => t.id)); tilePickerRender(); });
+  mkAction('清空', () => { tilePickerChecked = new Set(); tilePickerRender(); });
+  if (!tileMode) mkAction('并排全部', () => { closeTilePicker(); enterTileMode(); });
+  el.appendChild(actions);
+
+  // 标签列表（可滚动；活动标签高亮加粗）。
+  const list = document.createElement('div');
+  list.style.cssText =
+    'overflow-y:auto;min-height:40px;max-height:280px;' +
+    'border:1px solid var(--surface-border,#d2dce6);border-radius:8px;flex:none;';
+  if (!tabs.length) {
+    const empty = document.createElement('div');
+    empty.textContent = '没有可选择的标签页';
+    empty.style.cssText = 'padding:10px;color:var(--fg-muted,#9aa5b1);text-align:center;';
+    list.appendChild(empty);
+  }
+  tabs.forEach((tab) => {
+    const checked = tilePickerChecked.has(tab.id);
+    const isActive = tab.id === activeTabId;
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer;';
+    const hoverBg = 'var(--toolbar-hover, rgba(15,23,42,.08))';
+    const baseBg = isActive ? 'var(--toolbar-active, rgba(15,23,42,.16))' : 'transparent';
+    row.style.background = baseBg;
+    row.addEventListener('mouseenter', () => { row.style.background = hoverBg; });
+    row.addEventListener('mouseleave', () => { row.style.background = baseBg; });
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = checked;
+    cb.style.cssText = 'flex:none;accent-color:var(--accent,#2f80ed);';
+    cb.addEventListener('change', () => {
+      if (cb.checked) tilePickerChecked.add(tab.id);
+      else tilePickerChecked.delete(tab.id);
+      renderFooter();
+    });
+
+    const fav = document.createElement('img');
+    fav.style.cssText = 'width:16px;height:16px;flex:none;object-fit:contain;';
+    if (tab.favicon) fav.src = tab.favicon;
+    fav.addEventListener('error', () => { fav.style.visibility = 'hidden'; });
+
+    const name = document.createElement('span');
+    name.textContent = tab.title || tab.url || '新标签页';
+    name.title = tab.url || '';
+    name.style.cssText =
+      'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' +
+      (isActive ? 'font-weight:600;' : '');
+
+    row.appendChild(cb);
+    row.appendChild(fav);
+    row.appendChild(name);
+    row.addEventListener('click', () => {
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event('change'));
+    });
+    list.appendChild(row);
+  });
+  el.appendChild(list);
+
+  // 底部：提示 + 主操作按钮（<2 个时禁用）。
+  const footer = document.createElement('div');
+  footer.style.cssText = 'display:flex;gap:6px;flex:none;align-items:center;';
+  const hint = document.createElement('span');
+  hint.style.cssText = 'flex:1;color:var(--fg-muted,#9aa5b1);font-size:12px;';
+  const apply = document.createElement('button');
+  apply.type = 'button';
+  apply.style.cssText =
+    'padding:6px 14px;border:none;border-radius:6px;' +
+    'background:var(--accent,#2f80ed);color:#fff;font-size:13px;font-weight:600;';
+  apply.addEventListener('click', tilePickerApply);
+  footer.appendChild(hint);
+  footer.appendChild(apply);
+  el.appendChild(footer);
+
+  function renderFooter() {
+    const n = tilePickerChecked.size;
+    const valid = n >= 2;
+    hint.textContent = valid ? '已选 ' + n + ' 个标签页' : '至少选择 2 个标签页';
+    apply.textContent = tileMode ? '应用（平铺 ' + n + ' 列）' : '并排显示选中的 ' + n + ' 个标签页';
+    apply.disabled = !valid;
+    apply.style.opacity = valid ? '1' : '0.5';
+    apply.style.cursor = valid ? 'pointer' : 'not-allowed';
+  }
+  renderFooter();
+}
+
+function openTilePicker() {
+  if (!tileBtn) return;
+  const el = tilePickerEnsure();
+  // 初始勾选：普通模式默认只勾当前活动标签；并排中回显当前平铺集合。
+  tilePickerChecked = new Set(
+    tileMode ? (tileSet ? Array.from(tileSet) : tabs.map((t) => t.id)) : [activeTabId]
+  );
+  tilePickerRender();
+  el.style.display = 'flex';
+  // 贴按钮下方定位；工具栏会换行，用按钮实际几何而不是固定 top，放不下时翻到按钮上方。
+  const r = tileBtn.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  el.style.left = Math.round(Math.min(Math.max(8, r.right - w), window.innerWidth - w - 8)) + 'px';
+  let top = r.bottom + 6;
+  if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+  el.style.top = Math.round(top) + 'px';
+  if (window.mbFloatPanels) window.mbFloatPanels.open(TILE_PICKER_ID);
+}
+
+function tilePickerApply() {
+  if (tilePickerChecked.size < 2) return;
+  const target = new Set(tilePickerChecked);
+  if (!tileMode) {
+    closeTilePicker();
+    enterTileMode(target);
+    return;
+  }
+  // 并排中应用：先加列后删列（删空会触发自动退出，先加可保证删完仍有 ≥2 列）。
+  const tiled = new Set(
+    Array.from(tileView.querySelectorAll('.tile-pane')).map((p) => Number(p.dataset.tabId))
+  );
+  target.forEach((id) => {
+    if (!tiled.has(id)) {
+      const tab = tabs.find((t) => t.id === id);
+      if (tab) addTilePaneForTab(tab);
+    }
+  });
+  tiled.forEach((id) => {
+    if (!target.has(id)) {
+      removeTilePaneForTab(id);
+      // 摘列会把 webview 从 DOM 一并带走；标签还在，得放回普通容器（隐藏），否则 webview 脱离文档。
+      const tab = tabs.find((t) => t.id === id);
+      if (tab && tab.webview && !tab.webview.isConnected) {
+        try { container.appendChild(tab.webview); } catch (_) { /* ignore */ }
+      }
+    }
+  });
+  tileSet = target.size >= tabs.length ? null : target;
+  updateTilePanesActiveState();
+  closeTilePicker();
 }
 
 // 拖拽分隔线：mousemove/mouseup 挂在 window 上，配合全窗遮罩，指针移进 webview 也不会中断拖动。
