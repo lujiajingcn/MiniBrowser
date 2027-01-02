@@ -30,7 +30,7 @@ function ensureState(wcId) {
   if (st) return st;
   const wc = webContents.fromId(wcId);
   if (!wc || wc.isDestroyed()) return null;
-  st = { id: wcId, on: false, attached: false, chain: Promise.resolve(), retries: 0 };
+  st = { id: wcId, on: false, attached: false, chain: Promise.resolve(), retries: 0, history: [] };
   states.set(wcId, st);
   try {
     wc.once('destroyed', () => {
@@ -38,6 +38,13 @@ function ensureState(wcId) {
     });
     // 导航后 CDP 覆盖通常仍生效，但若期间被系统 detach 过，这里重挂补上。
     wc.on('did-navigate', () => {
+      if (st.on) apply(wcId, true);
+    });
+    // 治愈性重发：override 挂在 renderer 上，跨进程交换（重定向链、bfcache 恢复
+    // 等）会静默丢掉；dom-ready 是每篇新文档就绪的可靠锚点，幂等重发一次，
+    // 盖住「did-navigate 时下发的 override 被随后的进程交换冲掉且不再有导航事件」
+    // 的窗口（用户实测「有时新标签没进夜间模式」的最可能缺口）。
+    wc.on('dom-ready', () => {
       if (st.on) apply(wcId, true);
     });
     // 用户打开/关闭开发者工具可能导致调试会话被 detach：关闭时补挂一次。
@@ -104,13 +111,70 @@ async function applyNow(wcId, on) {
 function apply(wcId, on) {
   const id = Number(wcId) || 0;
   const st = ensureState(id);
-  if (!st) return Promise.resolve({ ok: false, error: 'no-target' });
+  if (!st) {
+    // 目标不存在也要留痕：渲染层发来了 IPC 但 wc 已销毁/未挂载，
+    // 这种「调用了却没落点」的情况正是失效排查需要的证据。
+    traceLine({ wcId: id, t: new Date().toISOString(), on: !!on, ok: false, via: 'no-target' });
+    return Promise.resolve({ ok: false, error: 'no-target' });
+  }
   st.on = !!on;
   st.chain = st.chain
     .then(() => applyNow(id, st.on))
+    .then((res) => {
+      // 诊断轨迹：夜间化失效类问题（如「新标签有时不进夜间模式」）发生时，
+      // 这里能看到每一步 attach/下发 的真实结果。
+      const entry = {
+        t: new Date().toISOString(),
+        on: st.on,
+        ok: !!(res && res.ok),
+        via: res && res.via,
+        err: res && res.error ? String(res.error).slice(0, 120) : '',
+        url: (() => { try { return String(webContents.fromId(id).getURL()).slice(0, 90); } catch (_) { return ''; } })()
+      };
+      st.history.push(entry);
+      if (st.history.length > 50) st.history.shift();
+      traceLine(Object.assign({ wcId: id }, entry)); // 实时落盘，不等退出
+      return res;
+    })
     .catch((e) => ({ ok: false, error: (e && e.message) || String(e) }));
   return st.chain;
 }
+
+/** 单条轨迹实时追加落盘（失败静默，绝不影响主流程）。 */
+function traceLine(obj) {
+  try {
+    const { app } = require('electron');
+    if (!app) return;
+    const path = require('node:path');
+    const fs = require('node:fs');
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'web-dark-trace.log'), JSON.stringify(obj) + '\n');
+  } catch (_) { /* ignore */ }
+}
+
+/** 退出时把全部轨迹落盘（诊断失效问题用；平时无感知）。 */
+function flushTrace() {
+  try {
+    const { app } = require('electron');
+    const lines = [];
+    for (const st of states.values()) {
+      for (const h of st.history) {
+        lines.push(JSON.stringify(Object.assign({ wcId: st.id }, h)));
+      }
+    }
+    if (!lines.length) return;
+    const path = require('node:path');
+    const fs = require('node:fs');
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'web-dark-trace.log'), lines.join('\n') + '\n');
+  } catch (_) { /* ignore */ }
+}
+try {
+  const { app } = require('electron');
+  app.on('will-quit', flushTrace);
+} catch (_) { /* ignore */ }
 
 /** 注册 IPC：渲染层传 guest webContentsId + 开关意图。 */
 function setupWebDark() {
@@ -119,4 +183,19 @@ function setupWebDark() {
   ipcMain.handle('mb-web-dark', async (_e, wcId, on) => apply(wcId, !!on));
 }
 
-module.exports = { setupWebDark, apply };
+/**
+ * 渲染层决策日志桥：宿主窗口 console 里以 [night] 开头的消息写入轨迹文件。
+ * 渲染层在「决定是否调用 mb-web-dark」的关键路径打 console.log('[night]', ...)，
+ * 与主进程侧的 apply 轨迹合并成一条完整证据链（谁调了/谁没调/结果如何）。
+ */
+function setupNightConsoleBridge(win) {
+  try {
+    win.webContents.on('console-message', (_e, _level, message) => {
+      if (typeof message === 'string' && message.indexOf('[night]') === 0) {
+        traceLine({ t: new Date().toISOString(), src: 'renderer', msg: message.slice(0, 300) });
+      }
+    });
+  } catch (_) { /* ignore */ }
+}
+
+module.exports = { setupWebDark, apply, setupNightConsoleBridge };

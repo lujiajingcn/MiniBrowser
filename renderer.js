@@ -2023,9 +2023,15 @@ function applyWebNightToTab(tab, on, force) {
   } catch (_) {
     p = null;
   }
+  // 夜间化失效排查：渲染层决策与结果实时落盘（主进程桥接 [night] 前缀消息）。
+  console.log('[night] call id=' + id + ' on=' + !!on +
+    ' url=' + String(tab.url || '').slice(0, 80) +
+    ' docDark=' + !!(settings && settings.docDark));
   if (p && typeof p.then === 'function') {
     p.then((res) => {
       if (tab._webDarkGen !== gen) return;
+      console.log('[night] result id=' + id + ' ok=' + !!(res && res.ok) +
+        ' via=' + (res && res.via) + ' err=' + (res && res.error || ''));
       if (res && res.ok) {
         // CDP 生效：确认没有残留的兜底反色样式（例如上一轮走的是兜底）。
         setInjectedCss(wv, WEB_DARK_INJECT_NAME, '', false, false);

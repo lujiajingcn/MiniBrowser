@@ -308,6 +308,8 @@ function createWindow(offscreen) {
 
   win.loadFile(path.join(__dirname, 'index.html'));
   attachCloseFlush(win);
+  // 夜间模式诊断：渲染层 [night] 前缀的 console 消息写入 web-dark-trace.log
+  require('./web-dark').setupNightConsoleBridge(win);
 
   // 置顶状态变化时通知渲染层：用户可能从系统窗口菜单改过置顶状态，
   // 工具栏上的图钉按钮需要跟着变。
