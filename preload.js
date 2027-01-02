@@ -516,10 +516,8 @@ injectUiScript('mb-annotations-ui-script', 'annotations-ui.js');
 injectUiScript('mb-qa-mark-ui-script', 'qa-mark-ui.js');
 // 阅读进度 UI。
 injectUiScript('mb-reading-progress-ui-script', 'reading-progress-ui.js');
-// 全文索引状态 UI：打开本地 PDF 时显示后台索引的构建进度与就绪状态。
-injectUiScript('mb-book-index-ui-script', 'book-index-ui.js');
-// 摘要状态 UI：打开本地 PDF 时显示后台摘要的构建进度与缓存就绪状态。
-injectUiScript('mb-book-summary-ui-script', 'book-summary-ui.js');
+// 本地文档状态 UI：全文索引 + 摘要缓存两个徽标（统一检测与轮询，见 book-status-ui.js）。
+injectUiScript('mb-book-status-ui-script', 'book-status-ui.js');
 // 划词翻译 UI：选中文字时弹词典卡片。
 injectUiScript('mb-dictionary-ui-script', 'dictionary-ui.js');
 // 点读 UI：工具栏「点读」开关 + 单击单词查词并朗读。
